@@ -4,8 +4,9 @@ import {
   MessageContentStream,
   type AssistantMessageContentChunk,
 } from "../message-content-stream.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import path from "node:path";
 import { homedir } from "node:os";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
@@ -134,6 +135,7 @@ import {
   mapOmpRpcUiPermissionRequest,
 } from "./rpc-ui-permission-mapper.js";
 import { DEFAULT_OMP_THINKING_LEVEL, mapOmpModel } from "./map-omp-model.js";
+import { getGitCommonDirForWorktreeRoot } from "../../../../utils/worktree-metadata.js";
 
 const OMP_PROVIDER = "omp";
 const OMP_CORE_CAPABILITIES: AgentCapabilityFlags = {
@@ -2617,6 +2619,24 @@ export class OmpAgentSession implements AgentSession {
   }
 }
 
+async function findGitCommonDir(dir: string): Promise<string | null> {
+  const commonDir = await getGitCommonDirForWorktreeRoot(dir);
+  if (commonDir) return commonDir;
+  const parent = path.dirname(dir);
+  return parent === dir ? null : findGitCommonDir(parent);
+}
+
+async function resolveOmpCatalogContext(options: FetchCatalogOptions): Promise<string[]> {
+  if (options.scope === "global") return ["global"];
+  const folder = path.resolve(options.cwd);
+  try {
+    const commonDir = await findGitCommonDir(folder);
+    return commonDir ? ["repository", path.resolve(commonDir)] : ["folder", folder];
+  } catch {
+    return ["folder", folder];
+  }
+}
+
 export class OmpAgentClient implements AgentClient {
   readonly provider: AgentProvider = OMP_PROVIDER;
   readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
@@ -2925,6 +2945,46 @@ export class OmpAgentClient implements AgentClient {
       context?.signal.removeEventListener("abort", handleAbort);
       await closeSession();
     }
+  }
+
+  /**
+   * Keys the catalogue by repository, not folder: OMP project settings come from tracked repo
+   * files, so every worktree and subfolder of one repository shares one catalogue probe.
+   * {@link OmpAgentClient.fetchCatalog} runs in the cwd of the first workspace bound to the key.
+   * Binary, launch args, provider env (profile) and provider options stay in the key.
+   */
+  async getCatalogCacheKey(options: FetchCatalogOptions): Promise<string> {
+    const launchModeArgs = this.resolveLaunchMode(undefined, options.providerOptions).extraArgs;
+    const sortedEnv = Object.entries(this.runtimeSettings?.env ?? {}).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    let command: string;
+    let args: string[];
+    try {
+      const launch = await this.resolveOmpLaunch();
+      const availability = await checkProviderLaunchAvailable(launch, undefined, { probe: false });
+      command = availability.resolvedPath
+        ? path.resolve(availability.resolvedPath)
+        : `unresolved:${launch.command}`;
+      args = launch.args;
+    } catch {
+      command = "unresolved:omp";
+      args = [];
+    }
+    const context = await resolveOmpCatalogContext(options);
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          "omp:catalog/1",
+          command,
+          args,
+          launchModeArgs,
+          options.providerOptions ?? null,
+          sortedEnv,
+          context,
+        ]),
+      )
+      .digest("hex");
   }
 
   async listControls(config: AgentSessionConfig): Promise<AgentDraftControls> {

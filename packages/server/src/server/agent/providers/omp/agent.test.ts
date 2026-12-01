@@ -2664,3 +2664,67 @@ test("OMP catalog sessions skip startup work that agent sessions keep", async ()
     expect(agentLaunch?.argv).not.toContain(flag);
   }
 });
+
+describe("OMP catalogue cache key", () => {
+  async function createRepositoryWithWorktree(): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), "omp-catalog-key-"));
+    const adminDir = path.join(root, "main", ".git", "worktrees", "worktree");
+    await mkdir(adminDir, { recursive: true });
+    await writeFile(path.join(adminDir, "commondir"), "../..\n");
+    await mkdir(path.join(root, "worktree"), { recursive: true });
+    await writeFile(path.join(root, "worktree", ".git"), `gitdir: ${adminDir}\n`);
+    await mkdir(path.join(root, "main", "packages", "app"), { recursive: true });
+    return root;
+  }
+
+  function createClient(env?: Record<string, string>): OmpAgentClient {
+    return new OmpAgentClient({
+      logger: createTestLogger(),
+      runtime: new FakeOmp(),
+      ...(env ? { runtimeSettings: { env } } : {}),
+    });
+  }
+
+  test("shares one catalogue across the worktrees and subfolders of one repository", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const otherRoot = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, worktreeKey, subfolderKey, otherRepositoryKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "worktree")),
+      keyFor(path.join(root, "main", "packages", "app")),
+      keyFor(path.join(otherRoot, "main")),
+    ]);
+
+    // Then
+    expect(worktreeKey).toBe(mainKey);
+    expect(subfolderKey).toBe(mainKey);
+    expect(otherRepositoryKey).not.toBe(mainKey);
+  });
+
+  test("keeps folders outside any repository and different launch settings apart", async () => {
+    // Given
+    const client = createClient();
+    const profileClient = createClient({ PI_PROFILE: "cos" });
+    const firstFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-folder-"));
+    const secondFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-folder-"));
+    const repositoryMain = path.join(await createRepositoryWithWorktree(), "main");
+
+    // When
+    const keys = await Promise.all([
+      client.getCatalogCacheKey({ scope: "workspace", cwd: firstFolder, force: false }),
+      client.getCatalogCacheKey({ scope: "workspace", cwd: secondFolder, force: false }),
+      client.getCatalogCacheKey({ scope: "global", force: false }),
+      client.getCatalogCacheKey({ scope: "workspace", cwd: repositoryMain, force: false }),
+      profileClient.getCatalogCacheKey({ scope: "workspace", cwd: repositoryMain, force: false }),
+    ]);
+
+    // Then
+    expect(new Set(keys).size).toBe(5);
+  });
+});
