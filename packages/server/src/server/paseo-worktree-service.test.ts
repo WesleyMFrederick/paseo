@@ -59,7 +59,7 @@ test("creates a worktree and registers it in the source workspace project withou
       cwd: repoDir,
       worktreeSlug: "feature-one",
       title: "Feature One",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -71,7 +71,7 @@ test("creates a worktree and registers it in the source workspace project withou
   expect(result.workspace.workspaceId).toMatch(/^wks_[0-9a-f]{16}$/);
   expect(result.workspace.projectId).toBe("remote:github.com/acme/repo");
   expect(result.workspace.displayName).toBe("feature-one");
-  expect(result.workspace.baseBranch).toBe("main");
+  expect(result.workspace.baseBranch).toBe("refs/heads/main");
   expect(result.workspace.title).toBe("Feature One");
   expect(deps.workspaceGitService.getSnapshot).not.toHaveBeenCalled();
   expect(deps.projects.get(sourceProject.projectId)).toEqual({
@@ -114,7 +114,7 @@ test("refreshes a source project that became Git while creating a worktree", asy
     {
       cwd: repoDir,
       worktreeSlug: "project-became-git",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -148,7 +148,7 @@ test("repairs a legacy source workspace whose project record is missing", async 
     {
       cwd: repoDir,
       worktreeSlug: "repaired-source",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -192,7 +192,7 @@ test("uses an equivalent source workspace path when creating a worktree", async 
     {
       cwd: sourceDir,
       worktreeSlug: "equivalent-source",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -221,7 +221,7 @@ test("creates a worktree workspace at the selected project subdirectory", async 
       cwd: sourceDir,
       projectId: project.projectId,
       worktreeSlug: "selected-subdirectory",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -249,7 +249,7 @@ test("seeds an uncommitted exact-project config into the mapped worktree directo
     {
       cwd: sourceDir,
       worktreeSlug: "seed-nested-config",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     createDeps(),
@@ -257,6 +257,39 @@ test("seeds an uncommitted exact-project config into the mapped worktree directo
 
   expect(readFileSync(path.join(result.workspace.cwd, "paseo.json"), "utf8")).toBe(config);
   expect(existsSync(path.join(result.worktree.worktreePath, "paseo.json"))).toBe(false);
+});
+
+test("does not overwrite a committed exact-project config with source checkout edits", async () => {
+  const { repoDir, tempDir } = createGitRepo();
+  cleanupPaths.push(tempDir);
+  const sourceDir = path.join(repoDir, "packages", "app");
+  mkdirSync(sourceDir, { recursive: true });
+  writeFileSync(path.join(sourceDir, "package.json"), "{}\n");
+  const committedConfig = JSON.stringify({ worktree: { setup: ["npm ci"] } });
+  writeFileSync(path.join(sourceDir, "paseo.json"), committedConfig);
+  commitAll(repoDir, "add subproject config");
+  writeFileSync(
+    path.join(sourceDir, "paseo.json"),
+    JSON.stringify({ worktree: { setup: ["npm install"] } }),
+  );
+
+  const result = await createPaseoWorktree(
+    {
+      cwd: sourceDir,
+      worktreeSlug: "preserve-nested-config",
+
+      paseoHome: path.join(tempDir, ".paseo"),
+    },
+    createDeps(),
+  );
+
+  expect(readFileSync(path.join(result.workspace.cwd, "paseo.json"), "utf8")).toBe(committedConfig);
+  expect(
+    execFileSync("git", ["status", "--porcelain"], {
+      cwd: result.worktree.worktreePath,
+      encoding: "utf8",
+    }),
+  ).toBe("");
 });
 
 test("removes a new worktree when its ref does not contain the selected project directory", async () => {
@@ -281,7 +314,7 @@ test("removes a new worktree when its ref does not contain the selected project 
         action: "checkout",
         refName: "without-subproject",
         worktreeSlug: "missing-subproject",
-        runSetup: false,
+
         paseoHome,
       },
       deps,
@@ -312,7 +345,7 @@ test("removes a new worktree when workspace persistence fails", async () => {
         cwd: repoDir,
         projectId: "missing-project",
         worktreeSlug: "persistence-failure",
-        runSetup: false,
+
         paseoHome,
       },
       createDeps(),
@@ -340,7 +373,7 @@ test("maps a nested cwd from an existing Paseo worktree into the next worktree",
     {
       cwd: repoDir,
       worktreeSlug: "source-worktree",
-      runSetup: false,
+
       paseoHome,
     },
     deps,
@@ -351,7 +384,7 @@ test("maps a nested cwd from an existing Paseo worktree into the next worktree",
     {
       cwd: sourceCwd,
       worktreeSlug: "nested-worktree",
-      runSetup: false,
+
       paseoHome,
     },
     deps,
@@ -375,7 +408,7 @@ test("rejects source checkout planning before creating a worktree", async () => 
       {
         cwd: repoDir,
         worktreeSlug: "must-not-create",
-        runSetup: false,
+
         paseoHome,
       },
       deps,
@@ -410,7 +443,7 @@ test("registers a new worktree in the existing root project after the main check
       cwd: repoDir,
       projectId: sourceProject.projectId,
       worktreeSlug: "second-worktree",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -439,7 +472,7 @@ test("an explicit project FK remains unchanged when its worktree comes from anot
       cwd: repoDir,
       projectId: project.projectId,
       worktreeSlug: "attached-worktree",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -469,7 +502,7 @@ test.skipIf(isPlatform("win32"))(
       {
         cwd: repoDir,
         worktreeSlug: "reuse-me",
-        runSetup: false,
+
         paseoHome,
       },
       firstDeps,
@@ -485,7 +518,7 @@ test.skipIf(isPlatform("win32"))(
       {
         cwd: repoDir,
         worktreeSlug: "reuse-me",
-        runSetup: false,
+
         paseoHome,
       },
       deps,
@@ -508,14 +541,14 @@ test("renames an eligible unnamed branch-off worktree once on first agent contex
     {
       cwd: repoDir,
       worktreeSlug: "dazzling-yak",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
   );
 
   expect(created.worktree.branchName).toBe("dazzling-yak");
-  expect(readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
+  expect(await readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
     version: 2,
     firstAgentBranchAutoName: {
       status: "pending",
@@ -542,7 +575,7 @@ test("renames an eligible unnamed branch-off worktree once on first agent contex
     branchName: "renamed-from-agent-context",
   });
   expect(branchAfterFirst).toBe("renamed-from-agent-context");
-  expect(readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
+  expect(await readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
     version: 2,
     firstAgentBranchAutoName: {
       status: "attempted",
@@ -577,7 +610,7 @@ test("falls back to a numeric suffix when the desired branch name already exists
     {
       cwd: repoDir,
       worktreeSlug: "dazzling-yak",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     createDeps(),
@@ -614,7 +647,7 @@ test("renames the branch even when the app supplies a random placeholder slug", 
       cwd: repoDir,
       worktreeSlug: "dazzling-yak",
       firstAgentContext: { prompt: "Investigate the failing login flow" },
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -642,6 +675,40 @@ test("renames the branch even when the app supplies a random placeholder slug", 
   expect(branchAfter).toBe("renamed-from-prompt");
 });
 
+test("keeps a branch the caller named instead of renaming it from the first agent context", async () => {
+  const { repoDir, tempDir } = createGitRepo();
+  cleanupPaths.push(tempDir);
+
+  const created = await createPaseoWorktree(
+    {
+      cwd: repoDir,
+      worktreeSlug: "dazzling-yak",
+      branchName: "pas-101-slow-sidebar",
+      firstAgentContext: { prompt: "Investigate the failing login flow" },
+
+      paseoHome: path.join(tempDir, ".paseo"),
+    },
+    createDeps(),
+  );
+
+  expect(created.worktree.branchName).toBe("pas-101-slow-sidebar");
+  await expect(
+    attemptFirstAgentBranchAutoName({
+      cwd: created.worktree.worktreePath,
+      firstAgentContext: { prompt: "Investigate the failing login flow" },
+      generateBranchNameFromContext: async () => "must-not-rename",
+    }),
+  ).resolves.toEqual({ attempted: false, renamed: false, branchName: null });
+  expect(
+    execFileSync("git", ["branch", "--show-current"], {
+      cwd: created.worktree.worktreePath,
+      stdio: "pipe",
+    })
+      .toString()
+      .trim(),
+  ).toBe("pas-101-slow-sidebar");
+});
+
 test("renames the branch from a github_pr attachment when no prompt is supplied", async () => {
   const { repoDir, tempDir } = createGitRepo();
   cleanupPaths.push(tempDir);
@@ -662,7 +729,7 @@ test("renames the branch from a github_pr attachment when no prompt is supplied"
           },
         ],
       },
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     deps,
@@ -707,7 +774,7 @@ test("leaves the branch alone when generated branch text is invalid", async () =
       cwd: repoDir,
       worktreeSlug: "dazzling-yak",
       firstAgentContext: { prompt: "Name this branch" },
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     createDeps(),
@@ -729,7 +796,7 @@ test("leaves the branch alone when generated branch text is invalid", async () =
       .toString()
       .trim(),
   ).toBe("dazzling-yak");
-  expect(readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
+  expect(await readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
     version: 2,
     firstAgentBranchAutoName: {
       status: "attempted",
@@ -752,19 +819,20 @@ test("does not mark checkout branch worktrees as eligible for first-agent rename
       cwd: repoDir,
       action: "checkout",
       refName: "dev",
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     createDeps(),
   );
 
-  expect(readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
+  // baseRefName must be the repo's default branch, not the checked-out branch
+  // itself — otherwise the diff panel compares the branch against itself and
+  // always shows no changes.
+  expect(await readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
     version: 1,
-    baseRefName: "dev",
+    baseRefName: "main",
   });
-  // A checkout-branch worktree has no distinct base, so the workspace records a
-  // null baseBranch even though worktree.json's baseRefName is the branch itself.
-  expect(created.workspace.baseBranch).toBe(null);
+  expect(created.workspace.baseBranch).toBe("main");
   await expect(
     attemptFirstAgentBranchAutoName({
       cwd: created.worktree.worktreePath,
@@ -791,13 +859,13 @@ test("does not mark GitHub PR checkout worktrees as eligible for first-agent ren
       cwd: repoDir,
       action: "checkout",
       githubPrNumber: 123,
-      runSetup: false,
+
       paseoHome: path.join(tempDir, ".paseo"),
     },
     createDeps(),
   );
 
-  expect(readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
+  expect(await readPaseoWorktreeMetadata(created.worktree.worktreePath)).toMatchObject({
     version: 1,
     baseRefName: "main",
   });
@@ -828,7 +896,7 @@ test("does not mutate registries or broadcast when core worktree creation fails"
       {
         cwd: tempDir,
         worktreeSlug: "not-git",
-        runSetup: false,
+
         paseoHome: path.join(tempDir, ".paseo"),
       },
       deps,
@@ -854,7 +922,7 @@ test.skipIf(isPlatform("win32"))(
       cwd: repoDir,
       worktreeSlug: "restore-me",
       source: { kind: "checkout-branch", branchName: "restore-me" },
-      runSetup: false,
+
       paseoHome,
     });
     expect(existsSync(created.worktreePath)).toBe(true);
@@ -869,7 +937,7 @@ test.skipIf(isPlatform("win32"))(
       cwd: repoDir,
       worktreeSlug: "restore-me",
       source: { kind: "checkout-branch", branchName: "restore-me" },
-      runSetup: false,
+
       paseoHome,
     });
 
@@ -913,7 +981,7 @@ test.skipIf(isPlatform("win32"))(
       cwd: repoDir,
       worktreeSlug: "restore-me",
       source: { kind: "checkout-branch", branchName: "restore-me" },
-      runSetup: false,
+
       paseoHome,
     });
     expect(existsSync(created.worktreePath)).toBe(true);
@@ -936,7 +1004,7 @@ test.skipIf(isPlatform("win32"))(
         cwd: repoDir,
         worktreeSlug: "restore-me",
         source: { kind: "checkout-branch", branchName: "restore-me" },
-        runSetup: false,
+
         paseoHome,
       }),
     ).rejects.toThrow("missing but already registered worktree");
@@ -948,7 +1016,7 @@ test.skipIf(isPlatform("win32"))(
       cwd: repoDir,
       worktreeSlug: "restore-me",
       source: { kind: "checkout-branch", branchName: "restore-me" },
-      runSetup: false,
+
       paseoHome,
     });
 
@@ -976,7 +1044,7 @@ test.skipIf(isPlatform("win32"))(
         cwd: repoDir,
         worktreeSlug: "gone-branch",
         source: { kind: "checkout-branch", branchName: "gone-branch" },
-        runSetup: false,
+
         paseoHome: path.join(tempDir, ".paseo"),
       }),
     ).rejects.toMatchObject({ name: "UnknownBranchError" });
@@ -995,7 +1063,7 @@ test.skipIf(isPlatform("win32"))(
       cwd: repoDir,
       worktreeSlug: "busy-branch",
       source: { kind: "checkout-branch", branchName: "busy-branch" },
-      runSetup: false,
+
       paseoHome,
     });
     expect(existsSync(first.worktreePath)).toBe(true);
@@ -1004,7 +1072,7 @@ test.skipIf(isPlatform("win32"))(
       cwd: repoDir,
       worktreeSlug: "busy-branch-again",
       source: { kind: "checkout-branch", branchName: "busy-branch" },
-      runSetup: false,
+
       paseoHome,
     });
 
@@ -1058,7 +1126,8 @@ function createDeps(options?: {
   const workspaceRegistry: WorkspaceRegistry = {
     initialize: async () => {},
     existsOnDisk: async () => true,
-    list: async () => Array.from(workspaces.values()),
+    listAll: async () => Array.from(workspaces.values()),
+    listActive: async () => Array.from(workspaces.values()).filter((record) => !record.archivedAt),
     get: async (workspaceId) => workspaces.get(workspaceId) ?? null,
     update: async (workspaceId, updater) => {
       const workspace = workspaces.get(workspaceId);
@@ -1081,9 +1150,11 @@ function createDeps(options?: {
   };
   const workspaceGitService = createWorkspaceGitServiceStub();
   const workspaceProvisioning = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
     projectRegistry,
     workspaceRegistry,
     workspaceGitService,
+    isDirectory: async () => true,
     logger: createTestLogger(),
   });
 
@@ -1186,7 +1257,7 @@ function createWorkspaceGitServiceStub(): WorkspaceGitService {
     registerWorkspace: () => ({
       unsubscribe: () => {},
     }),
-    peekSnapshot: (cwd) => createWorkspaceGitSnapshot(cwd),
+
     getCheckout: async (cwd) => {
       try {
         const snapshot = createWorkspaceGitSnapshot(cwd);

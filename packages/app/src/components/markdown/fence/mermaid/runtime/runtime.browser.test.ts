@@ -29,12 +29,18 @@ function waitForRuntimeMessage(
   });
 }
 
-async function mountRuntime(options: { inspectable?: boolean } = {}): Promise<HTMLIFrameElement> {
+async function mountRuntime(
+  size?: { width: number; height: number },
+  options?: { allowSameOrigin?: boolean },
+): Promise<HTMLIFrameElement> {
   const frame = document.createElement("iframe");
   frame.sandbox.add("allow-scripts");
-  if (options.inspectable) {
-    // Same origin lets the test read the drawn SVG; the hosts never grant it.
+  if (options?.allowSameOrigin) {
     frame.sandbox.add("allow-same-origin");
+  }
+  if (size) {
+    frame.style.width = `${size.width}px`;
+    frame.style.height = `${size.height}px`;
   }
   const ready = waitForRuntimeMessage(frame, (message) => message.type === "bridgeReady");
   frame.srcdoc = mermaidRuntimeHtml;
@@ -85,6 +91,13 @@ function contrastRatio(first: number[], second: number[]): number {
   };
   const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a);
   return (high + 0.05) / (low + 0.05);
+}
+
+function renderedSize(message: MermaidRuntimeMessage): { height: number; width: number } {
+  if (message.type !== "rendered") {
+    throw new Error(`Expected a rendered diagram, got ${message.type}`);
+  }
+  return { height: message.height, width: message.width };
 }
 
 function render(
@@ -140,6 +153,31 @@ describe("Mermaid sandbox runtime", () => {
     expect(failed).toEqual({ type: "renderError", revision: 1, line: 2 });
   });
 
+  /**
+   * The host sizes this frame from the reported size, so a size that depends on the frame feeds
+   * back: every re-render measures inside a frame the previous measurement already shrank by the
+   * container's padding, and a streaming diagram ratchets down to a few pixels.
+   */
+  it("reports the same size whatever frame the host gives it", async () => {
+    const source = "flowchart TD\nA[Start] --> B[Middle]\nB --> C[Ship]";
+    const narrowFrame = await mountRuntime({ height: 60, width: 60 });
+    const wideFrame = await mountRuntime({ height: 600, width: 900 });
+
+    const narrow = await render(narrowFrame, { revision: 1, source });
+    const wide = await render(wideFrame, { revision: 1, source });
+
+    expect(renderedSize(narrow)).toEqual(renderedSize(wide));
+  });
+
+  it("still renders a flowchart edge id", async () => {
+    const frame = await mountRuntime();
+    const source = "flowchart LR\n  A[Start] e1@--> B[End]";
+
+    const result = await render(frame, { revision: 1, source });
+
+    expect(result).toMatchObject({ type: "rendered", revision: 1, source });
+  });
+
   it("coalesces queued input and never reports an obsolete result", async () => {
     const frame = await mountRuntime();
     const obsoleteSource = `flowchart TD\n${Array.from({ length: 250 }, (_, index) => `A${index} --> A${index + 1}`).join("\n")}`;
@@ -173,7 +211,7 @@ describe("Mermaid sandbox runtime", () => {
   });
 
   it("draws labels dark on the light scheme and light on the dark scheme", async () => {
-    const frame = await mountRuntime({ inspectable: true });
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
     const source = "flowchart TD\nA[Start] --> B[End]";
 
     await render(frame, { revision: 1, source, colorScheme: "light" });
@@ -186,7 +224,7 @@ describe("Mermaid sandbox runtime", () => {
   });
 
   it("draws no links or external images", async () => {
-    const frame = await mountRuntime({ inspectable: true });
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
     const source = [
       "flowchart TD",
       'A[Go] --> B@{ img: "https://example.com/x.png", label: "Picture", w: 60, h: 60 }',
@@ -202,7 +240,7 @@ describe("Mermaid sandbox runtime", () => {
   });
 
   it("keeps pie percentages readable on every slice in both schemes", async () => {
-    const frame = await mountRuntime({ inspectable: true });
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
     const source = ["pie", ...Array.from({ length: 8 }, (_, index) => `"S${index}" : 1`)].join(
       "\n",
     );

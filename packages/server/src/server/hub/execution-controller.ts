@@ -13,6 +13,7 @@ import {
 } from "../agent/provider-options.js";
 
 import type { HubExecutionAgents, OwnedAgentEvent } from "./daemon-executions.js";
+import { foldFeatureValues } from "../agent/option-controls.js";
 
 interface HubExecutionControllerOptions {
   agents: HubExecutionAgents;
@@ -26,7 +27,7 @@ export class HubExecutionController {
   private readonly agents: HubExecutionAgents;
   private readonly send: (message: SessionOutboundMessage) => void;
   private readonly validateAgentConfiguration: HubExecutionControllerOptions["validateAgentConfiguration"];
-  private readonly unsubscribe: () => void;
+  private unsubscribe: (() => void) | null = null;
   private readonly pendingCreates = new Set<Promise<void>>();
   private readonly pendingControls = new Set<Promise<void>>();
   private readonly pendingValidations = new Set<Promise<void>>();
@@ -37,7 +38,19 @@ export class HubExecutionController {
     this.agents = options.agents;
     this.validateAgentConfiguration = options.validateAgentConfiguration;
     this.send = options.send;
-    this.unsubscribe = this.agents.subscribe((event) => this.sendOwnedEvent(event));
+  }
+
+  get isObserving(): boolean {
+    return this.unsubscribe !== null;
+  }
+
+  setObserving(observing: boolean): void {
+    if (observing && !this.closed)
+      this.unsubscribe ??= this.agents.subscribe((event) => this.sendOwnedEvent(event));
+    else {
+      this.unsubscribe?.();
+      this.unsubscribe = null;
+    }
   }
 
   cleanup(): Promise<void> {
@@ -47,7 +60,7 @@ export class HubExecutionController {
 
   private async cleanupOnce(): Promise<void> {
     this.closed = true;
-    this.unsubscribe();
+    this.setObserving(false);
     await Promise.allSettled([
       ...this.pendingCreates,
       ...this.pendingControls,
@@ -74,6 +87,7 @@ export class HubExecutionController {
     try {
       issues = await this.validateAgentConfiguration({
         provider: message.provider,
+        cwd: message.cwd,
         model: message.model,
         modeId: message.modeId,
         thinkingOptionId: message.thinkingOptionId,
@@ -155,8 +169,8 @@ export class HubExecutionController {
         model: message.model,
         modeId: message.modeId,
         thinkingOptionId: message.thinkingOptionId,
-        featureValues: message.featureValues,
-        providerOptions: message.providerOptions,
+        // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
+        providerOptions: foldFeatureValues(message).providerOptions,
         toolPolicy: message.toolPolicy,
         env: message.env,
         mcpServers: message.mcpServers,

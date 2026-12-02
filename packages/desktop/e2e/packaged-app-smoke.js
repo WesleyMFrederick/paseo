@@ -5,9 +5,14 @@ const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { chromium } = require("playwright");
+const { extractFile } = require("@electron/asar");
+const { WebSocket } = require("ws");
+const assert = require("node:assert/strict");
 
 const EXECUTABLE_NAME = "Paseo";
 const SMOKE_TIMEOUT_MS = 60_000;
+const DAEMON_STATUS_CALL_TIMEOUT_MS = 10_000;
+const ARTIFACT_PAGE_TIMEOUT_MS = 5_000;
 const EXIT_TIMEOUT_MS = 10_000;
 const TERMINAL_CAPTURE_ATTEMPTS = 20;
 const TERMINAL_CAPTURE_INTERVAL_MS = 500;
@@ -28,6 +33,29 @@ const REQUIRED_DESKTOP_BRIDGE_KEYS = [
 
 function createTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function assertBuiltinPluginsStarted(listen) {
+  const { DaemonClient } = await import("@getpaseo/client/internal/daemon-client");
+  const { builtinPlugins } =
+    await import("../../server/dist/server/server/plugins/builtin/index.js");
+  const client = new DaemonClient({
+    url: `ws://${listen}/ws`,
+    clientId: "packaged-builtin-smoke",
+    webSocketFactory: (url, options) =>
+      new WebSocket(url, options?.protocols, { headers: options?.headers }),
+  });
+  try {
+    await client.connect();
+    const catalog = await client.getPluginCatalog();
+    assert.deepEqual(
+      catalog.map(({ id }) => id).sort(),
+      [...builtinPlugins].sort(),
+      "Every built-in plugin must start in the packaged desktop daemon",
+    );
+  } finally {
+    await client.close();
+  }
 }
 
 function assertExecutable(filePath, label) {
@@ -67,52 +95,17 @@ function getMacMainExecutablePath(appPath) {
   return path.join(appPath, "Contents", "MacOS", EXECUTABLE_NAME);
 }
 
-function ensureLinuxSandboxPermissions(appPath) {
-  if (process.platform !== "linux") {
-    return;
-  }
-
-  const sandboxPath = path.join(appPath, "chrome-sandbox");
-  if (!fs.existsSync(sandboxPath)) {
-    throw new Error(`Chromium sandbox helper does not exist: ${sandboxPath}`);
-  }
-
-  const hasRequiredPermissions = () => {
-    const stat = fs.statSync(sandboxPath);
-    return stat.uid === 0 && (stat.mode & 0o7777) === 0o4755;
-  };
-  if (hasRequiredPermissions()) {
-    return;
-  }
-
-  const chown = spawnSync("sudo", ["-n", "chown", "root:root", sandboxPath], {
-    encoding: "utf8",
-  });
-  const chmod =
-    chown.status === 0
-      ? spawnSync("sudo", ["-n", "chmod", "4755", sandboxPath], { encoding: "utf8" })
-      : null;
-  if (chown.error || chown.status !== 0 || chmod?.error || chmod?.status !== 0) {
-    throw new Error(
-      `Failed to configure Chromium sandbox helper ${sandboxPath}. Run: sudo chown root:root ${sandboxPath} && sudo chmod 4755 ${sandboxPath}.\n${chown.stderr?.trim() || chmod?.stderr?.trim() || chown.error || chmod?.error || "Permissions remained incorrect."}`,
-    );
-  }
-  if (!hasRequiredPermissions()) {
-    throw new Error(`Chromium sandbox helper permissions remained incorrect: ${sandboxPath}`);
-  }
-}
-
-function getLaunchCommand(executablePath) {
+function getLaunchCommand(executablePath, args) {
   if (process.platform !== "linux") {
     return {
       command: executablePath,
-      args: [],
+      args,
     };
   }
 
   return {
     command: "xvfb-run",
-    args: ["-a", "--server-args=-screen 0 1280x800x24", executablePath],
+    args: ["-a", "--server-args=-screen 0 1280x800x24", executablePath, ...args],
   };
 }
 
@@ -157,19 +150,15 @@ function getShellCommand(script) {
 }
 
 function createDefaultDaemonEnv(extraEnv) {
-  const env = {
-    ...process.env,
+  return {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PASEO_"))),
     ...extraEnv,
   };
-
-  delete env.PASEO_HOME;
-  delete env.PASEO_LISTEN;
-  return env;
 }
 
 function createIsolatedDesktopEnv({ home, listen, userData, cdpPort }) {
   return {
-    ...process.env,
+    ...createDefaultDaemonEnv({ HOME: home, USERPROFILE: home }),
     PASEO_HOME: home,
     PASEO_LISTEN: listen,
     PASEO_ELECTRON_USER_DATA_DIR: userData,
@@ -222,7 +211,10 @@ async function waitForFile(filePath, label) {
   const deadline = Date.now() + SMOKE_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (fs.existsSync(filePath)) {
-      return fs.readFileSync(filePath, "utf8");
+      const contents = fs.readFileSync(filePath, "utf8");
+      if (contents.trim().length > 0) {
+        return contents;
+      }
     }
     await delay(250);
   }
@@ -301,34 +293,157 @@ function readIfExists(filePath) {
   return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
 }
 
-function formatLogs({ stdout, stderr, userData, daemonHome }) {
+function captureProcessList() {
+  if (process.platform === "win32") {
+    return null;
+  }
+
+  const result = spawnSync("ps", ["-axo", "pid,ppid,%cpu,%mem,rss,state,comm,args"], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  if (result.error) {
+    return `<ps error: ${result.error.message}>`;
+  }
+  if (result.status !== 0) {
+    return `<ps exited ${result.status}: ${result.stderr.trim() || "<empty>"}>`;
+  }
+  return result.stdout.trim();
+}
+
+function captureVmStat() {
+  if (process.platform !== "darwin") {
+    return null;
+  }
+
+  const result = spawnSync("vm_stat", [], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  if (result.error) {
+    return `<vm_stat error: ${result.error.message}>`;
+  }
+  if (result.status !== 0) {
+    return `<vm_stat exited ${result.status}: ${result.stderr.trim() || "<empty>"}>`;
+  }
+  return result.stdout.trim();
+}
+
+function extractPaseoElectronPids(processList) {
+  if (!processList) {
+    return [];
+  }
+
+  const pids = [];
+  for (const line of processList.split(/\r?\n/).slice(1)) {
+    if (!line.includes("Paseo.app/Contents/")) {
+      continue;
+    }
+    const match = line.trim().match(/^(\d+)\s+/);
+    if (match) {
+      pids.push(Number(match[1]));
+    }
+  }
+  return pids.slice(0, 6);
+}
+
+function captureDarwinSamples(artifactDir, processList) {
+  if (process.platform !== "darwin") {
+    return;
+  }
+
+  for (const pid of extractPaseoElectronPids(processList)) {
+    const result = spawnSync("sample", [String(pid), "1"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    const output = result.error
+      ? `<sample error for pid ${pid}: ${result.error.message}>`
+      : [result.stdout, result.stderr].filter(Boolean).join("\n");
+    fs.writeFileSync(path.join(artifactDir, `sample-${pid}.txt`), `${output}\n`);
+  }
+}
+
+function filterRelevantProcesses(processList) {
+  if (!processList) {
+    return null;
+  }
+
+  const lines = processList.split(/\r?\n/);
+  const header = lines[0] ?? "";
+  const matching = lines.slice(1).filter((line) => /paseo|node/i.test(line));
+  return [header, ...matching].filter(Boolean).join("\n") || "<none>";
+}
+
+function raceWithTimeout(promise, timeoutMs, label) {
+  // Prevent unhandled rejections if the inner promise rejects after the timeout wins.
+  promise.catch(() => undefined);
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  });
+}
+
+function formatLogs({
+  stdout,
+  stderr,
+  userData,
+  daemonHome,
+  processList = captureProcessList(),
+  vmStat = captureVmStat(),
+}) {
   const desktopLog = readIfExists(path.join(userData, "logs", "main.log"));
   const daemonLog = readIfExists(path.join(daemonHome, "daemon.log"));
+  const relevantProcesses = filterRelevantProcesses(processList);
   return [
     `App stdout:\n${stdout.join("").trim() || "<empty>"}`,
     `App stderr:\n${stderr.join("").trim() || "<empty>"}`,
     `Desktop log:\n${desktopLog?.trim() || "<missing>"}`,
     `Daemon log:\n${daemonLog?.trim() || "<missing>"}`,
+    `Live processes (paseo|node):\n${relevantProcesses || "<unavailable>"}`,
+    ...(vmStat !== null ? [`vm_stat:\n${vmStat}`] : []),
   ].join("\n\n");
 }
 
-async function writeFailureArtifacts({ page, stdout, stderr, userData, daemonHome, error }) {
+async function writeSmokeArtifacts({ page, stdout, stderr, userData, daemonHome, error }) {
   const artifactDir = process.env.PASEO_DESKTOP_SMOKE_ARTIFACT_DIR?.trim();
   if (!artifactDir) {
     return;
   }
 
+  const processList = captureProcessList();
+  const vmStat = captureVmStat();
   fs.mkdirSync(artifactDir, { recursive: true });
   fs.writeFileSync(
-    path.join(artifactDir, "failure.txt"),
-    `${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n\n${formatLogs({
-      stdout,
-      stderr,
-      userData,
-      daemonHome,
-    })}\n`,
+    path.join(artifactDir, error ? "failure.txt" : "success.txt"),
+    `${error instanceof Error ? (error.stack ?? error.message) : String(error ?? "Packaged desktop smoke passed")}\n\n${formatLogs(
+      {
+        stdout,
+        stderr,
+        userData,
+        daemonHome,
+        processList,
+        vmStat,
+      },
+    )}\n`,
   );
 
+  if (processList !== null) {
+    fs.writeFileSync(path.join(artifactDir, "ps.txt"), `${processList}\n`);
+  }
+  if (vmStat !== null) {
+    fs.writeFileSync(path.join(artifactDir, "vm_stat.txt"), `${vmStat}\n`);
+  }
+  if (error) {
+    captureDarwinSamples(artifactDir, processList);
+  }
   const desktopLog = readIfExists(path.join(userData, "logs", "main.log"));
   if (desktopLog !== null) {
     fs.writeFileSync(path.join(artifactDir, "desktop-main.log"), desktopLog);
@@ -339,8 +454,8 @@ async function writeFailureArtifacts({ page, stdout, stderr, userData, daemonHom
   }
 
   if (page) {
-    const renderer = await page
-      .evaluate(() => ({
+    const renderer = await raceWithTimeout(
+      page.evaluate(() => ({
         url: window.location.href,
         title: document.title,
         rootChildCount: document.querySelector("#root")?.childElementCount ?? 0,
@@ -349,15 +464,19 @@ async function writeFailureArtifacts({ page, stdout, stderr, userData, daemonHom
           typeof window.paseoDesktop === "object" && window.paseoDesktop !== null
             ? Object.keys(window.paseoDesktop)
             : [],
-      }))
-      .catch((evaluationError) => ({ evaluationError: String(evaluationError) }));
+      })),
+      ARTIFACT_PAGE_TIMEOUT_MS,
+      "renderer artifact capture",
+    ).catch((evaluationError) => ({ evaluationError: String(evaluationError) }));
     fs.writeFileSync(
       path.join(artifactDir, "renderer.json"),
       `${JSON.stringify(renderer, null, 2)}\n`,
     );
-    await page
-      .screenshot({ path: path.join(artifactDir, "renderer.png"), fullPage: true })
-      .catch(() => undefined);
+    await raceWithTimeout(
+      page.screenshot({ path: path.join(artifactDir, "renderer.png"), fullPage: true }),
+      ARTIFACT_PAGE_TIMEOUT_MS,
+      "renderer screenshot capture",
+    ).catch(() => undefined);
   }
 }
 
@@ -513,10 +632,24 @@ async function waitForRendererStartedDaemon({
 }) {
   let lastStatus = null;
   let lastError = null;
+  let loggedFirstOutcome = false;
+  let attempt = 0;
 
   while (Date.now() < deadline) {
+    attempt += 1;
+    const callTimeoutMs = Math.min(DAEMON_STATUS_CALL_TIMEOUT_MS, remainingTime(deadline));
     try {
-      lastStatus = await page.evaluate(() => window.paseoDesktop.invoke("desktop_daemon_status"));
+      lastStatus = await raceWithTimeout(
+        page.evaluate(() => window.paseoDesktop.invoke("desktop_daemon_status")),
+        callTimeoutMs,
+        "desktop_daemon_status",
+      );
+      if (!loggedFirstOutcome) {
+        loggedFirstOutcome = true;
+        console.log(
+          `Packaged desktop smoke: first desktop_daemon_status response (attempt ${attempt}): ${JSON.stringify(lastStatus)}`,
+        );
+      }
       if (
         lastStatus?.status === "running" &&
         lastStatus.desktopManaged === true &&
@@ -530,8 +663,16 @@ async function waitForRendererStartedDaemon({
       }
     } catch (error) {
       lastError = error;
+      if (!loggedFirstOutcome || String(error).includes("timed out")) {
+        loggedFirstOutcome = true;
+        console.warn(
+          `Packaged desktop smoke: desktop_daemon_status attempt ${attempt} failed: ${error}`,
+        );
+      }
     }
-    await delay(250);
+    if (Date.now() < deadline) {
+      await delay(Math.min(250, remainingTime(deadline)));
+    }
   }
 
   throw new Error(
@@ -653,24 +794,15 @@ async function smokeColdCliDaemonStart({ appPath }) {
   const pidPath = path.join(home, "paseo.pid");
   const port = await reserveLocalTcpPort();
   const listen = `127.0.0.1:${port}`;
-  const env = createDefaultDaemonEnv();
+  const env = createDefaultDaemonEnv({ HOME: home, USERPROFILE: home });
+  configureIsolatedDaemonHome(home, listen);
 
   try {
     console.log("Packaged desktop smoke: cold-starting daemon through bundled CLI shim");
     await runCliShimCommand({
       appPath,
       env,
-      args: [
-        "daemon",
-        "start",
-        "--home",
-        home,
-        "--listen",
-        listen,
-        "--no-relay",
-        "--no-mcp",
-        "--no-inject-mcp",
-      ],
+      args: ["daemon", "start", "--home", home],
       label: "Bundled CLI shim cold daemon start",
     });
 
@@ -802,10 +934,98 @@ async function stopCliDaemon({ appPath, env }) {
   });
 }
 
-async function smokePackagedDesktopApp({ appPath }) {
-  const executablePath = getExecutablePath(appPath);
+async function openSmokeWorkspace({ appPath, env, page, daemonHome }) {
+  const projectPath = path.join(daemonHome, "sandbox-smoke-project");
+  fs.mkdirSync(projectPath);
+  fs.writeFileSync(path.join(projectPath, "README.md"), "Packaged Linux sandbox smoke\n");
+  const workspace = await runCliShimJsonCommand({
+    appPath,
+    env,
+    args: [
+      "workspace",
+      "create",
+      "--isolation",
+      "local",
+      "--path",
+      projectPath,
+      "--title",
+      "Sandbox smoke workspace",
+    ],
+    label: "Create packaged smoke workspace",
+  });
+  // The fresh daemon had no projects at launch, so first-run setup is open over the sidebar.
+  await page.evaluate(() =>
+    localStorage.setItem("@paseo:onboarding", JSON.stringify({ completedAt: "1970-01-01" })),
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "Sandbox smoke workspace", exact: true }).click();
+  await page.waitForURL((url) => url.pathname.endsWith(`/workspace/${workspace.workspaceId}`));
+  await page.getByRole("button", { name: "Agent", exact: true }).click();
+  await page.getByRole("textbox", { name: "Message agent..." }).click();
+  console.log(`Packaged desktop smoke: renderer opened workspace ${workspace.workspaceId}`);
+}
+
+async function assertSandboxState({ browser, page, expectedSandbox, stdout, stderr }) {
+  const diagnostics = await page.evaluate(() =>
+    window.paseoDesktop.invoke("desktop_sandbox_diagnostics"),
+  );
+  if (diagnostics.enabled !== expectedSandbox) {
+    throw new Error(
+      `Unexpected sandbox decision: ${JSON.stringify(diagnostics)}; expected enabled=${expectedSandbox}`,
+    );
+  }
+  if (!stdout.join("").includes("[desktop] app startup")) {
+    throw new Error("Missing production app startup log");
+  }
+  const session = await browser.newBrowserCDPSession();
+  const { processInfo } = await session.send("SystemInfo.getProcessInfo");
+  await session.detach();
+  const renderers = processInfo.filter((info) => info.type === "renderer");
+  if (renderers.length === 0) throw new Error("No renderer process found");
+  for (const renderer of renderers) {
+    const status = fs.readFileSync(`/proc/${renderer.id}/status`, "utf8");
+    const security = status
+      .split("\n")
+      .filter((line) => /^(NoNewPrivs|Seccomp|Uid|Gid):/.test(line))
+      .join("; ");
+    const report = `Sandbox evidence: enabled=${expectedSandbox}; ${diagnostics.reason}; renderer ${renderer.id}: ${security}`;
+    console.log(report);
+    stdout.push(`${report}\n`);
+    if (
+      expectedSandbox &&
+      (!/^NoNewPrivs:\s+1$/m.test(status) || !/^Seccomp:\s+2$/m.test(status))
+    ) {
+      throw new Error(`Renderer lacks OS sandbox: ${report}\n${stderr.join("")}`);
+    }
+  }
+}
+
+function assertLinuxDesktopIdentity(appPath) {
+  if (process.platform === "linux") {
+    assert.deepEqual(
+      fs.readFileSync(path.join(appPath, "resources", "icon.png")),
+      fs.readFileSync(path.join(__dirname, "..", "assets", "icon.png")),
+      "Packaged Linux windows must have the Paseo icon at their runtime lookup path",
+    );
+    const metadata = JSON.parse(
+      extractFile(path.join(appPath, "resources", "app.asar"), "package.json").toString(),
+    );
+    if (metadata.desktopName !== `${EXECUTABLE_NAME}.desktop`) {
+      throw new Error(
+        `Packaged Linux desktop identity ${JSON.stringify(metadata.desktopName)} does not match ${EXECUTABLE_NAME}.desktop`,
+      );
+    }
+  }
+}
+
+async function smokePackagedDesktopApp({
+  appPath,
+  executablePath = getExecutablePath(appPath),
+  launchArgs = [],
+  expectedSandbox,
+}) {
   assertExecutable(executablePath, "Packaged app executable");
-  ensureLinuxSandboxPermissions(appPath);
+  assertLinuxDesktopIdentity(appPath);
   await smokeColdCliDaemonStart({ appPath });
 
   const userData = createTempDir("paseo-smoke-user-data-");
@@ -829,7 +1049,7 @@ async function smokePackagedDesktopApp({ appPath }) {
 
   const stdout = [];
   const stderr = [];
-  const launch = getLaunchCommand(executablePath);
+  const launch = getLaunchCommand(executablePath, launchArgs);
   console.log(`Packaged desktop smoke: launching ${launch.command} ${launch.args.join(" ")}`);
   const child = spawn(launch.command, launch.args, {
     detached: process.platform !== "win32",
@@ -879,14 +1099,21 @@ async function smokePackagedDesktopApp({ appPath }) {
       deadline,
     });
     console.log("Packaged desktop smoke: renderer-started desktop daemon reported running");
+    await assertBuiltinPluginsStarted(listen);
+    console.log("Packaged desktop smoke: every built-in plugin started");
     await smokeCliShim({ appPath, env });
     await smokeCliTerminal({ appPath, env });
+    if (expectedSandbox !== undefined) {
+      await assertSandboxState({ browser, page, expectedSandbox, stdout, stderr });
+      await openSmokeWorkspace({ appPath, env, page, daemonHome });
+    }
+    await writeSmokeArtifacts({ page, stdout, stderr, userData, daemonHome });
     await stopDaemonForCleanup();
     console.log(
       `Packaged desktop smoke passed: real renderer and preload loaded; renderer-started desktop daemon pid ${status.pid}, listen ${status.listen}; CLI shim daemon status and terminal smoke succeeded`,
     );
   } catch (error) {
-    await writeFailureArtifacts({ page, stdout, stderr, userData, daemonHome, error }).catch(
+    await writeSmokeArtifacts({ page, stdout, stderr, userData, daemonHome, error }).catch(
       (artifactError) => {
         console.warn(`Packaged desktop smoke: failed to write failure artifacts: ${artifactError}`);
       },

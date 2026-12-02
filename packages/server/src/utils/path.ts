@@ -58,12 +58,83 @@ export function createRealpathAwarePathMatcher(target: string): (candidate: stri
   };
 }
 
+let pathContainmentChecks: number | null = null;
+
+// Containment is re-derived from scratch on every call. A tree walk that asks it per entry, or
+// per ancestor of every entry, costs more than reading the tree does, so tests count the calls.
+export function startPathContainmentMetrics(): void {
+  pathContainmentChecks = 0;
+}
+
+export function stopPathContainmentMetrics(): number {
+  const checks = pathContainmentChecks ?? 0;
+  pathContainmentChecks = null;
+  return checks;
+}
+
+export interface PathContainmentOptions {
+  roots: Iterable<string>;
+  compareAsWindows: boolean;
+}
+
+export interface PathContainmentMatcher {
+  /** True when `candidate` is one of the compiled roots or lies beneath one. */
+  matches(candidate: string): boolean;
+  /** True only when `candidate` itself is one of the compiled roots (O(1) lookup). */
+  matchesExact(candidate: string): boolean;
+}
+
+function toComparableContainmentPath(value: string, compareAsWindows: boolean): string {
+  if (
+    !compareAsWindows &&
+    value.length > 1 &&
+    !value.endsWith("/") &&
+    !value.includes("/.") &&
+    !value.includes("//")
+  ) {
+    return value;
+  }
+  return normalizePathForComparison(value, compareAsWindows);
+}
+
+/** Compile lexical subtree membership without scanning unrelated roots per candidate. */
+export function createPathContainmentMatcher({
+  roots,
+  compareAsWindows,
+}: PathContainmentOptions): PathContainmentMatcher {
+  const pathApi = compareAsWindows ? nodePath.win32 : nodePath.posix;
+  const indexed = new Set(
+    Array.from(roots, (root) => normalizePathForComparison(root, compareAsWindows)),
+  );
+  if (indexed.size === 0) {
+    return {
+      matches: () => false,
+      matchesExact: () => false,
+    };
+  }
+  return {
+    matches(candidate) {
+      let current = toComparableContainmentPath(candidate, compareAsWindows);
+      for (;;) {
+        if (indexed.has(current)) return true;
+        const parent = pathApi.dirname(current);
+        if (parent === current) return false;
+        current = parent;
+      }
+    },
+    matchesExact(candidate) {
+      return indexed.has(toComparableContainmentPath(candidate, compareAsWindows));
+    },
+  };
+}
+
 export function isPathInsideRoot(root: string, candidate: string): boolean {
+  if (pathContainmentChecks !== null) pathContainmentChecks += 1;
   return getRelativePathInsideRoot(root, candidate) !== null;
 }
 
 export function normalizePathForIdentity(value: string): string {
-  const canonicalPath = resolveRealpathVariants(value)[0] ?? value;
+  const canonicalPath = resolveNearestExistingAncestorRealpath(value);
   return normalizePathForComparison(canonicalPath, looksLikeDefiniteWindowsPath(canonicalPath));
 }
 
@@ -92,17 +163,18 @@ export function isRealpathInsideRoot(root: string, candidate: string): boolean {
   return getRealpathAwareRelativePath(root, candidate) !== null;
 }
 
-function getRelativePathInsideRoot(root: string, candidate: string): string | null {
+export function getRelativePathInsideRoot(root: string, candidate: string): string | null {
   const compareAsWindows = shouldCompareAsWindows(root, candidate);
   const platformPath = compareAsWindows ? nodePath.win32 : nodePath.posix;
   const normalizedRoot = normalizePathForComparison(root, compareAsWindows);
   const normalizedCandidate = normalizePathForComparison(candidate, compareAsWindows);
   const comparableRelative = platformPath.relative(normalizedRoot, normalizedCandidate);
 
-  if (
-    comparableRelative !== "" &&
-    (comparableRelative.startsWith("..") || platformPath.isAbsolute(comparableRelative))
-  ) {
+  const isOutsideRoot =
+    comparableRelative === ".." ||
+    comparableRelative.startsWith(`..${platformPath.sep}`) ||
+    platformPath.isAbsolute(comparableRelative);
+  if (isOutsideRoot) {
     return null;
   }
 
@@ -134,11 +206,39 @@ function resolveRealpathVariants(value: string): string[] {
   return variants;
 }
 
+function resolveNearestExistingAncestorRealpath(value: string): string {
+  if (process.platform !== "win32" && looksLikeDefiniteWindowsPath(value)) {
+    return value;
+  }
+  const tail: string[] = [];
+  let current = value;
+  while (true) {
+    const resolved = resolveRealpathVariants(current)[0];
+    if (resolved) {
+      return tail.length === 0 ? resolved : nodePath.join(resolved, ...tail.toReversed());
+    }
+    const parent = nodePath.dirname(current);
+    if (parent === current) {
+      return value;
+    }
+    tail.push(nodePath.basename(current));
+    current = parent;
+  }
+}
+
 function shouldCompareAsWindows(left: string, right: string): boolean {
   return looksLikeDefiniteWindowsPath(left) || looksLikeDefiniteWindowsPath(right);
 }
 
-function looksLikeDefiniteWindowsPath(value: string): boolean {
+/**
+ * True when `value`'s shape identifies it as a Windows path (drive letter,
+ * `\\?\` device namespace, or UNC), independent of the host platform. Callers
+ * that fold case for Windows-looking paths (this module's own comparisons,
+ * and `pruneKnownDirectories` in `workspace-git-service.ts`, which needs the
+ * same decision without paying for a realpath syscall) must all agree on this
+ * one rule — do not reimplement the pattern.
+ */
+export function looksLikeDefiniteWindowsPath(value: string): boolean {
   return (
     /^[a-zA-Z]:[\\/]/u.test(value) ||
     /^[/\\]{2}\?[/\\]/u.test(value) ||
@@ -146,12 +246,12 @@ function looksLikeDefiniteWindowsPath(value: string): boolean {
   );
 }
 
-function normalizePathForComparison(value: string, compareAsWindows: boolean): string {
+export function normalizePathForComparison(value: string, compareAsWindows: boolean): string {
   const normalized = normalizePathPreservingCase(value, compareAsWindows);
   return compareAsWindows ? normalized.toLowerCase() : normalized;
 }
 
-function normalizePathPreservingCase(value: string, compareAsWindows: boolean): string {
+export function normalizePathPreservingCase(value: string, compareAsWindows: boolean): string {
   const platformPath = compareAsWindows ? nodePath.win32 : nodePath.posix;
   const comparableValue = compareAsWindows ? stripWindowsNamespacePrefix(value) : value;
   const platformNormalized = platformPath.normalize(comparableValue);

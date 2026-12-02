@@ -1,8 +1,14 @@
 import { z } from "zod";
+import { CHECK_TRAIT_ACTION_REQUIRED, CHECK_TRAIT_WARNING } from "@getpaseo/protocol/check-traits";
+import { mapGiteaCommitState } from "@getpaseo/protocol/gitea-status";
 import pLimit from "p-limit";
 import { parseGitHubRemoteIdentity, parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
 import { findExecutable } from "../executable-resolution/executable-resolution.js";
 import { runGitCommand } from "../utils/run-git-command.js";
+import {
+  buildForkLocalBranchName,
+  buildPullHeadCheckoutRefs,
+} from "../utils/change-request-checkout.js";
 import { execCommand } from "../utils/spawn.js";
 import {
   createCachedCliPathResolver,
@@ -12,6 +18,7 @@ import {
   CLI_AUTH_PROBE_TIMEOUT_MS,
   defaultResolveRemoteUrl,
   parseCliJsonOutput,
+  runWithResolvedCliPath,
   ForgeCommandError,
   type ForgeCommandFailureParams,
 } from "./forge-cli-command.js";
@@ -20,11 +27,13 @@ import {
   compareTimelineItems,
   createUnavailableSearchResult,
   normalizeForgeSearchKinds,
+  isOnDefaultBranch,
   parseOptionalTime,
 } from "./forge-service.js";
 import type {
   CheckDetails,
   CreatePullRequestOptions,
+  CurrentPullRequestLookup,
   CurrentPullRequestStatus,
   DisablePullRequestAutoMergeOptions,
   EnablePullRequestAutoMergeOptions,
@@ -53,6 +62,23 @@ import type {
   SearchIssuesAndPrsOptions,
   SearchResult,
 } from "./forge-service.js";
+import {
+  findTeaLoginNameForHost,
+  getGiteaActionRunIdFromUrl,
+  getGiteaActionTaskName,
+  getUrlOrigin,
+  GITEA_ACTION_MAX_PAGES,
+  GITEA_ACTION_PAGE_LIMIT,
+  GiteaActionsListResponseSchema,
+  GiteaCombinedCommitStatusSchema,
+  isGiteaActionShadowStatus,
+  latestGiteaActionTasksByWorkflow,
+  parseGiteaActionTasks,
+  type GiteaActionTask,
+  type GiteaCombinedCommitStatus,
+  type GiteaCommitStatus,
+} from "./gitea-checks.js";
+import { createGiteaChangeRequestSource } from "./gitea-change-requests.js";
 import { isGiteaStatusFacts, type GiteaStatusFacts } from "./gitea-facts.js";
 
 const TEA_ENV = {
@@ -69,10 +95,8 @@ const reviewCommentsLimit = pLimit(REVIEW_COMMENTS_FAN_OUT_CONCURRENCY);
 // short cache, each poll re-derives the PR head SHA from scratch (branch name +
 // PR lookup + PR view). The TTL keeps a new push visible within one poll cycle.
 const CURRENT_PR_HEAD_SHA_CACHE_TTL_MS = 30_000;
-// 50 is the page-size cap Gitea enforces on list endpoints; five pages bounds
-// the sweep to the 250 most recent Actions tasks.
-const GITEA_ACTIONS_RUNS_PAGE_LIMIT = 50;
-const GITEA_ACTIONS_RUNS_MAX_PAGES = 5;
+// PullRequestFlowAGit in forgejo models/issues/pull.go
+const GITEA_PULL_REQUEST_FLOW_AGIT = 1;
 
 /**
  * Fields requested from `tea pr list -o json`. tea's default field set omits the
@@ -114,6 +138,7 @@ export class TeaCommandError extends ForgeCommandError {
 export interface TeaCommandRunnerOptions {
   cwd: string;
   envOverlay?: Record<string, string>;
+  executablePath?: string;
 }
 
 export interface TeaCommandResult {
@@ -132,6 +157,8 @@ export interface CreateGiteaServiceOptions {
   resolveRemoteUrl?: (cwd: string) => Promise<string | null>;
   resolveCurrentBranch?: (cwd: string) => Promise<string | null>;
   now?: () => number;
+  watchPollMs?: number;
+  watchInitialDelayMs?: number;
 }
 
 /**
@@ -147,6 +174,7 @@ const GiteaPrListItemSchema = z
     url: z.string(),
     title: z.string(),
     body: z.string().optional().default(""),
+    draft: z.union([z.boolean(), z.string()]).optional(),
     mergeable: z.string().optional(),
     base: z.string().optional(),
     head: z.string().optional(),
@@ -154,6 +182,7 @@ const GiteaPrListItemSchema = z
     updated: z.string().optional(),
     labels: z.string().optional(),
     ci: z.string().optional(),
+    headSha: z.string().optional(),
   })
   .passthrough();
 
@@ -166,14 +195,6 @@ const GiteaIssueListItemSchema = z
     body: z.string().optional().default(""),
     labels: z.string().optional(),
     updated: z.string().optional(),
-  })
-  .passthrough();
-
-const GiteaLoginSchema = z
-  .object({
-    name: z.string().optional(),
-    url: z.string().optional(),
-    ssh_host: z.string().optional(),
   })
   .passthrough();
 
@@ -223,14 +244,27 @@ const GiteaPullRequestRepoSchema = z
 
 const GiteaPullRequestApiSchema = z
   .object({
+    flow: z.number().optional(),
     head: z
-      .object({ repo: GiteaPullRequestRepoSchema.nullable().optional() })
+      .object({
+        ref: z.string().optional(),
+        repo: GiteaPullRequestRepoSchema.nullable().optional(),
+      })
       .passthrough()
       .optional(),
     base: z
       .object({ repo: GiteaPullRequestRepoSchema.nullable().optional() })
       .passthrough()
       .optional(),
+  })
+  .passthrough();
+
+// `full_name` is required so an HTTP error body, which `tea api` returns with exit code 0, fails the parse.
+const GiteaRepositoryApiSchema = z
+  .object({
+    full_name: z.string(),
+    default_branch: z.string().nullish(),
+    parent: z.object({ full_name: z.string().optional() }).nullable().optional(),
   })
   .passthrough();
 
@@ -241,6 +275,7 @@ const GiteaCurrentPullRequestApiSchema = z
     title: z.string(),
     body: z.string().nullable().optional(),
     state: z.string(),
+    draft: z.boolean().optional(),
     merged: z.boolean().optional(),
     mergeable: z.boolean().nullable().optional(),
     updated_at: z.string().optional(),
@@ -264,50 +299,32 @@ const GiteaCurrentPullRequestApiSchema = z
   })
   .passthrough();
 
-const GiteaCommitStatusSchema = z
+const GiteaActionRunPullRequestRefSchema = z
   .object({
-    id: z.number(),
-    status: z.string(),
-    target_url: z.string().nullable().optional(),
-    description: z.string().nullable().optional(),
-    url: z.string().nullable().optional(),
-    context: z.string().optional().default(""),
+    repo: z.object({ id: z.number().optional() }).passthrough().nullable().optional(),
   })
   .passthrough();
 
-const GiteaCombinedCommitStatusSchema = z
+const GiteaActionRunMetadataSchema = z
   .object({
-    state: z.string().optional().default(""),
-    sha: z.string().optional(),
-    total_count: z.number().optional(),
-    statuses: z.array(GiteaCommitStatusSchema).optional().default([]),
-  })
-  .passthrough();
-
-const GiteaActionsRunSchema = z
-  .object({
-    id: z.number(),
-    name: z.string().nullable().optional(),
-    head_branch: z.string().nullable().optional(),
-    head_sha: z.string(),
+    id: z.number().optional(),
     run_number: z.number().optional(),
-    event: z.string().nullable().optional(),
-    display_title: z.string().nullable().optional(),
-    status: z.string(),
-    workflow_id: z.string().nullable().optional(),
-    url: z.string().nullable().optional(),
-    created_at: z.string().nullable().optional(),
-    run_started_at: z.string().nullable().optional(),
-  })
-  .passthrough();
-
-// The item shape is validated per-run rather than as `z.array(GiteaActionsRunSchema)`
-// so one malformed run (missing id/status/head_sha) drops only itself instead of
-// throwing out the whole page and zeroing every Actions check for the PR.
-const GiteaActionsRunsSchema = z
-  .object({
-    workflow_runs: z.array(z.unknown()).optional().default([]),
-    total_count: z.number().optional(),
+    index_in_repo: z.number().optional(),
+    head_sha: z.string().optional(),
+    commit_sha: z.string().optional(),
+    status: z.string().optional(),
+    need_approval: z.boolean().optional().default(false),
+    pull_requests: z
+      .array(
+        z
+          .object({
+            head: GiteaActionRunPullRequestRefSchema.optional(),
+            base: GiteaActionRunPullRequestRefSchema.optional(),
+          })
+          .passthrough(),
+      )
+      .nullable()
+      .optional(),
   })
   .passthrough();
 
@@ -355,9 +372,6 @@ type GiteaPrListItem = z.infer<typeof GiteaPrListItemSchema>;
 type GiteaIssueListItem = z.infer<typeof GiteaIssueListItemSchema>;
 type GiteaPullRequestView = z.infer<typeof GiteaPullRequestViewSchema>;
 type GiteaCurrentPullRequestApi = z.infer<typeof GiteaCurrentPullRequestApiSchema>;
-type GiteaCommitStatus = z.infer<typeof GiteaCommitStatusSchema>;
-type GiteaCombinedCommitStatus = z.infer<typeof GiteaCombinedCommitStatusSchema>;
-type GiteaActionsRun = z.infer<typeof GiteaActionsRunSchema>;
 type GiteaIssueComment = z.infer<typeof GiteaIssueCommentSchema>;
 type GiteaReview = z.infer<typeof GiteaReviewSchema>;
 type GiteaReviewComment = z.infer<typeof GiteaReviewCommentSchema>;
@@ -632,11 +646,30 @@ function mapGiteaState(state: string): string {
   return "closed";
 }
 
-function mapGiteaMergeable(item: GiteaPrListItem): PullRequestMergeable {
+const GITEA_WIP_TITLE_PREFIX_RE = /^(?:wip:|\[wip\])/i;
+
+function isGiteaDraftPr(item: GiteaPrListItem): boolean {
+  if (typeof item.draft === "boolean") {
+    return item.draft;
+  }
+  if (typeof item.draft === "string" && item.draft.trim().length > 0) {
+    return parseGiteaBool(item.draft);
+  }
+  // tea does not expose draft status. Use the forge defaults unless it
+  // reports that the pull request is mergeable.
+  return !parseGiteaBool(item.mergeable) && GITEA_WIP_TITLE_PREFIX_RE.test(item.title);
+}
+
+function mapGiteaMergeable(item: GiteaPrListItem, isDraft: boolean): PullRequestMergeable {
   if (item.mergeable === undefined) {
     return "UNKNOWN";
   }
-  return parseGiteaBool(item.mergeable) ? "MERGEABLE" : "CONFLICTING";
+  if (parseGiteaBool(item.mergeable)) {
+    return "MERGEABLE";
+  }
+  // Gitea reports mergeable=false for WIP/Draft PRs even without Git merge conflicts;
+  // avoid misreporting draft PRs as CONFLICTING.
+  return isDraft ? "UNKNOWN" : "CONFLICTING";
 }
 
 function mapGiteaCiStatus(ci: string | undefined): PullRequestChecksStatus {
@@ -659,23 +692,7 @@ function mapGiteaCiStatus(ci: string | undefined): PullRequestChecksStatus {
   }
 }
 
-function mapGiteaCommitStatus(state: string): PullRequestCheck["status"] {
-  switch (state.toLowerCase()) {
-    case "success":
-      return "success";
-    case "failure":
-    case "error":
-    // See mapGiteaCiStatus: "warning" is terminal and non-passing (blocks merge).
-    case "warning":
-      return "failure";
-    case "pending":
-      return "pending";
-    default:
-      return "pending";
-  }
-}
-
-function mapGiteaActionsRunStatus(status: string): PullRequestCheck["status"] {
+function mapGiteaActionTaskStatus(status: string): PullRequestCheck["status"] {
   switch (status.toLowerCase()) {
     case "success":
       return "success";
@@ -701,100 +718,102 @@ function mapGiteaActionsRunStatus(status: string): PullRequestCheck["status"] {
   }
 }
 
-function toGiteaPullRequestCheck(status: GiteaCommitStatus): PullRequestCheck {
+function toGiteaPullRequestCheck(
+  status: GiteaCommitStatus,
+  actionRequiredRunIds: ReadonlySet<number>,
+): PullRequestCheck {
+  const rawStatus = status.status.toLowerCase();
+  const runId = getGiteaActionRunIdFromUrl(status.target_url);
+  if (runId !== null && actionRequiredRunIds.has(runId)) {
+    // The Actions run behind this shadow status is held awaiting approval; the
+    // raw shadow reads plain pending, so surface the gate as a neutral trait.
+    return {
+      name: status.context || `status-${status.id}`,
+      status: "pending",
+      traits: [CHECK_TRAIT_ACTION_REQUIRED],
+      url: status.target_url ?? null,
+      checkRunId: status.id,
+    };
+  }
   return {
     name: status.context || `status-${status.id}`,
-    status: mapGiteaCommitStatus(status.status),
+    status: mapGiteaCommitState(rawStatus),
+    ...(rawStatus === "warning" ? { traits: [CHECK_TRAIT_WARNING] } : {}),
     url: status.target_url ?? null,
     checkRunId: status.id,
   };
 }
 
-function getGiteaActionsRunName(workflowRun: GiteaActionsRun): string {
-  return (
-    workflowRun.name ||
-    workflowRun.display_title ||
-    workflowRun.workflow_id ||
-    `actions-${workflowRun.id}`
-  );
+/**
+ * A Gitea Actions run is awaiting approval when it explicitly reports
+ * need_approval (self-hosted instances that expose it) OR when it is held in a
+ * non-terminal `waiting`/`blocked` state for a cross-repo fork PR. gitea.com
+ * does not set need_approval and represents the approval gate as a `waiting`
+ * run with no tasks, so the cross-repo signal is what disambiguates an approval
+ * hold from a run merely queued for a runner.
+ */
+function isGiteaRunAwaitingApproval(run: z.infer<typeof GiteaActionRunMetadataSchema>): boolean {
+  if (run.need_approval) return true;
+  const status = (run.status ?? "").toLowerCase();
+  if (status !== "waiting" && status !== "blocked") return false;
+  const pr = run.pull_requests?.[0];
+  const headRepoId = pr?.head?.repo?.id;
+  const baseRepoId = pr?.base?.repo?.id;
+  return headRepoId !== undefined && baseRepoId !== undefined && headRepoId !== baseRepoId;
 }
 
-function toGiteaActionsPullRequestCheck(workflowRun: GiteaActionsRun): PullRequestCheck {
+function deriveGiteaActionRequiredRunIds(runs: unknown[], sha: string): Set<number> {
+  const runIds = new Set<number>();
+  for (const raw of runs) {
+    const parsed = GiteaActionRunMetadataSchema.safeParse(raw);
+    if (!parsed.success) continue;
+    const run = parsed.data;
+    if (run.id === undefined) continue;
+    if ((run.head_sha ?? run.commit_sha) !== sha) continue;
+    if (isGiteaRunAwaitingApproval(run)) runIds.add(run.id);
+  }
+  return runIds;
+}
+
+function toGiteaActionTaskCheck(task: GiteaActionTask): PullRequestCheck {
+  const rawStatus = task.status.toLowerCase();
   return {
-    name: getGiteaActionsRunName(workflowRun),
-    status: mapGiteaActionsRunStatus(workflowRun.status),
-    url: workflowRun.url ?? null,
-    workflowRunId: workflowRun.id,
+    name: getGiteaActionTaskName(task),
+    status: mapGiteaActionTaskStatus(rawStatus),
+    ...(rawStatus === "blocked" && task.need_approval
+      ? { traits: [CHECK_TRAIT_ACTION_REQUIRED] }
+      : {}),
+    url: task.url ?? null,
+    workflowRunId: task.id,
   };
-}
-
-function getGiteaActionsWorkflowIdentity(workflowRun: GiteaActionsRun): string {
-  return workflowRun.workflow_id || workflowRun.name || `actions-${workflowRun.id}`;
-}
-
-function parseGiteaActionsRunTime(workflowRun: GiteaActionsRun): number {
-  const timestamp = workflowRun.created_at ?? workflowRun.run_started_at ?? null;
-  if (!timestamp) {
-    return 0;
-  }
-  const time = Date.parse(timestamp);
-  return Number.isNaN(time) ? 0 : time;
-}
-
-function compareGiteaActionsRunRecency(left: GiteaActionsRun, right: GiteaActionsRun): number {
-  const leftRunNumber = left.run_number ?? 0;
-  const rightRunNumber = right.run_number ?? 0;
-  if (leftRunNumber !== rightRunNumber) {
-    return leftRunNumber - rightRunNumber;
-  }
-
-  const leftTime = parseGiteaActionsRunTime(left);
-  const rightTime = parseGiteaActionsRunTime(right);
-  if (leftTime !== rightTime) {
-    return leftTime - rightTime;
-  }
-
-  return left.id - right.id;
-}
-
-function parseGiteaActionsRuns(rawRuns: unknown[]): GiteaActionsRun[] {
-  const runs: GiteaActionsRun[] = [];
-  for (const raw of rawRuns) {
-    const parsed = GiteaActionsRunSchema.safeParse(raw);
-    if (parsed.success) {
-      runs.push(parsed.data);
-    }
-  }
-  return runs;
-}
-
-function latestGiteaActionsRunsByWorkflow(actionsRuns: GiteaActionsRun[]): GiteaActionsRun[] {
-  const latestRuns = new Map<string, GiteaActionsRun>();
-  for (const workflowRun of actionsRuns) {
-    const identity = getGiteaActionsWorkflowIdentity(workflowRun);
-    const current = latestRuns.get(identity);
-    if (!current || compareGiteaActionsRunRecency(current, workflowRun) < 0) {
-      latestRuns.set(identity, workflowRun);
-    }
-  }
-  return [...latestRuns.values()];
 }
 
 function combineGiteaChecks(
   commitStatuses: GiteaCommitStatus[],
-  actionsRuns: GiteaActionsRun[],
+  actionTasks: GiteaActionTask[],
+  actionRequiredRunIds: ReadonlySet<number> = new Set(),
 ): PullRequestCheck[] {
-  const checks = commitStatuses.map(toGiteaPullRequestCheck);
-  const seen = new Set(
-    checks.map((check) => `${check.name}\u0000${check.url ?? ""}\u0000${check.status}`),
+  const nativeOrigins = new Set(
+    actionTasks
+      .map((task) => getUrlOrigin(task.url))
+      .filter((origin): origin is string => !!origin),
   );
-  for (const workflowRun of actionsRuns) {
-    const check = toGiteaActionsPullRequestCheck(workflowRun);
-    const key = `${check.name}\u0000${check.url ?? ""}\u0000${check.status}`;
-    if (!seen.has(key)) {
-      checks.push(check);
-      seen.add(key);
-    }
+  // Shadow target_urls and task urls both embed run.ID (run.Link() upstream);
+  // run_number is the unrelated per-repo run.Index, so only URL-derived ids can
+  // match here.
+  const nativeRunIds = new Set(
+    actionTasks
+      .map((task) => getGiteaActionRunIdFromUrl(task.url))
+      .filter((runId): runId is number => runId !== null),
+  );
+  const checks = commitStatuses
+    .filter((status) => !isGiteaActionShadowStatus(status, nativeOrigins, nativeRunIds))
+    .map((status) => toGiteaPullRequestCheck(status, actionRequiredRunIds));
+  const seenTaskIds = new Set<number>();
+  for (const task of actionTasks) {
+    if (seenTaskIds.has(task.id)) continue;
+    checks.push(toGiteaActionTaskCheck(task));
+    seenTaskIds.add(task.id);
   }
   return checks;
 }
@@ -802,9 +821,10 @@ function combineGiteaChecks(
 function applyGiteaChecks(
   status: CurrentPullRequestStatus,
   combined: GiteaCombinedCommitStatus,
-  actionsRuns: GiteaActionsRun[],
+  actionTasks: GiteaActionTask[],
+  actionRequiredRunIds: ReadonlySet<number> = new Set(),
 ): CurrentPullRequestStatus {
-  const checks = combineGiteaChecks(combined.statuses, actionsRuns);
+  const checks = combineGiteaChecks(combined.statuses, actionTasks, actionRequiredRunIds);
   if (checks.length === 0) {
     return status;
   }
@@ -843,9 +863,11 @@ function currentPullRequestApiToListItem(item: GiteaCurrentPullRequestApi): Gite
     url: item.html_url,
     title: item.title,
     body: item.body ?? "",
+    ...(item.draft !== undefined ? { draft: item.draft } : {}),
     ...(item.mergeable != null ? { mergeable: String(item.mergeable) } : {}),
     base: item.base.ref,
     head,
+    headSha: item.head.sha,
     updated: item.updated_at,
     labels: item.labels.map((label) => label.name).join(","),
   };
@@ -908,6 +930,7 @@ function toGiteaStatusFacts(item: GiteaPrListItem): GiteaStatusFacts {
 function toCurrentPullRequestStatus(item: GiteaPrListItem): CurrentPullRequestStatus {
   const { owner, name } = parseGiteaRepoFromUrl(item.url);
   const state = mapGiteaState(item.state);
+  const isDraft = state === "open" && isGiteaDraftPr(item);
   return {
     number: parseGiteaInt(item.index) ?? undefined,
     ...(owner ? { repoOwner: owner } : {}),
@@ -918,8 +941,10 @@ function toCurrentPullRequestStatus(item: GiteaPrListItem): CurrentPullRequestSt
     state,
     baseRefName: item.base ?? "",
     headRefName: stripHeadOwner(item.head),
+    ...(item.headSha ? { headSha: item.headSha } : {}),
+    isDraft,
     isMerged: state === "merged",
-    mergeable: mapGiteaMergeable(item),
+    mergeable: mapGiteaMergeable(item, isDraft),
     checks: [],
     checksStatus: mapGiteaCiStatus(item.ci),
     reviewDecision: null,
@@ -1031,7 +1056,7 @@ export async function probeGiteaHost(host: string): Promise<boolean> {
     return false;
   }
   try {
-    const { stdout } = await execCommand("tea", ["login", "list", "-o", "json"], {
+    const { stdout } = await execCommand(teaPath, ["login", "list", "-o", "json"], {
       envOverlay: TEA_ENV,
       timeout: CLI_AUTH_PROBE_TIMEOUT_MS,
     });
@@ -1039,32 +1064,6 @@ export async function probeGiteaHost(host: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function findTeaLoginNameForHost(stdout: string, host: string): string | null {
-  let data: unknown;
-  try {
-    data = JSON.parse(stdout);
-  } catch {
-    return null;
-  }
-  const parsed = z.array(GiteaLoginSchema).safeParse(data);
-  if (!parsed.success) {
-    return null;
-  }
-  const target = host.toLowerCase();
-  const match = parsed.data.find((login) => {
-    const candidates = [login.ssh_host, login.name];
-    if (login.url) {
-      try {
-        candidates.push(new URL(login.url).hostname);
-      } catch {
-        // ignore malformed login url
-      }
-    }
-    return candidates.some((candidate) => candidate?.toLowerCase() === target);
-  });
-  return match?.name ?? null;
 }
 
 function hostHasLogin(stdout: string, host: string): boolean {
@@ -1088,12 +1087,19 @@ export interface DetectGiteaFamilyOptions {
   runTea?: TeaApiRunner;
 }
 
-async function defaultRunTea(args: string[]): Promise<{ stdout: string; stderr: string }> {
-  const { stdout, stderr } = await execCommand("tea", args, {
-    envOverlay: TEA_ENV,
-    timeout: GITEA_SOFTWARE_PROBE_TIMEOUT_MS,
-  });
-  return { stdout, stderr };
+function createDefaultRunTea(): TeaApiRunner {
+  const resolveTea = createCachedCliPathResolver(resolveTeaPath);
+  return async (args: string[]): Promise<{ stdout: string; stderr: string }> => {
+    const teaPath = await resolveTea();
+    if (!teaPath) {
+      throw new TeaCliMissingError();
+    }
+    const { stdout, stderr } = await execCommand(teaPath, args, {
+      envOverlay: TEA_ENV,
+      timeout: GITEA_SOFTWARE_PROBE_TIMEOUT_MS,
+    });
+    return { stdout, stderr };
+  };
 }
 
 const HTTP_STATUS_LINE = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/m;
@@ -1156,7 +1162,7 @@ export async function detectGiteaFamilySoftware(
   host: string,
   options: DetectGiteaFamilyOptions = {},
 ): Promise<GiteaFamilySoftware> {
-  const runTea = options.runTea ?? defaultRunTea;
+  const runTea = options.runTea ?? createDefaultRunTea();
 
   const viaTea = await probeForgejoNamespaceByTea(host, runTea);
   if (viaTea !== null) {
@@ -1231,18 +1237,34 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   const now = options.now ?? Date.now;
   const currentPrHeadShaCache = new Map<string, { sha: string; expiresAt: number }>();
 
-  async function run(args: string[], runOptions: TeaCommandRunnerOptions): Promise<string> {
-    const teaPath = await resolveTea();
-    if (!teaPath) {
-      throw new TeaCliMissingError();
-    }
+  async function runRaw(
+    args: string[],
+    runOptions: TeaCommandRunnerOptions,
+  ): Promise<TeaCommandResult> {
     try {
-      const result = await runner(args, runOptions);
-      return result.stdout.trim();
+      return await runWithResolvedCliPath({
+        resolvePath: resolveTea,
+        createMissingError: () => new TeaCliMissingError(),
+        run: (teaPath) => runner(args, { ...runOptions, executablePath: teaPath }),
+      });
     } catch (error) {
       throw teaCliRunner.normalizeError(error, { args: redactTeaArgs(args), cwd: runOptions.cwd });
     }
   }
+
+  async function run(args: string[], runOptions: TeaCommandRunnerOptions): Promise<string> {
+    const result = await runRaw(args, runOptions);
+    return result.stdout.trim();
+  }
+
+  const changeRequests = createGiteaChangeRequestSource({
+    runCommand: runRaw,
+    createAuthError: (stderr) => new TeaAuthenticationError({ stderr }),
+    createCommandError: (params) => new TeaCommandError(params),
+    now,
+    pollIntervalMs: options.watchPollMs,
+    initialDelayMs: options.watchInitialDelayMs,
+  });
 
   function runJsonParse<T>(
     args: string[],
@@ -1281,17 +1303,30 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     return runJsonParse(args, runOptions, stdout, schema);
   }
 
+  function resolveHeadRefKind(
+    pr: z.infer<typeof GiteaPullRequestApiSchema>,
+    number: number,
+  ): "branch" | "pull-ref" {
+    // head.ref only becomes the branch name when the branch still exists,
+    // agit PRs and deleted branches keep the pull ref
+    const isPullRefOnly =
+      pr.flow === GITEA_PULL_REQUEST_FLOW_AGIT || pr.head?.ref === `refs/pull/${number}/head`;
+    return isPullRefOnly ? "pull-ref" : "branch";
+  }
+
   async function resolveForkCheckoutFacts(
     cwd: string,
     summary: PullRequestSummary,
   ): Promise<{
     isCrossRepository: boolean;
+    headRefKind: "branch" | "pull-ref";
     headOwnerLogin: string | null;
     headRepositorySshUrl: string | null;
     headRepositoryUrl: string | null;
   }> {
     const sameRepo = {
       isCrossRepository: false,
+      headRefKind: "branch" as const,
       headOwnerLogin: null,
       headRepositorySshUrl: null,
       headRepositoryUrl: null,
@@ -1310,14 +1345,17 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     );
     const headRepo = pr.head?.repo ?? null;
     const baseRepo = pr.base?.repo ?? null;
-    if (headRepo?.id == null || baseRepo?.id == null || headRepo.id === baseRepo.id) {
-      return sameRepo;
+    const headRefKind = resolveHeadRefKind(pr, summary.number);
+    if (baseRepo?.id == null || headRepo?.id === baseRepo.id) {
+      return { ...sameRepo, headRefKind };
     }
+    // headRepo is null when the fork was deleted
     return {
       isCrossRepository: true,
-      headOwnerLogin: headRepo.owner?.login ?? null,
-      headRepositorySshUrl: headRepo.ssh_url ?? null,
-      headRepositoryUrl: headRepo.html_url ?? null,
+      headRefKind,
+      headOwnerLogin: headRepo?.owner?.login ?? null,
+      headRepositorySshUrl: headRepo?.ssh_url ?? null,
+      headRepositoryUrl: headRepo?.html_url ?? null,
     };
   }
 
@@ -1394,11 +1432,9 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     return { items, truncated: true };
   }
 
-  async function loadCurrentPullRequestStatus(input: {
-    cwd: string;
-    headRef: string;
-    headSha?: string;
-  }): Promise<CurrentPullRequestStatus | null> {
+  async function loadCurrentPullRequestStatus(
+    input: CurrentPullRequestLookup,
+  ): Promise<CurrentPullRequestStatus | null> {
     const match = await findCurrentPullRequestForHeadRef(input);
     if (!match) {
       return null;
@@ -1422,11 +1458,19 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     return identity ? { owner: identity.owner, name: identity.name } : null;
   }
 
-  async function findCurrentPullRequestForHeadRef(input: {
-    cwd: string;
-    headRef: string;
-    headSha?: string;
-  }): Promise<GiteaPrListItem | null> {
+  function readRepository(cwd: string, repoPath: string) {
+    return runJson(["api", repoPath], { cwd }, GiteaRepositoryApiSchema);
+  }
+
+  function repositoryApiPath(repo: { owner: string; name: string } | null): string {
+    return repo
+      ? `repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}`
+      : "repos/{owner}/{repo}";
+  }
+
+  async function findCurrentPullRequestForHeadRef(
+    input: CurrentPullRequestLookup,
+  ): Promise<GiteaPrListItem | null> {
     const repoIdentity = await resolveCurrentRepoIdentity(input.cwd);
     const expectedHeadOwner = repoIdentity?.owner ?? null;
     const openMatch = await findOpenPullRequestForHeadRef(input, expectedHeadOwner);
@@ -1437,9 +1481,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     // tea discovers repository context from any configured git remote, while
     // the default remote resolver reads origin only. Preserve that broader
     // discovery for repositories whose primary remote has another name.
-    const repoPath = repoIdentity
-      ? `repos/${encodeURIComponent(repoIdentity.owner)}/${encodeURIComponent(repoIdentity.name)}`
-      : "repos/{owner}/{repo}";
+    const repoPath = repositoryApiPath(repoIdentity);
     const recentItems = await runJsonArray(
       [
         "api",
@@ -1448,13 +1490,23 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       { cwd: input.cwd },
       GiteaCurrentPullRequestApiSchema,
     );
-    const candidates = recentItems.filter((item) =>
-      matchesCurrentHeadRef(
-        currentPullRequestApiToListItem(item),
-        input.headRef,
-        expectedHeadOwner,
-      ),
-    );
+    const candidates = recentItems.filter((item) => {
+      if (
+        matchesCurrentHeadRef(
+          currentPullRequestApiToListItem(item),
+          input.headRef,
+          expectedHeadOwner,
+        )
+      ) {
+        return true;
+      }
+      // A cross-fork PR carries the fork owner in its head, so the checkout-owner
+      // gate excludes it even though the PR lives in this base repo. The head sha
+      // is an unambiguous identity, so accept a match on it regardless of owner —
+      // this mirrors the GitLab adapter, which resolves fork MRs without an
+      // owner gate.
+      return input.headSha !== undefined && item.head.sha === input.headSha;
+    });
     const match =
       candidates.find((item) => mapGiteaState(item.state) === "open") ??
       candidates.find(
@@ -1463,7 +1515,14 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
           input.headSha !== undefined &&
           item.head.sha === input.headSha,
       ) ??
+      candidates[0] ??
       null;
+    if (match && mapGiteaState(match.state) !== "open") {
+      const repository = await readRepository(input.cwd, repoPath).catch(() => null);
+      if (isOnDefaultBranch(input, repository?.default_branch)) {
+        return null;
+      }
+    }
     return match ? currentPullRequestApiToListItem(match) : null;
   }
 
@@ -1513,21 +1572,27 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       if (!pr.headSha) {
         return status;
       }
-      const [combined, actionsRuns] = await Promise.all([
-        loadCombinedCommitStatusBestEffort({
-          cwd,
-          repoOwner: status.repoOwner,
-          repoName: status.repoName,
-          sha: pr.headSha,
-        }),
-        loadActionsRunsBestEffort({
-          cwd,
-          repoOwner: status.repoOwner,
-          repoName: status.repoName,
-          sha: pr.headSha,
-        }),
+      const checksInput = {
+        cwd,
+        repoOwner: status.repoOwner,
+        repoName: status.repoName,
+        sha: pr.headSha,
+      };
+      const [combined, actionTasks] = await Promise.all([
+        loadCombinedCommitStatusBestEffort(checksInput),
+        loadActionTasksBestEffort(checksInput),
       ]);
-      return applyGiteaChecks(status, combined, actionsRuns);
+      const actionRequiredRunIds = await loadActionRequiredRunIdsBestEffort(
+        checksInput,
+        combined,
+        actionTasks,
+      );
+      return applyGiteaChecks(
+        { ...status, headSha: pr.headSha },
+        combined,
+        actionTasks,
+        actionRequiredRunIds,
+      );
     } catch {
       return status;
     }
@@ -1563,19 +1628,83 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     );
   }
 
-  async function loadActionsRunsBestEffort(input: {
+  // Only fetch runs when there is a pending Actions shadow status whose run has
+  // no corresponding task: that is the approval-hold signature on gitea.com
+  // (waiting run, no tasks, pending shadows). Skipping the fetch otherwise keeps
+  // the common running/finished path at two requests.
+  async function loadActionRequiredRunIdsBestEffort(
+    input: { cwd: string; repoOwner: string; repoName: string; sha: string },
+    combined: GiteaCombinedCommitStatus,
+    actionTasks: GiteaActionTask[],
+  ): Promise<ReadonlySet<number>> {
+    const taskRunIds = new Set(
+      actionTasks
+        .map((task) => getGiteaActionRunIdFromUrl(task.url))
+        .filter((runId): runId is number => runId !== null),
+    );
+    const hasUncoveredPendingShadow = combined.statuses.some((status) => {
+      const runId = getGiteaActionRunIdFromUrl(status.target_url);
+      return (
+        runId !== null &&
+        !taskRunIds.has(runId) &&
+        mapGiteaCommitState(status.status.toLowerCase()) === "pending"
+      );
+    });
+    if (!hasUncoveredPendingShadow) return new Set();
+    try {
+      const sha = encodeURIComponent(input.sha);
+      const runs = await loadGiteaActionPages(input, "runs", `head_sha=${sha}`);
+      return deriveGiteaActionRequiredRunIds(runs, input.sha);
+    } catch (error) {
+      rethrowTeaAuthFailure(error);
+      return new Set();
+    }
+  }
+
+  async function loadActionTasksBestEffort(input: {
     cwd: string;
     repoOwner: string;
     repoName: string;
     sha: string;
-  }): Promise<GiteaActionsRun[]> {
+  }): Promise<GiteaActionTask[]> {
     try {
-      const runs = await loadActionsRuns(input);
-      const matchingRuns = runs.filter((workflowRun) => workflowRun.head_sha === input.sha);
-      return latestGiteaActionsRunsByWorkflow(matchingRuns);
+      const tasks = await loadActionTasks(input);
+      const matchingTasks = tasks.filter((task) => task.head_sha === input.sha);
+      const latestTasks = latestGiteaActionTasksByWorkflow(matchingTasks);
+      return await enrichActionTaskApprovalsBestEffort(input, latestTasks);
     } catch (error) {
       rethrowTeaAuthFailure(error);
       return [];
+    }
+  }
+
+  async function enrichActionTaskApprovalsBestEffort(
+    input: { cwd: string; repoOwner: string; repoName: string; sha: string },
+    tasks: GiteaActionTask[],
+  ): Promise<GiteaActionTask[]> {
+    if (!tasks.some((task) => task.status.toLowerCase() === "blocked")) return tasks;
+    try {
+      const sha = encodeURIComponent(input.sha);
+      const approvalRunNumbers = new Set<number>();
+      const runs = await loadGiteaActionPages(input, "runs", `head_sha=${sha}`);
+      for (const rawRun of runs) {
+        const parsed = GiteaActionRunMetadataSchema.safeParse(rawRun);
+        if (!parsed.success || !parsed.data.need_approval) continue;
+        const metadata = parsed.data;
+        const runSha = metadata.head_sha ?? metadata.commit_sha;
+        const runNumber = metadata.run_number ?? metadata.index_in_repo;
+        if (runSha === input.sha && runNumber !== undefined) approvalRunNumbers.add(runNumber);
+      }
+      return tasks.map((task) =>
+        task.status.toLowerCase() === "blocked" &&
+        task.run_number !== undefined &&
+        approvalRunNumbers.has(task.run_number)
+          ? { ...task, need_approval: true }
+          : task,
+      );
+    } catch (error) {
+      rethrowTeaAuthFailure(error);
+      return tasks;
     }
   }
 
@@ -1583,44 +1712,41 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   // self-hosted cap can sit below our requested 50; it also cannot filter by ref
   // or sha server-side. A short page therefore does NOT mean the last page —
   // conflating the two drops the current PR's run on a capped instance. Page on
-  // until the target sha is found, a page comes back empty, or the bounded
-  // max-pages cap is hit.
-  async function loadActionsRuns(input: {
+  // until total_count is exhausted, a page comes back empty, or the bounded
+  // max-pages cap is hit. SHA matches need not be contiguous across pages.
+  async function loadGiteaActionPages(
+    input: { cwd: string; repoOwner: string; repoName: string },
+    endpoint: "tasks" | "runs",
+    query?: string,
+  ): Promise<unknown[]> {
+    const owner = encodeURIComponent(input.repoOwner);
+    const repo = encodeURIComponent(input.repoName);
+    const items: unknown[] = [];
+    let fetched = 0;
+    for (let page = 1; page <= GITEA_ACTION_MAX_PAGES; page += 1) {
+      const queryPrefix = query ? `${query}&` : "";
+      const response = await runJson(
+        [
+          "api",
+          `repos/${owner}/${repo}/actions/${endpoint}?${queryPrefix}limit=${GITEA_ACTION_PAGE_LIMIT}&page=${page}`,
+        ],
+        { cwd: input.cwd },
+        GiteaActionsListResponseSchema,
+      );
+      if (response.workflow_runs.length === 0) break;
+      fetched += response.workflow_runs.length;
+      items.push(...response.workflow_runs);
+      if (response.total_count !== undefined && fetched >= response.total_count) break;
+    }
+    return items;
+  }
+
+  async function loadActionTasks(input: {
     cwd: string;
     repoOwner: string;
     repoName: string;
-    sha: string;
-  }): Promise<GiteaActionsRun[]> {
-    const owner = encodeURIComponent(input.repoOwner);
-    const repo = encodeURIComponent(input.repoName);
-    const runs: GiteaActionsRun[] = [];
-    let fetched = 0;
-    for (let page = 1; page <= GITEA_ACTIONS_RUNS_MAX_PAGES; page += 1) {
-      const batch = await runJson(
-        [
-          "api",
-          `repos/${owner}/${repo}/actions/tasks?limit=${GITEA_ACTIONS_RUNS_PAGE_LIMIT}&page=${page}`,
-        ],
-        { cwd: input.cwd },
-        GiteaActionsRunsSchema,
-      );
-      if (batch.workflow_runs.length === 0) {
-        break;
-      }
-      fetched += batch.workflow_runs.length;
-      runs.push(...parseGiteaActionsRuns(batch.workflow_runs));
-      if (runs.some((workflowRun) => workflowRun.head_sha === input.sha)) {
-        break;
-      }
-      // Stop once the whole result set is fetched: relying on a short page as
-      // the terminator is unsafe on instances whose page cap is below the
-      // requested limit, but `total_count` bounds the walk exactly, so a sha
-      // with no run does not pay the full max-page fan-out.
-      if (batch.total_count !== undefined && fetched >= batch.total_count) {
-        break;
-      }
-    }
-    return runs;
+  }): Promise<GiteaActionTask[]> {
+    return parseGiteaActionTasks(await loadGiteaActionPages(input, "tasks"));
   }
 
   async function resolveCurrentPullRequestHeadSha(cwd: string): Promise<string> {
@@ -1685,7 +1811,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       checkRunId: status.id,
       name: status.context || `status-${status.id}`,
       status: status.status,
-      conclusion: mapGiteaCommitStatus(status.status),
+      conclusion: mapGiteaCommitState(status.status),
       url: status.target_url ?? null,
       detailsUrl: status.url ?? null,
       output:
@@ -1702,19 +1828,19 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     };
   }
 
-  function toGiteaActionsCheckDetails(workflowRun: GiteaActionsRun): CheckDetails {
-    const conclusion = mapGiteaActionsRunStatus(workflowRun.status);
+  function toGiteaActionTaskDetails(task: GiteaActionTask): CheckDetails {
+    const conclusion = mapGiteaActionTaskStatus(task.status);
     return {
-      checkRunId: workflowRun.id,
-      workflowRunId: workflowRun.id,
-      name: getGiteaActionsRunName(workflowRun),
-      status: workflowRun.status,
+      checkRunId: task.id,
+      workflowRunId: task.id,
+      name: getGiteaActionTaskName(task),
+      status: task.status,
       conclusion,
-      url: workflowRun.url ?? null,
-      detailsUrl: workflowRun.url ?? null,
+      url: task.url ?? null,
+      detailsUrl: task.url ?? null,
       output: {
-        title: workflowRun.display_title ?? workflowRun.name ?? workflowRun.workflow_id ?? null,
-        summary: workflowRun.workflow_id ?? null,
+        title: task.display_title ?? task.name ?? task.workflow_id ?? null,
+        summary: task.workflow_id ?? null,
         text: null,
       },
       annotations: [],
@@ -1746,12 +1872,17 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       }
     },
 
+    async getReferenceRepository(input): Promise<string | null> {
+      const repo = await resolveCurrentRepoIdentity(input.cwd);
+      if (!repo) {
+        return null;
+      }
+      const repository = await readRepository(input.cwd, repositoryApiPath(repo));
+      return repository.parent?.full_name ?? null;
+    },
+
     getCurrentPullRequestStatus(input): Promise<CurrentPullRequestStatus | null> {
-      return loadCurrentPullRequestStatus({
-        cwd: input.cwd,
-        headRef: input.headRef,
-        headSha: input.headSha,
-      });
+      return loadCurrentPullRequestStatus(input);
     },
 
     async getPullRequest(input: GetPullRequestOptions): Promise<PullRequestSummary> {
@@ -1771,17 +1902,29 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       return summary.headRefName;
     },
 
+    defaultCheckoutRefs({ changeRequestNumber }) {
+      return buildPullHeadCheckoutRefs(changeRequestNumber);
+    },
+
+    buildPrLocalBranchName({ headRef, checkoutTarget }) {
+      return buildForkLocalBranchName({ headRef, ...checkoutTarget });
+    },
+
     async getPullRequestCheckoutTarget(
       input: GetPullRequestOptions,
     ): Promise<PullRequestCheckoutTarget> {
       const summary = await this.getPullRequest(input);
-      const checkoutRefs = [
-        { remoteName: "origin", remoteRef: `refs/pull/${summary.number}/head` },
-      ];
-      if (summary.headRefName) {
+      const fork = await resolveForkCheckoutFacts(input.cwd, summary);
+      const [originPullRef, upstreamPullRef] = buildPullHeadCheckoutRefs(summary.number);
+      const checkoutRefs = [originPullRef];
+      // for a fork PR a branch with that name on origin belongs to the base repo
+      const headBranchOnOrigin =
+        !fork.isCrossRepository && fork.headRefKind === "branch" && Boolean(summary.headRefName);
+      if (headBranchOnOrigin) {
         checkoutRefs.push({ remoteName: "origin", remoteRef: `refs/heads/${summary.headRefName}` });
       }
-      const fork = await resolveForkCheckoutFacts(input.cwd, summary);
+      // upstream can hold a different PR with the same number, so it goes last
+      checkoutRefs.push(upstreamPullRef);
       return {
         number: summary.number,
         baseRefName: summary.baseRefName,
@@ -1791,6 +1934,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         headRepositorySshUrl: fork.headRepositorySshUrl,
         headRepositoryUrl: fork.headRepositoryUrl,
         isCrossRepository: fork.isCrossRepository,
+        headRefKind: fork.headRefKind,
       };
     },
 
@@ -1958,18 +2102,18 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       if (status) {
         return toGiteaCheckDetails(status);
       }
-      const runs = await loadActionsRunsBestEffort({
+      const tasks = await loadActionTasksBestEffort({
         cwd: input.cwd,
         repoOwner: input.repoOwner,
         repoName: input.repoName,
         sha,
       });
       const workflowRunId = input.workflowRunId ?? input.checkRunId;
-      const workflowRun = runs.find((entry) => entry.id === workflowRunId);
-      if (!workflowRun) {
+      const task = tasks.find((entry) => entry.id === workflowRunId);
+      if (!task) {
         throw new Error(`Gitea check ${workflowRunId} was not found`);
       }
-      return toGiteaActionsCheckDetails(workflowRun);
+      return toGiteaActionTaskDetails(task);
     },
 
     async searchIssuesAndPrs(input: SearchIssuesAndPrsOptions): Promise<SearchResult> {
@@ -2059,6 +2203,8 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       return notSupported("disablePullRequestAutoMerge");
     },
 
+    changeRequests,
+
     invalidate(input: { cwd: string }): void {
       const prefix = `${input.cwd}:`;
       for (const key of currentPrHeadShaCache.keys()) {
@@ -2066,6 +2212,10 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
           currentPrHeadShaCache.delete(key);
         }
       }
+    },
+
+    dispose(): void {
+      changeRequests.dispose();
     },
   };
 }

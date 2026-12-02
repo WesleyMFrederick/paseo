@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { TerminalProfile } from "@getpaseo/protocol/messages";
+import { resolveTerminalProfileLaunch } from "@getpaseo/protocol/terminal-profiles";
 import type { WorkspaceDescriptor } from "@/stores/session-store";
 import { useTranslation } from "react-i18next";
 import { useReplicaQuery } from "@/data/query";
 import { workspaceTerminalsPushRoute } from "@/data/push-router";
+import { getActiveTerminalDefaultColors } from "@/utils/terminal-default-colors";
 import {
   buildTerminalsQueryKey,
   canCreateWorkspaceTerminal,
@@ -12,23 +15,18 @@ import {
   collectScriptTerminalIds,
   collectStandaloneTerminalIds,
   reconcilePendingScriptTerminals,
-  removeTerminalFromPayload,
   type ListTerminalsPayload,
   upsertCreatedTerminalPayload,
 } from "@/screens/workspace/terminals/state";
 
-interface TerminalProfileInput {
-  name: string;
-  command: string;
-  args?: string[];
-}
+export type TerminalTabDestination =
+  | { kind: "open"; paneId?: string }
+  | { kind: "replace"; tabId: string };
 
 interface PendingTerminalCreateInput {
-  paneId?: string;
-  profile?: TerminalProfileInput;
+  destination: TerminalTabDestination;
+  profile?: TerminalProfile;
 }
-
-export type { TerminalProfileInput };
 
 interface UseWorkspaceTerminalsInput {
   client: DaemonClient | null;
@@ -40,7 +38,7 @@ interface UseWorkspaceTerminalsInput {
   workspaceScripts: WorkspaceDescriptor["scripts"];
   hasHydratedWorkspaces: boolean;
   isMissingWorkspaceDirectory: boolean;
-  onTerminalCreated: (input: { terminalId: string; paneId?: string }) => void;
+  onTerminalCreated: (input: { terminalId: string; destination: TerminalTabDestination }) => void;
   onScriptTerminalSelected: (terminalId: string) => void;
   onWorkspacePathUnavailable: () => void;
   onTerminalCreateQueued: () => void;
@@ -131,18 +129,22 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
   );
 
   const createMutation = useMutation({
-    mutationFn: async (_input?: PendingTerminalCreateInput) => {
+    mutationFn: async (_input: PendingTerminalCreateInput) => {
       if (!client || !workspaceDirectory) {
         throw new Error(t("workspace.terminal.hostDisconnected"));
       }
-      const payload = _input?.profile
-        ? await client.createTerminal(workspaceDirectory, _input.profile.name, undefined, {
-            command: _input.profile.command,
-            args: _input.profile.args,
+      const profile = _input.profile ? resolveTerminalProfileLaunch(_input.profile, "") : undefined;
+      const defaultColors = getActiveTerminalDefaultColors();
+      const payload = profile
+        ? await client.createTerminal(workspaceDirectory, profile.name, undefined, {
+            command: profile.command,
+            args: profile.args,
             workspaceId: normalizedWorkspaceId || undefined,
+            defaultColors,
           })
         : await client.createTerminal(workspaceDirectory, undefined, undefined, {
             workspaceId: normalizedWorkspaceId || undefined,
+            defaultColors,
           });
       // The daemon reports a failed spawn (e.g. a profile command that isn't
       // installed) via payload.error with a null terminal. Surface it instead
@@ -168,7 +170,7 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       if (createdTerminal) {
         onTerminalCreated({
           terminalId: createdTerminal.id,
-          paneId: createInput?.paneId,
+          destination: createInput.destination,
         });
       }
     },
@@ -176,28 +178,18 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
       onTerminalCreateFailed(error instanceof Error ? error.message : String(error));
     },
   });
-  const killMutation = useMutation({
-    mutationFn: async (terminalId: string) => {
-      if (!client) {
-        throw new Error(t("workspace.terminal.hostDisconnected"));
-      }
-      const payload = await client.killTerminal(terminalId);
-      if (!payload.success) {
-        throw new Error("Unable to close terminal");
-      }
-      return payload;
-    },
-  });
-
+  // useMutation returns a new object on every render; depend on its stable
+  // mutate and its pending flag so createTerminal keeps its identity.
+  const { mutate: mutateCreate, isPending: isCreatePending } = createMutation;
   useEffect(() => {
     if (!pendingCreateInput) {
       return;
     }
 
-    if (canCreateNow && !createMutation.isPending) {
+    if (canCreateNow && !isCreatePending) {
       const pendingInput = pendingCreateInput;
       setPendingCreateInput(null);
-      createMutation.mutate(pendingInput);
+      mutateCreate(pendingInput);
       return;
     }
 
@@ -207,21 +199,22 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     }
   }, [
     canCreateNow,
-    createMutation,
     hasHydratedWorkspaces,
+    isCreatePending,
     isMissingWorkspaceDirectory,
+    mutateCreate,
     onWorkspacePathUnavailable,
     pendingCreateInput,
   ]);
 
   const createTerminal = useCallback(
-    (createInput?: PendingTerminalCreateInput) => {
-      if (createMutation.isPending || pendingCreateInput) {
+    (createInput: PendingTerminalCreateInput) => {
+      if (isCreatePending || pendingCreateInput) {
         return;
       }
 
       if (canCreateNow) {
-        createMutation.mutate(createInput);
+        mutateCreate(createInput);
         return;
       }
 
@@ -230,14 +223,15 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
         return;
       }
 
-      setPendingCreateInput(createInput ?? {});
+      setPendingCreateInput(createInput);
       onTerminalCreateQueued();
     },
     [
       canCreateNow,
-      createMutation,
       hasHydratedWorkspaces,
+      isCreatePending,
       isMissingWorkspaceDirectory,
+      mutateCreate,
       onTerminalCreateQueued,
       onWorkspacePathUnavailable,
       pendingCreateInput,
@@ -267,34 +261,17 @@ export function useWorkspaceTerminals(input: UseWorkspaceTerminalsInput) {
     [onScriptTerminalSelected],
   );
 
-  const removeTerminalFromCache = useCallback(
-    (terminalId: string) => {
-      queryClient.setQueryData<ListTerminalsPayload>(
-        queryKey,
-        removeTerminalFromPayload(terminalId),
-      );
-    },
-    [queryClient, queryKey],
-  );
-
-  const invalidateTerminals = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey });
-  }, [queryClient, queryKey]);
-
   return {
     canCreateNow,
     createMutation,
     createTerminal,
     handleScriptTerminalStarted,
     handleViewScriptTerminal,
-    invalidateTerminals,
-    killMutation,
     knownTerminalIds,
     liveTerminalIds,
     pendingCreateInput,
     query,
     queryKey,
-    removeTerminalFromCache,
     standaloneTerminalIds,
     terminals,
   };

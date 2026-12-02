@@ -12,30 +12,27 @@ import {
 import { findModelByReference } from "./model-catalog";
 
 export interface FormInitialValues {
-  serverId?: string | null;
   provider?: AgentProvider;
   modeId?: string | null;
   model?: string | null;
   thinkingOptionId?: string | null;
-  workingDir?: string;
+  systemPrompt?: string | null;
 }
 
 export interface FormState {
-  serverId: string | null;
   provider: AgentProvider | null;
   modeId: string;
   model: string;
   thinkingOptionId: string;
-  workingDir: string;
+  systemPrompt: string;
 }
 
 export interface UserModifiedFields {
-  serverId: boolean;
   provider: boolean;
   modeId: boolean;
   model: boolean;
   thinkingOptionId: boolean;
-  workingDir: boolean;
+  systemPrompt: boolean;
 }
 
 export type ProviderModelsByProvider = Map<AgentProvider, AgentModelDefinition[] | null>;
@@ -46,15 +43,19 @@ export interface AgentFormReducerState {
   form: FormState;
   userModified: UserModifiedFields;
   resolution: AgentFormResolutionState;
+  inputs?: {
+    serverId: string | null;
+    initialValues: FormInitialValues | undefined;
+    active: boolean;
+  };
 }
 
 export const INITIAL_USER_MODIFIED: UserModifiedFields = {
-  serverId: false,
   provider: false,
   modeId: false,
   model: false,
   thinkingOptionId: false,
-  workingDir: false,
+  systemPrompt: false,
 };
 
 export const PENDING_AGENT_FORM_RESOLUTION: AgentFormResolutionState = { status: "pending" };
@@ -68,7 +69,21 @@ export const RESOLVABLE_PROVIDER_STATUSES = new Set<ProviderSnapshotEntry["statu
 ]);
 export const SELECTABLE_PROVIDER_STATUSES = new Set<ProviderSnapshotEntry["status"]>(["ready"]);
 
+interface AgentFormInputs {
+  type: "INPUTS_CHANGED";
+  serverId: string | null;
+  isVisible: boolean;
+  isCreateFlow: boolean;
+  isPreferencesLoading: boolean;
+  hasSnapshot: boolean;
+  initialValues: FormInitialValues | undefined;
+  preferences: FormPreferences | null;
+  providerModelsByProvider: ProviderModelsByProvider;
+  allowedProviderMap: Map<AgentProvider, AgentProviderDefinition>;
+}
+
 export type AgentFormAction =
+  | AgentFormInputs
   | { type: "REQUEST_RESOLUTION" }
   | {
       type: "COMPLETE_RESOLUTION";
@@ -77,19 +92,21 @@ export type AgentFormAction =
       providerModelsByProvider: ProviderModelsByProvider;
       allowedProviderMap: Map<AgentProvider, AgentProviderDefinition>;
     }
-  | { type: "SET_SERVER_ID"; value: string | null }
-  | { type: "SET_SERVER_ID_FROM_USER"; value: string | null }
-  | {
-      type: "SET_PROVIDER_FROM_USER";
-      provider: AgentProvider;
-      providerModels: AgentModelDefinition[] | null;
-      providerDef: AgentProviderDefinition | undefined;
-      providerPrefs: ProviderPrefs | undefined;
-    }
   | {
       type: "SET_PROVIDER_AND_MODEL_FROM_USER";
       provider: AgentProvider;
       modelId: string;
+      providerDef: AgentProviderDefinition | undefined;
+      providerModels: AgentModelDefinition[] | null;
+      providerPrefs?: ProviderPrefs | undefined;
+    }
+  | {
+      type: "APPLY_PROFILE_FROM_USER";
+      provider: AgentProvider;
+      modelId: string;
+      modeId: string;
+      thinkingOptionId: string;
+      systemPrompt: string;
       providerDef: AgentProviderDefinition | undefined;
       providerModels: AgentModelDefinition[] | null;
       providerPrefs?: ProviderPrefs | undefined;
@@ -103,12 +120,10 @@ export type AgentFormAction =
     }
   | { type: "CLEAR_PROVIDER_SELECTION_FROM_USER" }
   | { type: "SET_THINKING_OPTION_FROM_USER"; thinkingOptionId: string }
-  | { type: "SET_WORKING_DIR"; value: string }
-  | { type: "SET_WORKING_DIR_FROM_USER"; value: string }
-  | { type: "AUTO_SELECT_SERVER"; candidateServerId: string }
   | { type: "RESET" };
 
 type CompleteResolutionAction = Extract<AgentFormAction, { type: "COMPLETE_RESOLUTION" }>;
+type ApplyProfileAction = Extract<AgentFormAction, { type: "APPLY_PROFILE_FROM_USER" }>;
 
 export function normalizeSelectedModelId(modelId: string | null | undefined): string {
   return typeof modelId === "string" ? modelId.trim() : "";
@@ -131,7 +146,11 @@ function resolveCanonicalModelId(
 ): string {
   const normalizedModelId = normalizeSelectedModelId(modelId);
   if (!normalizedModelId || !availableModels) return normalizedModelId;
-  return findModelByReference(availableModels, normalizedModelId)?.id ?? "";
+  const model = findModelByReference(availableModels, normalizedModelId);
+  if (model) return model.id;
+  // COMPAT(default-model-id): added in v0.7.2, remove after 2026-12-06.
+  // Older drafts used "default" before providers exposed concrete model IDs.
+  return normalizedModelId === "default" ? resolveDefaultModelId(availableModels) : "";
 }
 
 export function resolveEffectiveModel(
@@ -140,7 +159,7 @@ export function resolveEffectiveModel(
 ): AgentModelDefinition | null {
   if (!availableModels || availableModels.length === 0) return null;
   if (!normalizeSelectedModelId(modelId)) return null;
-  return findModelByReference(availableModels, modelId) ?? resolveDefaultModel(availableModels);
+  return findModelByReference(availableModels, modelId) ?? null;
 }
 
 function resolvePreferredThinkingOptionId(input: {
@@ -157,6 +176,14 @@ function resolvePreferredThinkingOptionId(input: {
   return "";
 }
 
+// COMPAT(claudeUltracodePreference): added in v0.17.0, remove after 2027-05-18.
+export function findThinkingOptionReplacement(
+  options: NonNullable<AgentModelDefinition["thinkingOptions"]>,
+  legacyId: string,
+): string | undefined {
+  return options.find((option) => option.metadata?.replacesThinkingOptionId === legacyId)?.id;
+}
+
 export function resolveThinkingOptionId(args: {
   availableModels: AgentModelDefinition[] | null;
   modelId: string;
@@ -171,6 +198,9 @@ export function resolveThinkingOptionId(args: {
     normalizedThinkingOptionId &&
     thinkingOptions.some((option) => option.id === normalizedThinkingOptionId)
   ) {
+    return normalizedThinkingOptionId;
+  }
+  if (findThinkingOptionReplacement(thinkingOptions, normalizedThinkingOptionId)) {
     return normalizedThinkingOptionId;
   }
 
@@ -212,36 +242,13 @@ export function mergeSelectedComposerPreferences(args: {
   });
 }
 
-export function combineInitialValues(
-  initialValues: FormInitialValues | undefined,
-  initialServerId: string | null,
-): FormInitialValues | undefined {
-  const hasExplicitServerId = initialValues?.serverId !== undefined;
-  const serverIdFromOptions = initialServerId === null ? undefined : initialServerId;
-
-  if (!initialValues && !hasExplicitServerId && serverIdFromOptions === undefined) {
-    return undefined;
-  }
-
-  if (hasExplicitServerId) {
-    return { ...initialValues, serverId: initialValues?.serverId };
-  }
-
-  if (serverIdFromOptions !== undefined) {
-    return { ...initialValues, serverId: serverIdFromOptions };
-  }
-
-  return initialValues;
-}
-
 export function hasFormStateChanged(prev: FormState, next: FormState): boolean {
   return (
-    prev.serverId !== next.serverId ||
     prev.provider !== next.provider ||
     prev.modeId !== next.modeId ||
     prev.model !== next.model ||
     prev.thinkingOptionId !== next.thinkingOptionId ||
-    prev.workingDir !== next.workingDir
+    prev.systemPrompt !== next.systemPrompt
   );
 }
 
@@ -278,29 +285,11 @@ function resolveProvider(input: {
   userModified: boolean;
   initialValues: FormInitialValues | undefined;
   preferences: FormPreferences | null;
-  allowedProviderMap: Map<AgentProvider, AgentProviderDefinition>;
 }): AgentProvider | null {
-  const { currentProvider, userModified, initialValues, preferences, allowedProviderMap } = input;
-  if (userModified) {
-    if (
-      currentProvider &&
-      allowedProviderMap.size > 0 &&
-      !allowedProviderMap.has(currentProvider)
-    ) {
-      return null;
-    }
-    return currentProvider;
-  }
-  if (initialValues?.provider && allowedProviderMap.has(initialValues.provider)) {
-    return initialValues.provider;
-  }
-  if (preferences?.provider && allowedProviderMap.has(preferences.provider)) {
-    return preferences.provider;
-  }
-  if (currentProvider && allowedProviderMap.size > 0 && !allowedProviderMap.has(currentProvider)) {
-    return null;
-  }
-  return currentProvider;
+  const { currentProvider, userModified, initialValues, preferences } = input;
+  // Discovery readiness does not change the user's saved or explicit choice.
+  if (userModified) return currentProvider;
+  return initialValues?.provider ?? preferences?.provider ?? currentProvider;
 }
 
 function resolveModeId(input: {
@@ -336,16 +325,16 @@ function resolveModelField(input: {
   if (!provider) return "";
   const initialModel = normalizeSelectedModelId(initialValues?.model);
   const preferredModel = normalizeSelectedModelId(providerPrefs?.model);
-  const defaultModelId = resolveDefaultModelId(availableModels);
   if (initialModel) {
     return !availableModels
       ? initialModel
-      : resolveCanonicalModelId(availableModels, initialModel) || defaultModelId;
+      : resolveCanonicalModelId(availableModels, initialModel) || initialModel;
   }
   if (preferredModel) {
-    return !availableModels
+    return !availableModels?.length
       ? preferredModel
-      : resolveCanonicalModelId(availableModels, preferredModel) || defaultModelId;
+      : resolveCanonicalModelId(availableModels, preferredModel) ||
+          resolveDefaultModelId(availableModels);
   }
   return "";
 }
@@ -370,8 +359,11 @@ function resolveThinkingOption(input: {
   } = input;
   if (!provider) return "";
   if (userModified) return currentThinkingOptionId;
+  const initialModel = normalizeSelectedModelId(initialValues?.model);
+  const matchesInitialModel =
+    !initialModel || resolveCanonicalModelId(availableModels, initialModel) === modelId;
   const initialThinkingOptionId =
-    typeof initialValues?.thinkingOptionId === "string"
+    matchesInitialModel && typeof initialValues?.thinkingOptionId === "string"
       ? initialValues.thinkingOptionId.trim()
       : "";
   const preferredThinking = resolvePreferredThinkingOptionId({
@@ -399,9 +391,12 @@ export function resolveFormState(
     userModified: userModified.provider,
     initialValues,
     preferences,
-    allowedProviderMap,
   });
 
+  const providerInitialValues =
+    initialValues?.provider && initialValues.provider !== result.provider
+      ? undefined
+      : initialValues;
   const providerDef = result.provider ? allowedProviderMap.get(result.provider) : undefined;
   const providerPrefs = result.provider
     ? preferences?.providerPreferences?.[result.provider]
@@ -411,7 +406,7 @@ export function resolveFormState(
     provider: result.provider,
     userModified: userModified.modeId,
     currentModeId: result.modeId,
-    initialValues,
+    initialValues: providerInitialValues,
     providerDef,
     providerPrefs,
   });
@@ -420,7 +415,7 @@ export function resolveFormState(
     provider: result.provider,
     userModified: userModified.model,
     currentModel: result.model,
-    initialValues,
+    initialValues: providerInitialValues,
     providerPrefs,
     availableModels,
   });
@@ -430,7 +425,7 @@ export function resolveFormState(
     userModified: userModified.thinkingOptionId,
     currentThinkingOptionId: result.thinkingOptionId,
     modelId: result.model,
-    initialValues,
+    initialValues: providerInitialValues,
     providerPrefs,
     availableModels,
   });
@@ -443,13 +438,9 @@ export function resolveFormState(
     });
   }
 
-  if (!userModified.serverId && initialValues?.serverId !== undefined) {
-    result.serverId = initialValues.serverId;
-  }
-
-  if (!userModified.workingDir && initialValues?.workingDir !== undefined) {
-    result.workingDir = initialValues.workingDir;
-  }
+  result.systemPrompt = userModified.systemPrompt
+    ? result.systemPrompt
+    : normalizeSelectedModelId(initialValues?.systemPrompt);
 
   return result;
 }
@@ -482,20 +473,6 @@ export function resolveFormStateFromProviderModels(
     currentState,
     allowedProviderMap,
   );
-}
-
-function pickNextModelForProvider(input: {
-  providerModels: AgentModelDefinition[] | null;
-  providerPrefs: ProviderPrefs | undefined;
-}): string {
-  const { providerModels, providerPrefs } = input;
-  const preferredModel = normalizeSelectedModelId(providerPrefs?.model);
-  const defaultModelId = resolveDefaultModelId(providerModels);
-  if (preferredModel) {
-    if (!providerModels) return preferredModel;
-    return resolveCanonicalModelId(providerModels, preferredModel) || defaultModelId;
-  }
-  return defaultModelId;
 }
 
 function pickNextModeForProvider(input: {
@@ -581,9 +558,88 @@ function completeResolution(
     state.form,
     action.allowedProviderMap,
   );
-  const nextState = { ...state, resolution: { status: "completed" } as const };
-  if (!hasFormStateChanged(state.form, resolved)) return nextState;
-  return { ...nextState, form: resolved };
+  const waitingForModels =
+    resolved.provider !== null && action.providerModelsByProvider.get(resolved.provider) === null;
+  const resolution = waitingForModels
+    ? PENDING_AGENT_FORM_RESOLUTION
+    : ({ status: "completed" } as const);
+  const form = hasFormStateChanged(state.form, resolved) ? resolved : state.form;
+  if (form === state.form && resolution.status === state.resolution.status) return state;
+  return { ...state, resolution, form };
+}
+
+function applyProfile(state: AgentFormReducerState, action: ApplyProfileAction) {
+  const preferredModelId = action.modelId || action.providerPrefs?.model || "";
+  const normalizedModelId = resolveCanonicalModelId(action.providerModels, preferredModelId);
+  const nextModelId = normalizedModelId || resolveDefaultModelId(action.providerModels);
+  const availableModeIds = new Set(action.providerDef?.modes.map((mode) => mode.id) ?? []);
+  const preferredModeId = action.modeId || action.providerPrefs?.mode || "";
+  const defaultModeId = action.providerDef?.defaultModeId ?? "";
+  let nextModeId = "";
+  if (availableModeIds.has(preferredModeId)) {
+    nextModeId = preferredModeId;
+  } else if (availableModeIds.has(defaultModeId)) {
+    nextModeId = defaultModeId;
+  }
+  const nextThinkingOptionId =
+    action.thinkingOptionId ||
+    pickNextThinkingOptionForProvider({
+      providerModels: action.providerModels,
+      providerPrefs: action.providerPrefs,
+      modelId: nextModelId,
+    });
+  return {
+    ...state,
+    form: {
+      ...state.form,
+      provider: action.provider,
+      model: nextModelId,
+      modeId: nextModeId,
+      thinkingOptionId: nextThinkingOptionId,
+      systemPrompt: action.systemPrompt,
+    },
+    userModified: {
+      ...state.userModified,
+      provider: true,
+      model: true,
+      modeId: true,
+      thinkingOptionId: true,
+      systemPrompt: true,
+    },
+  };
+}
+
+function sameInitialValues(left: FormInitialValues = {}, right: FormInitialValues = {}): boolean {
+  return (
+    left.provider === right.provider &&
+    left.model === right.model &&
+    left.modeId === right.modeId &&
+    left.thinkingOptionId === right.thinkingOptionId &&
+    left.systemPrompt === right.systemPrompt
+  );
+}
+
+function receiveInputs(
+  state: AgentFormReducerState,
+  action: AgentFormInputs,
+): AgentFormReducerState {
+  const active = action.isVisible && action.isCreateFlow;
+  const previous = state.inputs;
+  const initial = action.initialValues;
+  const changed =
+    previous?.active !== active ||
+    previous.serverId !== action.serverId ||
+    !sameInitialValues(previous.initialValues, initial);
+  let next = state;
+  if (changed) {
+    next = {
+      ...resolveAgentForm(state, { type: action.isVisible ? "REQUEST_RESOLUTION" : "RESET" }),
+      inputs: { serverId: action.serverId, initialValues: initial, active },
+    };
+  }
+  if (!active || action.isPreferencesLoading || !action.serverId || !action.hasSnapshot)
+    return next;
+  return completeResolution(next, { ...action, type: "COMPLETE_RESOLUTION" });
 }
 
 export function resolveAgentForm(
@@ -591,6 +647,8 @@ export function resolveAgentForm(
   action: AgentFormAction,
 ): AgentFormReducerState {
   switch (action.type) {
+    case "INPUTS_CHANGED":
+      return receiveInputs(state, action);
     case "REQUEST_RESOLUTION":
       return {
         ...state,
@@ -600,43 +658,6 @@ export function resolveAgentForm(
 
     case "COMPLETE_RESOLUTION":
       return completeResolution(state, action);
-
-    case "SET_SERVER_ID":
-      return { ...state, form: { ...state.form, serverId: action.value } };
-
-    case "SET_SERVER_ID_FROM_USER":
-      return {
-        ...state,
-        form: { ...state.form, serverId: action.value },
-        userModified: { ...state.userModified, serverId: true },
-      };
-
-    case "SET_PROVIDER_FROM_USER": {
-      const nextModelId = pickNextModelForProvider({
-        providerModels: action.providerModels,
-        providerPrefs: action.providerPrefs,
-      });
-      const nextModeId = pickNextModeForProvider({
-        providerDef: action.providerDef,
-        providerPrefs: action.providerPrefs,
-      });
-      const nextThinkingOptionId = pickNextThinkingOptionForProvider({
-        providerModels: action.providerModels,
-        providerPrefs: action.providerPrefs,
-        modelId: nextModelId,
-      });
-      return {
-        ...state,
-        form: {
-          ...state.form,
-          provider: action.provider,
-          modeId: nextModeId,
-          model: nextModelId,
-          thinkingOptionId: nextThinkingOptionId,
-        },
-        userModified: { ...state.userModified, provider: true },
-      };
-    }
 
     case "SET_PROVIDER_AND_MODEL_FROM_USER": {
       const normalizedModelId = resolveCanonicalModelId(action.providerModels, action.modelId);
@@ -664,9 +685,14 @@ export function resolveAgentForm(
           model: nextModelId,
           modeId: nextModeId,
           thinkingOptionId: nextThinkingOptionId,
+          systemPrompt: "",
         },
-        userModified: { ...state.userModified, provider: true, model: true },
+        userModified: { ...state.userModified, provider: true, model: true, systemPrompt: true },
       };
+    }
+
+    case "APPLY_PROFILE_FROM_USER": {
+      return applyProfile(state, action);
     }
 
     case "SET_MODE_FROM_USER":
@@ -693,8 +719,9 @@ export function resolveAgentForm(
           ...state.form,
           model: nextModelId,
           thinkingOptionId: nextThinkingOptionId,
+          systemPrompt: "",
         },
-        userModified: { ...state.userModified, model: true },
+        userModified: { ...state.userModified, model: true, systemPrompt: true },
       };
     }
 
@@ -707,6 +734,7 @@ export function resolveAgentForm(
           model: "",
           modeId: "",
           thinkingOptionId: "",
+          systemPrompt: "",
         },
         userModified: {
           ...state.userModified,
@@ -714,6 +742,7 @@ export function resolveAgentForm(
           model: true,
           modeId: true,
           thinkingOptionId: true,
+          systemPrompt: true,
         },
       };
 
@@ -723,20 +752,6 @@ export function resolveAgentForm(
         form: { ...state.form, thinkingOptionId: action.thinkingOptionId },
         userModified: { ...state.userModified, thinkingOptionId: true },
       };
-
-    case "SET_WORKING_DIR":
-      return { ...state, form: { ...state.form, workingDir: action.value } };
-
-    case "SET_WORKING_DIR_FROM_USER":
-      return {
-        ...state,
-        form: { ...state.form, workingDir: action.value },
-        userModified: { ...state.userModified, workingDir: true },
-      };
-
-    case "AUTO_SELECT_SERVER":
-      if (state.form.serverId) return state;
-      return { ...state, form: { ...state.form, serverId: action.candidateServerId } };
 
     case "RESET":
       return {

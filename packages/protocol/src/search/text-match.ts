@@ -17,6 +17,11 @@ export interface MatchScore {
 export interface MatchOptions {
   /** Omit or pass null to match exactly. `fuzzyPolicyForToken` picks a policy. */
   fuzzy?: FuzzyPolicy | null;
+  /**
+   * Match characters in order within one whitespace-delimited word, so `pasbab`
+   * finds `paseo-babysit`, but `labdes` cannot join "Label as Design". Defaults to on.
+   */
+  subsequence?: boolean;
 }
 
 /** Exact tiers, best to worst. The fuzzy tier always sorts after all of them. */
@@ -66,6 +71,12 @@ function scoreSubsequenceMatch(query: string, text: string): MatchScore | null {
   let firstIndex = -1;
   let lastIndex = -1;
   for (let textIndex = 0; textIndex < text.length && queryIndex < query.length; textIndex += 1) {
+    if (/\s/u.test(text[textIndex])) {
+      queryIndex = 0;
+      firstIndex = -1;
+      lastIndex = -1;
+      continue;
+    }
     if (text[textIndex] !== query[queryIndex]) continue;
     if (firstIndex === -1) firstIndex = textIndex;
     lastIndex = textIndex;
@@ -194,11 +205,45 @@ export function scoreMatch(
   const t = text.toLowerCase();
   if (t === q) return { tier: TIER_EXACT, offset: 0 };
 
-  const exact = scoreSubstringMatch(q, t) ?? scoreSubsequenceMatch(q, t);
+  const substring = scoreSubstringMatch(q, t);
+  const exact = substring ?? (options.subsequence === false ? null : scoreSubsequenceMatch(q, t));
   if (exact) return exact;
 
   const fuzzy = options.fuzzy;
   return fuzzy ? scoreFuzzyMatch(q, t, fuzzy) : null;
+}
+
+interface CompactText {
+  value: string;
+  offsets: number[];
+}
+
+function compactText(value: string): CompactText {
+  let compact = "";
+  const offsets: number[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!/[a-z0-9]/i.test(value[index])) continue;
+    compact += value[index].toLowerCase();
+    offsets.push(index);
+  }
+  return { value: compact, offsets };
+}
+
+/** Match a query against a complete displayed path, including its separators. */
+export function scorePathMatch(query: string, path: string): MatchScore | null {
+  const direct = scoreMatch(query, path);
+  if (direct) return direct;
+
+  const compactQuery = compactText(query);
+  const compactPath = compactText(path);
+  if (!compactQuery.value || !compactPath.value) return null;
+
+  const compactScore = scoreMatch(compactQuery.value, compactPath.value);
+  if (!compactScore) return null;
+  return {
+    ...compactScore,
+    offset: compactPath.offsets[compactScore.offset] ?? compactScore.offset,
+  };
 }
 
 export interface MatchRange {
@@ -244,7 +289,11 @@ export function matchRanges(query: string, text: string, score: MatchScore): Mat
   if (score.tier === TIER_SUBSEQUENCE) {
     const indices: number[] = [];
     let queryIndex = 0;
-    for (let textIndex = 0; textIndex < t.length && queryIndex < q.length; textIndex += 1) {
+    for (
+      let textIndex = score.offset;
+      textIndex < t.length && queryIndex < q.length;
+      textIndex += 1
+    ) {
       if (t[textIndex] !== q[queryIndex]) continue;
       indices.push(textIndex);
       queryIndex += 1;
@@ -274,6 +323,34 @@ export interface TextFieldsOptions {
    * query mixes long words that can absorb an edit with short ones that cannot.
    */
   typoTolerant?: boolean;
+  /**
+   * See `MatchOptions.subsequence`. Applied per token, so turning it off means
+   * every token has to appear as a run of adjacent characters in some field —
+   * `lab des` still matches "Label as Design", `labdes` no longer does.
+   */
+  subsequence?: boolean;
+}
+
+/** Each token's best score across the fields, or null when some token matches none. */
+function scoreTokens(
+  query: string,
+  fields: string[],
+  options: TextFieldsOptions,
+): { token: string; score: MatchScore }[] | null {
+  const scores: { token: string; score: MatchScore }[] = [];
+  for (const token of tokenizeQuery(query)) {
+    const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
+    let best: MatchScore | null = null;
+    for (const field of fields) {
+      const score = scoreMatch(token, field, { fuzzy, subsequence: options.subsequence });
+      if (score && (!best || compareMatchScores(score, best) < 0)) {
+        best = score;
+      }
+    }
+    if (!best) return null;
+    scores.push({ token, score: best });
+  }
+  return scores;
 }
 
 export function scoreTextFields(
@@ -281,23 +358,49 @@ export function scoreTextFields(
   fields: string[],
   options: TextFieldsOptions = {},
 ): MatchScore | null {
-  const tokens = tokenizeQuery(query);
-  if (tokens.length === 0) return { tier: TIER_EXACT, offset: 0, spread: 0 };
-
+  const scores = scoreTokens(query, fields, options);
+  if (!scores) return null;
   const aggregate: MatchScore = { tier: TIER_EXACT, offset: 0, spread: 0 };
-  for (const token of tokens) {
-    const fuzzy = options.typoTolerant ? fuzzyPolicyForToken(token) : null;
-    let best: MatchScore | null = null;
-    for (const field of fields) {
-      const score = scoreMatch(token, field, { fuzzy });
-      if (score && (!best || compareMatchScores(score, best) < 0)) {
-        best = score;
-      }
-    }
-    if (!best) return null;
-    aggregate.tier += best.tier;
-    aggregate.offset += best.offset;
-    aggregate.spread = (aggregate.spread ?? 0) + (best.spread ?? token.length);
+  for (const { token, score } of scores) {
+    aggregate.tier += score.tier;
+    aggregate.offset += score.offset;
+    aggregate.spread = (aggregate.spread ?? 0) + (score.spread ?? token.length);
   }
   return aggregate;
+}
+
+/**
+ * How closely a query matched, coarser than a tier: every token at a word boundary, some token
+ * inside a word, or some token only scattered across a word or misspelled. Positional tier
+ * differences ("lo" at a title's start versus a branch's middle word) stay within one class.
+ */
+export type MatchClass = "word" | "inside-word" | "scattered";
+
+const MATCH_CLASS_ORDER: readonly MatchClass[] = ["word", "inside-word", "scattered"];
+
+function matchClassOfTier(tier: number): MatchClass {
+  if (tier <= TIER_WORD_START) return "word";
+  if (tier === TIER_SUBSTRING) return "inside-word";
+  return "scattered";
+}
+
+/** Closer classes first. */
+export function compareMatchClasses(a: MatchClass, b: MatchClass): number {
+  return MATCH_CLASS_ORDER.indexOf(a) - MATCH_CLASS_ORDER.indexOf(b);
+}
+
+/** The class of the query's loosest token, or null when some token matches no field. */
+export function textFieldsMatchClass(
+  query: string,
+  fields: string[],
+  options: TextFieldsOptions = {},
+): MatchClass | null {
+  const scores = scoreTokens(query, fields, options);
+  if (!scores) return null;
+  let loosest: MatchClass = "word";
+  for (const { score } of scores) {
+    const tokenClass = matchClassOfTier(score.tier);
+    if (compareMatchClasses(tokenClass, loosest) > 0) loosest = tokenClass;
+  }
+  return loosest;
 }

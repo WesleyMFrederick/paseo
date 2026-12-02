@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { PullRequestCommandStatus } from "./forge-service.js";
+import { GITLAB_ACTIVE_PIPELINE_STATUS_SET } from "@getpaseo/protocol/gitlab-pipeline";
 import type { GitLabStatusFacts } from "./gitlab-facts.js";
 import {
   type CreateGitLabServiceOptions,
@@ -92,6 +93,17 @@ const OPEN_MR = {
   references: { full: "example-group/example-project!14", short: "!14" },
   head_pipeline: { status: "success" },
 };
+
+function mergeRequestWithPipeline(status = "success") {
+  return {
+    ...OPEN_MR,
+    head_pipeline: {
+      id: 306,
+      status,
+      web_url: "https://gitlab.example.com/example-group/example-project/-/pipelines/306",
+    },
+  };
+}
 
 const OPEN_ISSUE = {
   iid: 7,
@@ -248,6 +260,38 @@ const DISCUSSIONS = [
   },
 ];
 
+describe("createGitLabService getReferenceRepository", () => {
+  it("names the project a fork was forked from, asking about the origin project explicitly", async () => {
+    const { service, calls } = makeService(() =>
+      ok(
+        JSON.stringify({
+          path_with_namespace: "example-group/example-project",
+          forked_from_project: { path_with_namespace: "upstream-group/sub/example-project" },
+        }),
+      ),
+    );
+
+    await expect(service.getReferenceRepository?.({ cwd: "/repo" })).resolves.toBe(
+      "upstream-group/sub/example-project",
+    );
+    expect(calls).toEqual([["api", "projects/example-group%2Fexample-project"]]);
+  });
+
+  it("rejects when glab api answers with an error body", async () => {
+    const { service } = makeService(() => ok(JSON.stringify({ message: "404 Project Not Found" })));
+
+    await expect(service.getReferenceRepository?.({ cwd: "/repo" })).rejects.toThrow();
+  });
+
+  it("is null for a project that is not a fork", async () => {
+    const { service } = makeService(() =>
+      ok(JSON.stringify({ path_with_namespace: "example-group/example-project" })),
+    );
+
+    await expect(service.getReferenceRepository?.({ cwd: "/repo" })).resolves.toBeNull();
+  });
+});
+
 describe("createGitLabService", () => {
   it("maps a glab merge request view to the neutral current PR status", async () => {
     const { service, calls } = makeService((args) =>
@@ -345,14 +389,36 @@ describe("createGitLabService", () => {
     expect(calls[1]).toEqual(["mr", "view", "270", "-F", "json"]);
   });
 
-  it("does not attach the latest historical merge request after a reused branch advances", async () => {
+  it("hides a historical MR on the project's default branch", async () => {
+    const historical = { ...OPEN_MR, state: "merged", source_branch: "trunk" };
+    const { service } = makeService((args) => {
+      if (args[1] === "list") return ok(JSON.stringify([historical]));
+      if (args[1] === "view") return ok(JSON.stringify(historical));
+      if (args[0] === "api" && args[1] === "projects/example-group%2Fexample-project") {
+        return ok(
+          JSON.stringify({
+            path_with_namespace: "example-group/example-project",
+            default_branch: "trunk",
+          }),
+        );
+      }
+      return ok("{}");
+    });
+    await expect(
+      service.getCurrentPullRequestStatus({ cwd: "/repo", headRef: "trunk" }),
+    ).resolves.toBeNull();
+  });
+
+  it("keeps a merged MR when its remote head advances beyond the checkout", async () => {
     const stale = {
       ...OPEN_MR,
       state: "merged",
       source_branch: "dev",
       sha: "1111111111111111111111111111111111111111",
     };
-    const { service, calls } = makeService(() => ok(JSON.stringify([stale])));
+    const { service, calls } = makeService((args) =>
+      ok(JSON.stringify(args[1] === "list" ? [stale] : stale)),
+    );
 
     await expect(
       service.getCurrentPullRequestStatus({
@@ -360,8 +426,8 @@ describe("createGitLabService", () => {
         headRef: "dev",
         headSha: "2222222222222222222222222222222222222222",
       }),
-    ).resolves.toBeNull();
-    expect(calls).toEqual([currentMrListArgs("dev")]);
+    ).resolves.toMatchObject({ state: "merged" });
+    expect(calls[0]).toEqual(currentMrListArgs("dev"));
   });
 
   it("looks up a numeric current branch through the source-branch list filter", async () => {
@@ -465,6 +531,7 @@ describe("createGitLabService", () => {
       headRepositorySshUrl: null,
       headRepositoryUrl: null,
       isCrossRepository: false,
+      headRefKind: "branch",
     });
     expect(calls[0]).toEqual(["mr", "view", "14", "-F", "json"]);
   });
@@ -629,48 +696,172 @@ describe("createGitLabService", () => {
   });
 
   it("surfaces the head pipeline id and url on the gitlab status facts", async () => {
-    const pipelineMr = {
-      ...OPEN_MR,
-      head_pipeline: {
-        id: 306,
-        status: "running",
-        web_url: "https://gitlab.example.com/example-group/example-project/-/pipelines/306",
-      },
-    };
-    const { service } = makeService((args) =>
-      ok(JSON.stringify(args[1] === "list" ? [pipelineMr] : pipelineMr)),
-    );
+    const pipelineMr = mergeRequestWithPipeline("canceling");
+    const { jobs, ...pipelineMetadata } = PIPELINE_WITH_JOBS;
+    const { service } = makeService((args) => {
+      if (args[0] === "mr" && args[1] === "list") return ok(JSON.stringify([pipelineMr]));
+      if (args[0] === "mr" && args[1] === "view") return ok(JSON.stringify(pipelineMr));
+      if (args[0] === "api" && args[1] === "projects/101/pipelines/306") {
+        return ok(JSON.stringify(pipelineMetadata));
+      }
+      if (args[0] === "api" && args[1] === "projects/101/pipelines/306/jobs?per_page=100&page=1") {
+        return ok(JSON.stringify(jobs));
+      }
+      return ok("{}");
+    });
 
     const status = await service.getCurrentPullRequestStatus({
       cwd: "/repo",
       headRef: "release/v0.4.0",
     });
 
-    expect(status?.checksStatus).toBe("pending");
+    // checksStatus follows the pipeline whose jobs are listed (the fetched
+    // one, status "failed"), while the facts keep head_pipeline's raw status.
+    expect(status?.checksStatus).toBe("failure");
     expect(status?.forgeSpecific).toMatchObject({
       forge: "gitlab",
-      pipelineStatus: "running",
+      pipelineStatus: "canceling",
       pipelineId: 306,
       pipelineUrl: "https://gitlab.example.com/example-group/example-project/-/pipelines/306",
     });
   });
 
+  it("populates sidebar checks from the merge request head pipeline", async () => {
+    const pipelineMr = mergeRequestWithPipeline();
+    const { jobs: _defaultJobs, ...pipelineMetadata } = PIPELINE_WITH_JOBS;
+    const pipelineJobs = [
+      PIPELINE_WITH_JOBS.jobs[0],
+      PIPELINE_WITH_JOBS.jobs[2],
+      {
+        id: 934,
+        name: "optional-deploy",
+        stage: "deploy",
+        status: "manual",
+        allow_failure: true,
+        web_url: "https://gitlab.example.com/example-group/example-project/-/jobs/934",
+      },
+      {
+        id: 935,
+        name: "release",
+        stage: "deploy",
+        status: "manual",
+        allow_failure: false,
+        web_url: "https://gitlab.example.com/example-group/example-project/-/jobs/935",
+      },
+    ];
+    const { service, calls } = makeService((args) => {
+      if (args[0] === "mr" && args[1] === "list") return ok(JSON.stringify([pipelineMr]));
+      if (args[0] === "mr" && args[1] === "view") return ok(JSON.stringify(pipelineMr));
+      if (args[0] === "api" && args[1].endsWith("/approvals")) return ok("{}");
+      if (args[0] === "api" && args[1] === "projects/101/pipelines/306") {
+        return ok(JSON.stringify({ ...pipelineMetadata, status: "success" }));
+      }
+      if (args[0] === "api" && args[1] === "projects/101/pipelines/306/jobs?per_page=100&page=1") {
+        return ok(JSON.stringify(pipelineJobs));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "release/v0.4.0",
+    });
+
+    expect(calls).toContainEqual(["api", "projects/101/pipelines/306"]);
+    expect(calls).toContainEqual(["api", "projects/101/pipelines/306/jobs?per_page=100&page=1"]);
+    expect(status?.checksStatus).toBe("success");
+    expect(status?.checks).toEqual([
+      {
+        name: "lint",
+        status: "success",
+        url: "https://gitlab.example.com/example-group/example-project/-/jobs/929",
+        workflow: "test",
+        checkRunId: 929,
+      },
+      {
+        name: "flaky",
+        status: "success",
+        traits: ["warning"],
+        url: "https://gitlab.example.com/example-group/example-project/-/jobs/932",
+        workflow: "test",
+        checkRunId: 932,
+      },
+      {
+        name: "optional-deploy",
+        status: "skipped",
+        traits: ["manual"],
+        url: "https://gitlab.example.com/example-group/example-project/-/jobs/934",
+        workflow: "deploy",
+        checkRunId: 934,
+      },
+      {
+        name: "release",
+        status: "pending",
+        traits: ["manual", "action_required"],
+        url: "https://gitlab.example.com/example-group/example-project/-/jobs/935",
+        workflow: "deploy",
+        checkRunId: 935,
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      "unavailable",
+      () => {
+        throw { code: 1, stderr: "pipeline details unavailable" };
+      },
+    ],
+    ["malformed", () => ok(JSON.stringify({ jobs: "invalid" }))],
+  ] as const)(
+    "keeps the merge request status when pipeline job details are %s",
+    async (_, load) => {
+      const pipelineMr = mergeRequestWithPipeline();
+      const { service } = makeService((args) => {
+        if (args[0] === "mr" && args[1] === "list") return ok(JSON.stringify([pipelineMr]));
+        if (args[0] === "mr" && args[1] === "view") return ok(JSON.stringify(pipelineMr));
+        if (args[0] === "api" && args[1].endsWith("/approvals")) return ok("{}");
+        if (args[0] === "api" && args[1].includes("/pipelines/306")) return load();
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      });
+
+      const status = await service.getCurrentPullRequestStatus({
+        cwd: "/repo",
+        headRef: "release/v0.4.0",
+      });
+
+      expect(status).toMatchObject({ number: 14, checks: [], checksStatus: "success" });
+    },
+  );
+
+  it("keeps cancellation transitions active", () => {
+    expect(GITLAB_ACTIVE_PIPELINE_STATUS_SET.has("canceling")).toBe(true);
+  });
+
   it("fetches a pipeline's stages and jobs as neutral check details", async () => {
-    const { service, calls } = makeService(() => ok(JSON.stringify(PIPELINE_WITH_JOBS)));
+    const { jobs, ...pipelineMetadata } = PIPELINE_WITH_JOBS;
+    const { service, calls } = makeService((args) => {
+      if (args[0] === "api" && args[1] === "projects/:fullpath/pipelines/306") {
+        return ok(JSON.stringify(pipelineMetadata));
+      }
+      if (
+        args[0] === "api" &&
+        args[1] === "projects/:fullpath/pipelines/306/jobs?per_page=100&page=1"
+      ) {
+        return ok(JSON.stringify(jobs));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
 
     const details = await service.getCheckDetails({
       cwd: "/repo",
       checkRunId: 306,
     });
 
-    expect(calls[0]).toEqual([
-      "ci",
-      "get",
-      "--pipeline-id",
-      "306",
-      "--with-job-details",
-      "-F",
-      "json",
+    expect(calls).toContainEqual(["api", "projects/:fullpath/pipelines/306"]);
+    expect(calls).toContainEqual([
+      "api",
+      "projects/:fullpath/pipelines/306/jobs?per_page=100&page=1",
     ]);
     expect(details).toMatchObject({
       checkRunId: 306,
@@ -709,8 +900,19 @@ describe("createGitLabService", () => {
     });
   });
 
-  it("addresses the change request's head pipeline by iid (fork/detached safe)", async () => {
-    const { service, calls } = makeService(() => ok(JSON.stringify(PIPELINE_WITH_JOBS)));
+  it("addresses the change request's head pipeline via mr view and pipeline project", async () => {
+    const pipelineMr = mergeRequestWithPipeline();
+    const { jobs, ...pipelineMetadata } = PIPELINE_WITH_JOBS;
+    const { service, calls } = makeService((args) => {
+      if (args[0] === "mr" && args[1] === "view") return ok(JSON.stringify(pipelineMr));
+      if (args[0] === "api" && args[1] === "projects/101/pipelines/306") {
+        return ok(JSON.stringify(pipelineMetadata));
+      }
+      if (args[0] === "api" && args[1] === "projects/101/pipelines/306/jobs?per_page=100&page=1") {
+        return ok(JSON.stringify(jobs));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
 
     await service.getCheckDetails({
       cwd: "/repo",
@@ -718,46 +920,236 @@ describe("createGitLabService", () => {
       changeRequestNumber: 14,
     });
 
-    expect(calls[0]).toEqual([
-      "ci",
-      "get",
-      "--merge-request",
-      "14",
-      "--with-job-details",
-      "-F",
-      "json",
+    expect(calls).toEqual([
+      ["mr", "view", "14", "-F", "json"],
+      ["api", "projects/101/pipelines/306"],
+      ["api", "projects/101/pipelines/306/jobs?per_page=100&page=1"],
     ]);
   });
 
-  it("does not fail a stage when only allow_failure jobs failed", async () => {
-    const { service } = makeService(() =>
-      ok(
-        JSON.stringify({
-          ...PIPELINE_WITH_JOBS,
-          status: "success",
-          jobs: [
-            {
-              id: 940,
-              name: "lint",
-              stage: "test",
-              status: "success",
-              allow_failure: false,
-            },
-            {
-              id: 941,
-              name: "optional",
-              stage: "test",
-              status: "failed",
-              allow_failure: true,
-            },
-          ],
-        }),
-      ),
-    );
+  it("paginates pipeline jobs beyond a single page of 100", async () => {
+    const { jobs: _defaultJobs, ...pipelineMetadata } = PIPELINE_WITH_JOBS;
+    const page1 = Array.from({ length: 100 }, (_, index) => ({
+      id: 1000 + index,
+      name: `job-${index}`,
+      stage: "test",
+      status: "success",
+      allow_failure: false,
+    }));
+    const page2 = [
+      {
+        id: 1100,
+        name: "job-100",
+        stage: "deploy",
+        status: "failed",
+        allow_failure: false,
+      },
+    ];
+    const { service, calls } = makeService((args) => {
+      if (args[0] === "api" && args[1] === "projects/:fullpath/pipelines/306") {
+        return ok(JSON.stringify(pipelineMetadata));
+      }
+      if (
+        args[0] === "api" &&
+        args[1] === "projects/:fullpath/pipelines/306/jobs?per_page=100&page=1"
+      ) {
+        return ok(JSON.stringify(page1));
+      }
+      if (
+        args[0] === "api" &&
+        args[1] === "projects/:fullpath/pipelines/306/jobs?per_page=100&page=2"
+      ) {
+        return ok(JSON.stringify(page2));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
 
     const details = await service.getCheckDetails({ cwd: "/repo", checkRunId: 306 });
-    expect(details.pipeline?.stages[0]?.status).toBe("success");
+    expect(calls).toContainEqual([
+      "api",
+      "projects/:fullpath/pipelines/306/jobs?per_page=100&page=2",
+    ]);
+    const totalJobs = details.pipeline?.stages.reduce((sum, stage) => sum + stage.jobs.length, 0);
+    expect(totalJobs).toBe(101);
   });
+
+  it("throws when getCheckDetails targets an MR without a head pipeline", async () => {
+    const mrWithoutPipeline = { ...OPEN_MR, head_pipeline: null };
+    const { service } = makeService((args) => {
+      if (args[0] === "mr" && args[1] === "view") return ok(JSON.stringify(mrWithoutPipeline));
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    await expect(
+      service.getCheckDetails({ cwd: "/repo", checkRunId: 306, changeRequestNumber: 14 }),
+    ).rejects.toThrow("No pipeline found for merge request !14");
+  });
+
+  it("loads fork MR pipeline checks from head_pipeline.project_id instead of the target project", async () => {
+    const forkMr = {
+      ...OPEN_MR,
+      iid: 42,
+      source_project_id: 202,
+      target_project_id: 101,
+      references: { full: "example-group/example-project!42", short: "!42" },
+      web_url: "https://gitlab.example.com/example-group/example-project/-/merge_requests/42",
+      head_pipeline: {
+        id: 7001,
+        project_id: 202,
+        status: "running",
+        ref: "feat/fork-change",
+        sha: "2222222222222222222222222222222222222222",
+        web_url: "https://gitlab.example.com/contributor/example-project/-/pipelines/7001",
+      },
+    };
+    const forkPipeline = {
+      id: 7001,
+      project_id: 202,
+      status: "running",
+      ref: "feat/fork-change",
+      sha: "2222222222222222222222222222222222222222",
+      web_url: "https://gitlab.example.com/contributor/example-project/-/pipelines/7001",
+    };
+    const forkJobs = [
+      {
+        id: 8002,
+        name: "lint",
+        stage: "test",
+        status: "success",
+        allow_failure: false,
+        web_url: "https://gitlab.example.com/contributor/example-project/-/jobs/8002",
+        duration: 18.5,
+      },
+      {
+        id: 8001,
+        name: "build",
+        stage: "test",
+        status: "running",
+        allow_failure: false,
+        web_url: "https://gitlab.example.com/contributor/example-project/-/jobs/8001",
+        duration: null,
+      },
+    ];
+
+    const { service, calls } = makeService((args) => {
+      if (args[0] === "mr" && args[1] === "list") return ok(JSON.stringify([forkMr]));
+      if (args[0] === "mr" && args[1] === "view") return ok(JSON.stringify(forkMr));
+      if (args[0] === "api" && args[1].endsWith("/approvals")) return ok("{}");
+      if (args[0] === "api" && args[1] === "projects/202/pipelines/7001") {
+        return ok(JSON.stringify(forkPipeline));
+      }
+      if (args[0] === "api" && args[1] === "projects/202/pipelines/7001/jobs?per_page=100&page=1") {
+        return ok(JSON.stringify(forkJobs));
+      }
+      throw { code: 1, stderr: "No pipeline found for merge request !42: 404 Not Found." };
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "release/v0.4.0",
+    });
+
+    expect(status?.checksStatus).toBe("pending");
+    expect(status?.checks).toEqual([
+      {
+        name: "build",
+        status: "pending",
+        url: "https://gitlab.example.com/contributor/example-project/-/jobs/8001",
+        workflow: "test",
+        checkRunId: 8001,
+      },
+      {
+        name: "lint",
+        status: "success",
+        url: "https://gitlab.example.com/contributor/example-project/-/jobs/8002",
+        workflow: "test",
+        checkRunId: 8002,
+      },
+    ]);
+    expect(calls).toContainEqual(["api", "projects/202/pipelines/7001"]);
+    expect(calls).toContainEqual(["api", "projects/202/pipelines/7001/jobs?per_page=100&page=1"]);
+
+    const details = await service.getCheckDetails({
+      cwd: "/repo",
+      checkRunId: 7001,
+      changeRequestNumber: 42,
+    });
+    expect(details.pipeline).toMatchObject({
+      id: 7001,
+      status: "running",
+      stages: [
+        {
+          name: "test",
+          status: "running",
+          jobs: [
+            { id: 8001, name: "build", status: "running" },
+            { id: 8002, name: "lint", status: "success" },
+          ],
+        },
+      ],
+    });
+  });
+
+  it.each([
+    ["allowed failure", "success", "failed", true, "success", "success", "failed"],
+    ["optional manual", "success", "manual", true, "success", "success", "manual"],
+    ["blocking manual", "manual", "manual", false, "manual", "manual", "manual"],
+    ["cancellation transition", "canceling", "canceling", false, "pending", "pending", "pending"],
+  ] as const)(
+    "maps %s without distorting the pipeline result",
+    async (
+      _case,
+      pipelineStatus,
+      jobStatus,
+      allowFailure,
+      expectedPipeline,
+      expectedStage,
+      expectedJob,
+    ) => {
+      const { jobs: _defaultJobs, ...pipelineMetadata } = PIPELINE_WITH_JOBS;
+      const { service } = makeService((args) => {
+        if (args[0] === "api" && args[1] === "projects/:fullpath/pipelines/306") {
+          return ok(JSON.stringify({ ...pipelineMetadata, status: pipelineStatus }));
+        }
+        if (
+          args[0] === "api" &&
+          args[1] === "projects/:fullpath/pipelines/306/jobs?per_page=100&page=1"
+        ) {
+          return ok(
+            JSON.stringify([
+              {
+                id: 940,
+                name: "build",
+                stage: "test",
+                status: "success",
+                allow_failure: false,
+              },
+              {
+                id: 941,
+                name: "subject",
+                stage: "test",
+                status: jobStatus,
+                allow_failure: allowFailure,
+              },
+            ]),
+          );
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      });
+
+      const details = await service.getCheckDetails({ cwd: "/repo", checkRunId: 306 });
+      expect(details.pipeline).toMatchObject({
+        status: expectedPipeline,
+        rawStatus: pipelineStatus,
+        stages: [{ status: expectedStage }],
+      });
+      expect(details.pipeline?.stages[0]?.jobs[1]).toMatchObject({
+        status: expectedJob,
+        rawStatus: jobStatus,
+        allowFailure,
+      });
+    },
+  );
 
   it("populates approval counts from the approvals endpoint", async () => {
     const { service, calls } = makeService((args) => {
@@ -1176,6 +1568,132 @@ describe("createGitLabService", () => {
     );
   });
 
+  it("finds a merge request by number even when its title and description omit it", async () => {
+    const { service } = makeService((args) => {
+      // GitLab text search does not search the IID. Model both API behaviors.
+      if (args.includes("--search")) return ok("[]");
+      if (args[0] === "api" && args[1].includes("iids[]=14")) {
+        return ok(JSON.stringify([OPEN_MR]));
+      }
+      throw new Error(`unexpected glab args: ${args.join(" ")}`);
+    });
+    const result = await service.searchIssuesAndPrs({
+      cwd: "/repo",
+      query: " 14 ",
+      kinds: ["change_request"],
+    });
+    expect(result.items).toEqual([
+      expect.objectContaining({
+        kind: "change_request",
+        number: 14,
+        title: OPEN_MR.title,
+        headRefName: OPEN_MR.source_branch,
+        baseRefName: OPEN_MR.target_branch,
+      }),
+    ]);
+  });
+
+  it("finds issues by number through the same search interface", async () => {
+    const { service } = makeService((args) => {
+      if (args.includes("--search")) return ok("[]");
+      if (args[0] === "api" && args[1].includes("iids[]=7")) {
+        return ok(JSON.stringify([OPEN_ISSUE]));
+      }
+      throw new Error(`unexpected glab args: ${args.join(" ")}`);
+    });
+    const result = await service.searchIssuesAndPrs({
+      cwd: "/repo",
+      query: "7",
+      kinds: ["issue"],
+    });
+    expect(result.items).toEqual([
+      expect.objectContaining({ kind: "issue", number: 7, title: OPEN_ISSUE.title }),
+    ]);
+  });
+
+  it.each([
+    { kind: "change_request" as const, item: OPEN_MR },
+    { kind: "issue" as const, item: OPEN_ISSUE },
+  ])(
+    "preserves numeric text matches after the exact $kind number, without duplicates",
+    async ({ kind, item }) => {
+      const textMatches = [
+        {
+          ...item,
+          iid: 90,
+          title: `References ${item.iid}`,
+          updated_at: "2026-07-01T00:00:00.000Z",
+        },
+        item,
+        {
+          ...item,
+          iid: 91,
+          description: `References ${item.iid}`,
+          updated_at: "2026-06-30T00:00:00.000Z",
+        },
+      ];
+      const { service } = makeService((args) => {
+        if (args.includes("--search")) return ok(JSON.stringify(textMatches));
+        if (args[0] === "api") return ok(JSON.stringify([item]));
+        throw new Error(`unexpected glab args: ${args.join(" ")}`);
+      });
+      const result = await service.searchIssuesAndPrs({
+        cwd: "/repo",
+        query: String(item.iid),
+        limit: 2,
+        kinds: [kind],
+      });
+      expect(
+        result.items.map((resultItem) => ({ kind: resultItem.kind, number: resultItem.number })),
+      ).toEqual([
+        { kind, number: item.iid },
+        { kind, number: 90 },
+      ]);
+    },
+  );
+
+  it.each([
+    { kind: "change_request" as const, item: OPEN_MR },
+    { kind: "issue" as const, item: OPEN_ISSUE },
+  ])("keeps $kind text matches when the queried number is not open", async ({ kind, item }) => {
+    const { service } = makeService((args) => {
+      if (args.includes("--search")) {
+        return ok(JSON.stringify([{ ...item, description: "References 2024" }]));
+      }
+      if (args[0] === "api") return ok("[]");
+      throw new Error(`unexpected glab args: ${args.join(" ")}`);
+    });
+    const result = await service.searchIssuesAndPrs({
+      cwd: "/repo",
+      query: "2024",
+      kinds: [kind],
+    });
+    expect(result.items.map(({ number }) => number)).toEqual([item.iid]);
+  });
+
+  it("keeps closed and missing merge requests out of number search results", async () => {
+    const closedMr = { ...OPEN_MR, state: "closed" };
+    const { service } = makeService((args) => {
+      if (args.includes("--search")) return ok("[]");
+      if (args[0] !== "api") throw new Error(`unexpected glab args: ${args.join(" ")}`);
+      const endpoint = new URL(args[1], "https://gitlab.example.com/api/v4/");
+      const matches =
+        endpoint.searchParams.get("iids[]") === String(closedMr.iid) &&
+        endpoint.searchParams.get("state") !== "opened";
+      return ok(JSON.stringify(matches ? [closedMr] : []));
+    });
+    for (const query of ["14", "999999"]) {
+      const result = await service.searchIssuesAndPrs({
+        cwd: "/repo",
+        query,
+        limit: 10,
+        kinds: ["change_request"],
+      });
+      expect(result.authState).toBe("authenticated");
+      expect(result.items).toEqual([]);
+    }
+  });
+
   it("searches issues and merge requests and maps them to neutral results", async () => {
     const { service, calls } = makeService((args) => {
       if (args[0] === "issue") return ok(JSON.stringify([OPEN_ISSUE]));
@@ -1320,5 +1838,50 @@ describe("createGitLabService", () => {
     await expect(service.searchIssuesAndPrs({ cwd: "/repo", query: "release" })).rejects.toThrow(
       GlabCommandError,
     );
+  });
+
+  it("forwards the resolved glab executablePath to the command runner", async () => {
+    const seenExecutablePaths: Array<string | undefined> = [];
+    const service = createGitLabService({
+      resolveGlabPath: async () => "/opt/gitlab-cli/bin/glab",
+      resolveRemoteUrl: async () => "git@gitlab.example.com:example-group/example-project.git",
+      runner: async (_args, options) => {
+        seenExecutablePaths.push(options.executablePath);
+        return ok("[]");
+      },
+    });
+
+    await expect(service.isAuthenticated({ cwd: "/repo" })).resolves.toBe(true);
+    await service.searchIssuesAndPrs({ cwd: "/repo", query: "release", kinds: ["github-pr"] });
+    expect(seenExecutablePaths).toEqual(["/opt/gitlab-cli/bin/glab", "/opt/gitlab-cli/bin/glab"]);
+  });
+
+  it("re-resolves glab and retries when the previously cached executable disappears", async () => {
+    let availablePath = "/first/bin/glab";
+    const seenExecutablePaths: Array<string | undefined> = [];
+    const service = createGitLabService({
+      resolveGlabPath: async () => availablePath,
+      resolveRemoteUrl: async () => "git@gitlab.example.com:example-group/example-project.git",
+      runner: async (_args, options) => {
+        seenExecutablePaths.push(options.executablePath);
+        if (options.executablePath !== availablePath) {
+          const error = new Error("spawn ENOENT") as NodeJS.ErrnoException;
+          error.code = "ENOENT";
+          throw error;
+        }
+        return ok("[]");
+      },
+    });
+
+    await service.searchIssuesAndPrs({ cwd: "/repo", query: "first", kinds: ["github-pr"] });
+    availablePath = "/second/bin/glab";
+    const secondResult = await service.searchIssuesAndPrs({
+      cwd: "/repo",
+      query: "second",
+      kinds: ["github-pr"],
+    });
+
+    expect(secondResult.featuresEnabled).toBe(true);
+    expect(seenExecutablePaths).toEqual(["/first/bin/glab", "/first/bin/glab", "/second/bin/glab"]);
   });
 });

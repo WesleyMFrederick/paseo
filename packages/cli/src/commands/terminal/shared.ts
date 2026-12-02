@@ -1,3 +1,5 @@
+import type { DaemonTarget } from "../../utils/daemon-target.js";
+import { createTerminalActions } from "@getpaseo/client/node/lean";
 import { connectToDaemon, getDaemonHost } from "../../utils/client.js";
 import type { CommandError, CommandOptions } from "../../output/index.js";
 
@@ -10,12 +12,37 @@ interface TerminalLike {
   name?: string | null;
 }
 
-export async function connectTerminalClient(host?: string) {
-  const daemonHost = getDaemonHost({ host });
+export async function connectTerminalClient(target: DaemonTarget) {
+  const daemonHost = getDaemonHost({ target });
   try {
-    const client = await connectToDaemon({ host });
-    return { client, daemonHost };
+    const daemonClient = await connectToDaemon({ target });
+    const terminals = createTerminalActions(daemonClient, async (workspaceId) => {
+      const result = await daemonClient.fetchWorkspaces({
+        filter: { idPrefix: workspaceId, includeBackground: true },
+        page: { limit: 10 },
+      });
+      const workspace = result.entries.find((entry) => entry.id === workspaceId);
+      if (!workspace?.workspaceDirectory) {
+        throw new Error(`Workspace ${workspaceId} is not active or has no available directory`);
+      }
+      return workspace.workspaceDirectory;
+    });
+    const workspaces = {
+      open: async (cwd: string) => {
+        const result = await daemonClient.openProject(cwd);
+        if (result.error || !result.workspace) {
+          throw new Error(result.error ?? `The daemon did not open a workspace for ${cwd}`);
+        }
+        return result.workspace;
+      },
+    };
+    return {
+      client: { terminals, workspaces },
+      daemonHost,
+      close: () => daemonClient.close(),
+    };
   } catch (err) {
+    if (err && typeof err === "object" && "code" in err) throw err;
     const message = err instanceof Error ? err.message : String(err);
     const error: CommandError = {
       code: "DAEMON_NOT_RUNNING",
@@ -44,11 +71,11 @@ export function toTerminalCommandError(code: string, action: string, err: unknow
 }
 
 export async function resolveTerminalId(
-  client: Awaited<ReturnType<typeof connectToDaemon>>,
+  client: Awaited<ReturnType<typeof connectTerminalClient>>["client"],
   idOrName: string,
 ): Promise<string | null> {
-  const payload = await client.listTerminals();
-  return resolveTerminalIdentifier(idOrName, payload.terminals);
+  const payload = await client.terminals.list();
+  return resolveTerminalIdentifier(idOrName, payload.entries);
 }
 
 function resolveTerminalIdentifier(idOrName: string, terminals: TerminalLike[]): string | null {

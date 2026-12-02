@@ -53,4 +53,10 @@ describe("resolveToolCallIconName", () => {
 
     expect(icon).toBe("wrench");
   });
+
+  it("uses the plain-text icon a daemon notification names", () => {
+    expect(
+      resolveToolCallIconName("agent_finished", { type: "plain_text", text: "Done.", icon: "bot" }),
+    ).toBe("bot");
+  });
 });

@@ -15,9 +15,13 @@ import { createCliLoginFlow, type CliLoginFlow } from "./login-flow.js";
 import { addHubLoginCommand } from "./login.js";
 import { addHubLogoutCommand, productionLogoutPrompt } from "./logout.js";
 import { addHubProjectsCommand } from "./projects.js";
+import { addHubExportCommand } from "./export.js";
 import { processHubReporter, type HubReporter } from "./reporter.js";
 import { hubStatusResult } from "./status-output.js";
 import { addHubResolutionHelp } from "./help.js";
+import { addHubInitCommand, continueHubGuidedSetup } from "./init.js";
+import { addHubPermissionsCommand } from "./permissions.js";
+import { addHubRunCommand, terminalRunPrompts } from "./run/index.js";
 
 interface HubCommandEnvironment {
   env: Readonly<Record<string, string | undefined>>;
@@ -55,7 +59,11 @@ export function createHubCommand(overrides: Partial<HubCommandEnvironment> = {})
     credentials: environment.credentials,
     flow: environment.login,
     reporter: environment.reporter,
+    isInteractive: environment.isInteractive,
+    continueGuidedSetup: (origin, daemonTarget) =>
+      continueHubGuidedSetup(origin, { ...environment, daemonTarget }),
   });
+  addHubInitCommand(hub, environment);
   addHubConnectCommand(hub, {
     env: environment.env,
     credentials: environment.credentials,
@@ -65,13 +73,20 @@ export function createHubCommand(overrides: Partial<HubCommandEnvironment> = {})
   });
   addJsonAndDaemonHostOptions(hub.command("status")).action(
     withOutput(async (...args) => {
-      const options = args.at(-2) as { host?: string };
-      return withHubDaemon(environment.daemon, options.host, async (client) =>
+      const options = args.at(-2) as {
+        host?: string;
+        daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
+      };
+      return withHubDaemon(environment.daemon, options.daemonTarget, async (client) =>
         hubStatusResult((await client.getHubStatus()).status),
       );
     }),
   );
   addHubDisconnectCommand(hub, {
+    daemon: environment.daemon,
+    reporter: environment.reporter,
+  });
+  addHubPermissionsCommand(hub, {
     daemon: environment.daemon,
     reporter: environment.reporter,
   });
@@ -81,12 +96,28 @@ export function createHubCommand(overrides: Partial<HubCommandEnvironment> = {})
     hub: environment.hub,
     reporter: environment.reporter,
   });
+  addHubExportCommand(hub, {
+    env: environment.env,
+    credentials: environment.credentials,
+    hub: environment.hub,
+    reporter: environment.reporter,
+    cwd: environment.cwd,
+  });
   addHubDeployCommand(hub, {
     env: environment.env,
     credentials: environment.credentials,
     hub: environment.hub,
     reporter: environment.reporter,
     cwd: environment.cwd,
+  });
+  addHubRunCommand(hub, {
+    env: environment.env,
+    credentials: environment.credentials,
+    hub: environment.hub,
+    reporter: environment.reporter,
+    cwd: environment.cwd,
+    isInteractive: environment.isInteractive,
+    prompts: terminalRunPrompts,
   });
   addHubLogoutCommand(hub, {
     credentials: environment.credentials,

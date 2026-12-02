@@ -279,15 +279,13 @@ export const BrowserAutomationNewTabResultSchema = z.object({
   url: z.string().min(1),
 });
 
-export const BrowserAutomationSnapshotStatsSchema = z
-  .object({
-    nodeCount: z.number().int().nonnegative(),
-    refCount: z.number().int().nonnegative(),
-    textLength: z.number().int().nonnegative(),
-    iframeCount: z.number().int().nonnegative().optional(),
-    maxDepth: z.number().int().nonnegative().optional(),
-  })
-  .strict();
+export const BrowserAutomationSnapshotStatsSchema = z.object({
+  nodeCount: z.number().int().nonnegative(),
+  refCount: z.number().int().nonnegative(),
+  textLength: z.number().int().nonnegative(),
+  iframeCount: z.number().int().nonnegative().optional(),
+  maxDepth: z.number().int().nonnegative().optional(),
+});
 
 export const BrowserAutomationSnapshotResultSchema = z.object({
   command: z.literal("snapshot"),
@@ -498,6 +496,7 @@ export const BrowserAutomationDialogEventSchema = z.object({
 export const BrowserAutomationExecuteRequestSchema = z
   .object({
     type: z.literal("browser.automation.execute.request"),
+    subscriptionId: z.string().optional(),
     requestId: z.string().min(1),
     agentId: z.string().min(1).optional(),
     cwd: z.string().min(1).optional(),

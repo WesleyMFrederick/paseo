@@ -1,41 +1,43 @@
 import { useCallback, useMemo, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { ChevronDown, Pencil } from "lucide-react-native";
+import { Pencil } from "lucide-react-native";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuTrigger,
+  DropdownMenuSeparator,
 } from "@/components/ui/dropdown-menu";
+import { DropdownTrigger } from "@/components/ui/dropdown-trigger";
 import { AdaptiveRenameModal } from "@/components/rename-modal";
 import { WorkspaceMetaRow } from "@/components/sidebar/workspace-meta-row";
 import { useToast } from "@/contexts/toast-context";
-import { SettingsSection } from "@/screens/settings/settings-section";
+import { SettingsSection } from "@/components/settings/headings/settings-section";
 import {
   HOST_BADGE_DISPLAYS,
   HOST_COLORS,
+  HOST_ICONS,
+  normalizeDetectedHostIcon,
   resolveHostBadgeDisplay,
+  resolveHostIcon,
   type HostBadgeDisplay,
   type HostColor,
+  type HostIcon,
 } from "@/hosts/appearance";
+import { HostIconGlyph } from "@/hosts/host-icon-glyph";
 import { useLocalDaemonServerIdState } from "@/hooks/use-is-local-daemon";
 import { useHostMutations } from "@/runtime/host-runtime";
+import { useSessionStore } from "@/stores/session-store";
 import { identityColor } from "@/styles/identity-colors";
 import { settingsStyles } from "@/styles/settings";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import type { HostProfile } from "@/types/host-connection";
 
-const ThemedChevronDown = withUnistyles(ChevronDown);
 const ThemedPencil = withUnistyles(Pencil);
 
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-
-function dropdownTriggerStyle({ pressed }: PressableStateCallbackType) {
-  return pressed ? [styles.trigger, styles.triggerPressed] : styles.trigger;
-}
 
 function HostRenameButton({ host }: { host: HostProfile }) {
   const { t } = useTranslation();
@@ -85,8 +87,110 @@ function colorLabel(t: TFunction, color: HostColor): string {
   return t(`settings.host.appearance.color.options.${color}`);
 }
 
+function iconLabel(t: TFunction, icon: HostIcon): string {
+  return t(`settings.host.appearance.icon.options.${icon}`);
+}
+
+function autoIconLabel(t: TFunction, detectedIcon: HostIcon | null): string {
+  if (detectedIcon) {
+    return t("settings.host.appearance.icon.autoDetected", {
+      icon: iconLabel(t, detectedIcon),
+    });
+  }
+  return t("settings.host.appearance.icon.auto");
+}
+
 function badgeDisplayLabel(t: TFunction, display: HostBadgeDisplay): string {
   return t(`settings.host.appearance.badge.options.${display}`);
+}
+
+function IconMenuItem({
+  icon,
+  color,
+  selected,
+  onChange,
+}: {
+  icon: HostIcon;
+  color: HostColor;
+  selected: boolean;
+  onChange: (icon: HostIcon | null) => void;
+}) {
+  const { t } = useTranslation();
+  const handleSelect = useCallback(() => onChange(icon), [icon, onChange]);
+  const leading = useMemo(
+    () => <HostIconGlyph icon={icon} color={color} size={ICON_SIZE.sm} />,
+    [color, icon],
+  );
+  return (
+    <DropdownMenuItem selected={selected} onSelect={handleSelect} leading={leading}>
+      {iconLabel(t, icon)}
+    </DropdownMenuItem>
+  );
+}
+
+function IconRow({
+  icon,
+  detectedIcon,
+  resolvedIcon,
+  color,
+  onChange,
+}: {
+  icon: HostIcon | null;
+  detectedIcon: HostIcon | null;
+  resolvedIcon: HostIcon;
+  color: HostColor;
+  onChange: (icon: HostIcon | null) => void;
+}) {
+  const { t } = useTranslation();
+  const autoLabel = autoIconLabel(t, detectedIcon);
+  const selectedLabel = icon ? iconLabel(t, icon) : autoLabel;
+  const handleSelectAuto = useCallback(() => onChange(null), [onChange]);
+  const triggerLeading = useMemo(
+    () => <HostIconGlyph icon={resolvedIcon} color={color} size={ICON_SIZE.sm} />,
+    [color, resolvedIcon],
+  );
+  const autoLeading = useMemo(
+    () => <HostIconGlyph icon={detectedIcon ?? "server"} color={color} size={ICON_SIZE.sm} />,
+    [color, detectedIcon],
+  );
+  return (
+    <View style={[settingsStyles.row, settingsStyles.rowBorder]}>
+      <View style={settingsStyles.rowContent}>
+        <Text style={settingsStyles.rowTitle}>{t("settings.host.appearance.icon.label")}</Text>
+      </View>
+      <DropdownMenu>
+        <DropdownTrigger
+          testID="host-appearance-icon"
+          accessibilityRole="button"
+          accessibilityLabel={t("settings.host.appearance.icon.accessibilityLabel", {
+            value: selectedLabel,
+          })}
+          leading={triggerLeading}
+        >
+          {selectedLabel}
+        </DropdownTrigger>
+        <DropdownMenuContent side="bottom" align="end" width={220}>
+          <DropdownMenuItem
+            selected={icon === null}
+            onSelect={handleSelectAuto}
+            leading={autoLeading}
+          >
+            {autoLabel}
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {HOST_ICONS.map((option) => (
+            <IconMenuItem
+              key={option}
+              icon={option}
+              color={color}
+              selected={option === icon}
+              onChange={onChange}
+            />
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </View>
+  );
 }
 
 function ColorSwatch({ color }: { color: HostColor }) {
@@ -119,23 +223,22 @@ function ColorMenuItem({
 function ColorRow({ color, onChange }: { color: HostColor; onChange: (color: HostColor) => void }) {
   const { t } = useTranslation();
   const selectedLabel = colorLabel(t, color);
+  const leading = useMemo(() => <ColorSwatch color={color} />, [color]);
   return (
     <View style={[settingsStyles.row, settingsStyles.rowBorder]}>
       <View style={settingsStyles.rowContent}>
         <Text style={settingsStyles.rowTitle}>{t("settings.host.appearance.color.label")}</Text>
       </View>
       <DropdownMenu>
-        <DropdownMenuTrigger
-          style={dropdownTriggerStyle}
+        <DropdownTrigger
           accessibilityRole="button"
           accessibilityLabel={t("settings.host.appearance.color.accessibilityLabel", {
             value: selectedLabel,
           })}
+          leading={leading}
         >
-          <ColorSwatch color={color} />
-          <Text style={styles.triggerText}>{selectedLabel}</Text>
-          <ThemedChevronDown size={ICON_SIZE.sm} uniProps={mutedColorMapping} />
-        </DropdownMenuTrigger>
+          {selectedLabel}
+        </DropdownTrigger>
         <DropdownMenuContent side="bottom" align="end" width={200}>
           {HOST_COLORS.map((option) => (
             <ColorMenuItem
@@ -166,17 +269,15 @@ function BadgeDisplayRow({
         <Text style={settingsStyles.rowTitle}>{t("settings.host.appearance.badge.label")}</Text>
       </View>
       <DropdownMenu>
-        <DropdownMenuTrigger
+        <DropdownTrigger
           testID="host-appearance-badge-display"
-          style={dropdownTriggerStyle}
           accessibilityRole="button"
           accessibilityLabel={t("settings.host.appearance.badge.accessibilityLabel", {
             value: selectedLabel,
           })}
         >
-          <Text style={styles.triggerText}>{selectedLabel}</Text>
-          <ThemedChevronDown size={ICON_SIZE.sm} uniProps={mutedColorMapping} />
-        </DropdownMenuTrigger>
+          {selectedLabel}
+        </DropdownTrigger>
         <DropdownMenuContent side="bottom" align="end" width={200}>
           {HOST_BADGE_DISPLAYS.map((option) => (
             <BadgeDisplayMenuItem
@@ -217,9 +318,11 @@ function BadgeDisplayMenuItem({
  */
 function BadgePreview({
   host,
+  resolvedIcon,
   badgeDisplay,
 }: {
   host: HostProfile;
+  resolvedIcon: HostIcon;
   badgeDisplay: HostBadgeDisplay;
 }) {
   const { t } = useTranslation();
@@ -231,9 +334,10 @@ function BadgePreview({
             serverId: host.serverId,
             label: host.label,
             color: host.appearance.color,
+            icon: resolvedIcon,
             showLabel: badgeDisplay === "name",
           },
-    [badgeDisplay, host.serverId, host.label, host.appearance.color],
+    [badgeDisplay, host.serverId, host.label, host.appearance.color, resolvedIcon],
   );
   // The real sidebar row, so the preview can't drift from what the setting actually does.
   return (
@@ -241,7 +345,14 @@ function BadgePreview({
       <Text style={styles.previewTitle} numberOfLines={1}>
         {t("settings.host.appearance.preview.workspaceName")}
       </Text>
-      <WorkspaceMetaRow hostBadge={hostBadge} prHint={null} serviceSummary={null} />
+      <WorkspaceMetaRow
+        backdrop="surfaceSidebar"
+        currentBranch={null}
+        projectName={null}
+        hostBadge={hostBadge}
+        prHint={null}
+        serviceSummary={null}
+      />
     </View>
   );
 }
@@ -249,8 +360,14 @@ function BadgePreview({
 export function HostAppearanceSection({ host }: { host: HostProfile }) {
   const { t } = useTranslation();
   const toast = useToast();
-  const { setHostColor, setHostBadgeDisplay } = useHostMutations();
+  const { setHostColor, setHostIcon, setHostBadgeDisplay } = useHostMutations();
   const localDaemon = useLocalDaemonServerIdState();
+  const detectedMachineKind = useSessionStore(
+    (state) => state.sessions[host.serverId]?.serverInfo?.machineKind ?? null,
+  );
+  const detectedIcon = normalizeDetectedHostIcon(detectedMachineKind);
+  const selectedIcon = normalizeDetectedHostIcon(host.appearance.icon);
+  const resolvedIcon = resolveHostIcon({ appearance: host.appearance, detectedMachineKind });
   const isLocalHost = localDaemon.status === "resolved" && localDaemon.serverId === host.serverId;
   const badgeDisplay = resolveHostBadgeDisplay({
     appearance: host.appearance,
@@ -267,6 +384,16 @@ export function HostAppearanceSection({ host }: { host: HostProfile }) {
       }
     },
     [host.serverId, setHostColor, t, toast],
+  );
+  const handleIconChange = useCallback(
+    async (icon: HostIcon | null) => {
+      try {
+        await setHostIcon(host.serverId, icon);
+      } catch {
+        toast.error(t("errors.unableToSave"));
+      }
+    },
+    [host.serverId, setHostIcon, t, toast],
   );
   const handleBadgeDisplayChange = useCallback(
     async (next: HostBadgeDisplay) => {
@@ -293,11 +420,18 @@ export function HostAppearanceSection({ host }: { host: HostProfile }) {
             <HostRenameButton host={host} />
           </View>
         </View>
+        <IconRow
+          icon={selectedIcon}
+          detectedIcon={detectedIcon}
+          resolvedIcon={resolvedIcon}
+          color={host.appearance.color}
+          onChange={handleIconChange}
+        />
         <ColorRow color={host.appearance.color} onChange={handleColorChange} />
         {badgeDisplay === null ? null : (
           <>
             <BadgeDisplayRow badgeDisplay={badgeDisplay} onChange={handleBadgeDisplayChange} />
-            <BadgePreview host={host} badgeDisplay={badgeDisplay} />
+            <BadgePreview host={host} resolvedIcon={resolvedIcon} badgeDisplay={badgeDisplay} />
           </>
         )}
       </View>
@@ -306,23 +440,6 @@ export function HostAppearanceSection({ host }: { host: HostProfile }) {
 }
 
 const styles = StyleSheet.create((theme) => ({
-  trigger: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[1],
-    paddingVertical: theme.spacing[1],
-    paddingHorizontal: theme.spacing[2],
-    borderRadius: theme.borderRadius.md,
-    borderWidth: theme.borderWidth[1],
-    borderColor: theme.colors.border,
-  },
-  triggerPressed: {
-    opacity: 0.85,
-  },
-  triggerText: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.sm,
-  },
   swatch: {
     width: ICON_SIZE.md,
     height: ICON_SIZE.md,
@@ -342,7 +459,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   nameText: {
     color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
+    fontSize: theme.fontSize.base,
     flexShrink: 1,
   },
   preview: {
@@ -357,7 +474,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   previewTitle: {
     color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
+    fontSize: theme.fontSize.base,
     flexShrink: 1,
   },
 }));

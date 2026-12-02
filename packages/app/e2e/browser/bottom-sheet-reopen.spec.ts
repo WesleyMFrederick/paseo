@@ -10,6 +10,7 @@ async function openMockAgentAtMobileBreakpoint(page: Page) {
     repoPrefix: "bottom-sheet-reopen-",
     title: "Bottom sheet reopen e2e",
     initialPrompt: "Prepare a bottom sheet reopen test agent.",
+    model: "ten-second-stream",
   });
   await openAgentRoute(page, session);
   await expect(page.getByTestId("workspace-tab-switcher-trigger")).toBeVisible({
@@ -20,16 +21,6 @@ async function openMockAgentAtMobileBreakpoint(page: Page) {
     timeout: 30_000,
   });
   return session;
-}
-
-async function withMobileMockAgent(page: Page, run: () => Promise<void>) {
-  const session = await openMockAgentAtMobileBreakpoint(page);
-
-  try {
-    await run();
-  } finally {
-    await session.cleanup();
-  }
 }
 
 function bottomSheetBackdrop(page: Page) {
@@ -90,11 +81,18 @@ async function openTabSwitcher(page: Page) {
 async function openModelSelector(page: Page) {
   await page.getByRole("button", { name: /Select model/ }).click();
   await expectBottomSheetOpen(page);
-  await expect(
-    page.getByLabel("Bottom Sheet", { exact: true }).getByText("Ten second stream", {
-      exact: true,
-    }),
-  ).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByTestId("agent-controls-settings-list")).toBeVisible({ timeout: 10_000 });
+}
+
+async function openModelPage(page: Page) {
+  await page.getByTestId("agent-controls-model").click();
+  await expect(page.getByTestId("mobile-model-page")).toBeVisible();
+  await expect(page.getByTestId("agent-controls-settings-list")).toHaveCount(0);
+}
+
+async function returnHomeWithBack(page: Page) {
+  await page.getByTestId("sheet-header-back").click();
+  await expect(page.getByTestId("agent-controls-settings-list")).toBeVisible();
 }
 
 async function openAndCloseTabSwitcherTwice(page: Page) {
@@ -112,27 +110,42 @@ async function openAndCloseModelSelectorTwice(page: Page) {
 }
 
 test.describe("mobile bottom sheet reopen", () => {
-  test("tab switcher can open, close, reopen, and close again", async ({ page }) => {
-    await withMobileMockAgent(page, async () => {
-      await openAndCloseTabSwitcherTwice(page);
-    });
-  });
+  test("sheets reopen and a model pick returns to Home", async ({ page }) => {
+    const session = await openMockAgentAtMobileBreakpoint(page);
+    try {
+      await test.step("tab switcher opens, closes, and reopens", async () => {
+        await openAndCloseTabSwitcherTwice(page);
+      });
 
-  test("model selector can open, close, reopen, and close again", async ({ page }) => {
-    await withMobileMockAgent(page, async () => {
-      await openAndCloseModelSelectorTwice(page);
-    });
-  });
+      await test.step("model selector opens, closes, and reopens", async () => {
+        await openAndCloseModelSelectorTwice(page);
+      });
 
-  test("model selector closes after model selection", async ({ page }) => {
-    await withMobileMockAgent(page, async () => {
-      await openModelSelector(page);
-      const sheet = page.getByLabel("Bottom Sheet", { exact: true });
+      await test.step("the Model page swaps in place and Back returns to Home", async () => {
+        await openModelSelector(page);
+        const sheet = page.getByTestId("agent-controls-model-sheet");
+        await openModelPage(page);
+        await returnHomeWithBack(page);
+        await expect(sheet).toBeVisible();
+      });
 
-      await sheet.getByText("Ten second stream", { exact: true }).click();
+      await test.step("a model found by search returns to Home with that model", async () => {
+        await openModelPage(page);
+        const search = page.getByTestId("model-search-all-input");
+        await expect(search).not.toBeFocused();
+        await search.click();
+        await search.fill("Ten second");
+        const model = page.getByRole("button", { name: /^Ten second stream/ });
+        await expect(model).toBeVisible({ timeout: 10_000 });
 
-      await expect(sheet).not.toBeVisible({ timeout: 10_000 });
-      await expect(page.getByRole("button", { name: /Ten second stream/ })).toBeVisible();
-    });
+        await model.click();
+
+        await expect(page.getByTestId("agent-controls-model-sheet")).toBeVisible();
+        await expect(page.getByTestId("agent-controls-settings-list")).toBeVisible();
+        await expect(page.getByTestId("agent-controls-model")).toContainText("Ten second stream");
+      });
+    } finally {
+      await session.cleanup();
+    }
   });
 });
