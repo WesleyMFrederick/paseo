@@ -1276,6 +1276,10 @@ export class OmpAgentSession implements AgentSession {
     };
   }
 
+  isAwaitingBackgroundWork(): boolean {
+    return this.messagesAwaitingAsyncWork !== null;
+  }
+
   async stopBackgroundWork(id: string): Promise<void> {
     const item = this.backgroundWorkItems?.find((candidate) => candidate.id === id);
     if (this.closed || this.runtimeDead || !item) {

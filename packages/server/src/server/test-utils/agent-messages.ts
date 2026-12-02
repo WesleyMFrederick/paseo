@@ -32,6 +32,7 @@ export function createTestAgentMessages(params: {
       ),
     isRunning: (agentId) => params.agentManager.hasInFlightRun(agentId),
     canSteer: (agentId) => params.agentManager.canSteer(agentId),
+    isAwaitingBackgroundWork: (agentId) => params.agentManager.isAwaitingBackgroundWork(agentId),
     hasPendingPermission: (agentId) => params.agentManager.hasPendingPermissions(agentId),
     subscribe: (notify) =>
       params.agentManager.subscribe(

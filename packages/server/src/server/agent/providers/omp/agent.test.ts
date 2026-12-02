@@ -517,6 +517,28 @@ describe("OMP agent client and session", () => {
     await omp.requireStartTurn("follow up");
   });
 
+  test("Given an agent_end that is non-terminal and awaits async work, Then the session awaits background work until the next turn_start", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask" }, createToolCatalog());
+    await omp.requireStartTurn("run it in the background");
+    expect(omp.isAwaitingBackgroundWork()).toBe(false);
+
+    // When
+    const runtime = omp.runtime();
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([SLEEP_JOB]);
+    await waitForImmediate();
+
+    // Then
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+    runtime.beginTurn();
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(false);
+  });
+
   test("keeps the turn waiting until Stop reaches the last of two background jobs", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());

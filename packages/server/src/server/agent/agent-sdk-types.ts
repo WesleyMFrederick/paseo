@@ -895,6 +895,11 @@ export interface AgentSession {
    * background task that reports back when it ends. Recurring triggers do not count.
    */
   hasPendingWakeup?(): boolean;
+  /**
+   * True while the running turn stays open only for background work: the model has finished its
+   * reply, and a steer is the way a new message gets in before the work ends.
+   */
+  isAwaitingBackgroundWork?(): boolean;
   /** Release live runtime resources without archiving or deleting the durable native session. */
   close(): Promise<void>;
   listCommands?(): Promise<AgentSlashCommand[]>;

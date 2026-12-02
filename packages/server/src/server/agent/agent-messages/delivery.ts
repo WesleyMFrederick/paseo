@@ -161,6 +161,8 @@ interface Dependencies {
   isRunning?: (recipientId: string) => boolean;
   /** The recipient's provider can take a message into a running turn. */
   canSteer?: (recipientId: string) => boolean;
+  /** The running turn stays open only for background work, so queued messages go in as a steer. */
+  isAwaitingBackgroundWork?: (recipientId: string) => boolean;
   hasPendingPermission?: (recipientId: string) => boolean;
   /** Notify when recipient state changes; admission still checks whether it is idle. */
   subscribe?: (listener: (recipientId: string) => void) => () => void;
@@ -257,6 +259,10 @@ function isCommand(prompt: AgentPromptInput): boolean {
   return /^\/[^\s/]+(\s|$)/.test(text.trim());
 }
 
+/** A provider switch or a non-agent command cannot go into a running turn as a steer. */
+const isSteerable = (message: Admitted): boolean =>
+  !message.providerSwitch && !(!message.source && isCommand(message.text));
+
 function combine(prompts: AgentPromptInput[]): AgentPromptInput {
   return prompts.every((entry) => typeof entry === "string")
     ? prompts.join("\n\n")
@@ -350,6 +356,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   const isRunning = (recipientId: string): boolean =>
     Boolean(dependencies.isRunning?.(recipientId));
+  /** The model has finished its reply and the turn waits only on background work. */
+  const takesQueueAsSteer = (recipientId: string): boolean =>
+    isRunning(recipientId) &&
+    Boolean(dependencies.isAwaitingBackgroundWork?.(recipientId)) &&
+    Boolean(dependencies.canSteer?.(recipientId));
   const isHeld = (recipientId: string): boolean => inboxes.get(recipientId)?.phase === "held";
 
   function report(error: unknown, recipientId: string, messageIds: readonly string[] = []): void {
@@ -712,8 +723,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const running = (): boolean => waiting() && isRunning(recipientId);
     if (running()) await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
-    if (waiting() && !isRunning(recipientId))
-      await deliver(recipientId, modeGroups(ahead.filter(isQueued))[0] ?? [], true, stopped);
+    const [next = []] = modeGroups(ahead.filter(isQueued));
+    if (waiting() && !isRunning(recipientId)) await deliver(recipientId, next, true, stopped);
+    // A turn kept open only for background work would hold the queue until the work ends, so the
+    // group goes in as a steer. A provider switch or a command is a group of its own and waits.
+    else if (waiting() && takesQueueAsSteer(recipientId) && next.every(isSteerable))
+      await deliver(recipientId, next, false, stopped);
   }
 
   /**
@@ -748,7 +763,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const running = isRunning(recipientId);
     if (running) inbox.cancelTimer = schedule(QUIET_MS, () => attempt(recipientId));
     const nothingToOffer = !dependencies.tryRunOutOfBand || !inbox.messages.some(isOfferable);
-    if (running && nothingToOffer) return;
+    if (running && nothingToOffer && !takesQueueAsSteer(recipientId)) return;
     nudge(recipientId, inbox);
   }
 

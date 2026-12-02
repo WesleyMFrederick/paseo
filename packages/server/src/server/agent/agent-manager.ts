@@ -1590,6 +1590,11 @@ export class AgentManager {
     return Boolean(this.agents.get(agentId)?.session?.steerActiveTurn);
   }
 
+  /** The agent's running turn stays open only for background work its model is not part of. */
+  isAwaitingBackgroundWork(agentId: string): boolean {
+    return this.agents.get(agentId)?.session?.isAwaitingBackgroundWork?.() ?? false;
+  }
+
   private reserveProviderSwitch(
     agentId: string,
     onRelease?: () => void,

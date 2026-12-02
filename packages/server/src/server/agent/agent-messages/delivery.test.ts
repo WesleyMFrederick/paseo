@@ -1076,6 +1076,8 @@ function createRecipient(
   options: {
     running?: boolean;
     canSteer?: boolean;
+    /** The running turn stays open only for background work. */
+    awaitingBackgroundWork?: boolean;
     outOfBand?: (prompt: AgentPromptInput) => boolean;
     store?: AgentMessageQueueStore;
   } = {},
@@ -1096,6 +1098,7 @@ function createRecipient(
     schedule: clock.schedule,
     isRunning: () => running,
     canSteer: () => options.canSteer ?? true,
+    isAwaitingBackgroundWork: () => options.awaitingBackgroundWork ?? false,
     subscribe: (listener) => {
       settleListeners.add(listener);
       return () => settleListeners.delete(listener);
@@ -1379,6 +1382,70 @@ test("a message without a behavior is queued", async () => {
   expect(receipt.activeTurnBehavior).toBe("queue");
   await recipient.tick();
   expect(recipient.sent).toEqual([]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work and can steer, When a message is queued, Then it is dispatched as a steer within the quiet window", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  recipient.send("queue", "report");
+  recipient.send("queue", "follow-up");
+  await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([
+    { ids: ["report", "follow-up"], behavior: "steer", idleOnly: false, mode: undefined },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that does not await background work, When a message is queued, Then it waits for the turn to end", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: false, canSteer: true });
+
+  // When
+  recipient.send("queue", "report");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: true, mode: undefined },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that awaits background work but cannot steer, When a message is queued, Then it waits for the turn to end", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: false });
+
+  // When
+  recipient.send("queue", "report");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent.map((dispatch) => dispatch.ids)).toEqual([["report"]]);
+  expect(recipient.sent[0]).toMatchObject({ idleOnly: true });
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When a provider switch is queued, Then it waits for the turn to end", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  await recipient.queueSwitch("switch");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent.map((dispatch) => dispatch.ids)).toEqual([["switch"]]);
   await recipient.delivery.close();
 });
 
