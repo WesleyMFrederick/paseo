@@ -144,6 +144,11 @@ interface JoinedPrompt {
 }
 /** The messages an error concerns. */
 type ErrorContext = Pick<DispatchRequest, "recipientId" | "messageIds">;
+/** How the provider took a prompt; a started turn names itself when its id is known. */
+export interface DispatchedPrompt {
+  disposition: PromptDispatchDisposition;
+  turnId?: string;
+}
 interface Dependencies {
   /** Holds every admitted message until the provider takes it. */
   store: AgentMessageQueueStore;
@@ -168,7 +173,7 @@ interface Dependencies {
   onStop?: (listener: (recipientId: string) => void) => () => void;
   tryRunOutOfBand?(request: DispatchRequest, onAccepted: () => void): Promise<boolean>;
   /** Hand a batch to the recipient. Resolves once the provider admitted it. */
-  dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition>;
+  dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition | DispatchedPrompt>;
   /** Bound the wait for the provider to admit a direct prompt. Unbounded when absent. */
   awaitStart?(recipientId: string, started: Promise<void>): Promise<void>;
   onError(error: unknown, context: ErrorContext): void;
@@ -224,6 +229,20 @@ export interface AgentMessageDelivery {
       source: AgentPromptSource | null;
     }) => void,
   ): () => void;
+  /**
+   * One provider prompt is about to be handed to the recipient. Called synchronously before the
+   * provider gets it, with the source of every message it carries in prompt order; `null` stands
+   * for a direct prompt without a source. `disposition` settles with how the provider took the
+   * prompt, naming the started turn when its id is known, and rejects when the provider did not
+   * take it. A listener error or rejection is reported, never thrown.
+   */
+  onDispatching(
+    listener: (dispatch: {
+      recipientId: string;
+      sources: readonly (AgentPromptSource | null)[];
+      disposition: Promise<DispatchedPrompt>;
+    }) => void | Promise<void>,
+  ): () => void;
   /** A message left the queue without being delivered. */
   onWithdrawn(
     listener: (message: { recipientId: string; id: string }) => void | Promise<void>,
@@ -255,6 +274,13 @@ function isCommand(prompt: AgentPromptInput): boolean {
   if (typeof first !== "string" && first?.type !== "text") return false;
   const text = typeof first === "string" ? first : first.text;
   return /^\/[^\s/]+(\s|$)/.test(text.trim());
+}
+
+/** A queued dispatch answers with a bare disposition when it cannot name the started turn. */
+function dispositionOf(
+  taken: PromptDispatchDisposition | DispatchedPrompt,
+): PromptDispatchDisposition {
+  return typeof taken === "string" ? taken : taken.disposition;
 }
 
 function combine(prompts: AgentPromptInput[]): AgentPromptInput {
@@ -344,6 +370,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const writes = new Set<Promise<void>>();
   const changeListeners = new Set<(recipientId: string) => void>();
   const enqueuedListeners = new Set<Parameters<AgentMessageDelivery["onEnqueued"]>[0]>();
+  const dispatchingListeners = new Set<Parameters<AgentMessageDelivery["onDispatching"]>[0]>();
   const withdrawnListeners = new Set<Parameters<AgentMessageDelivery["onWithdrawn"]>[0]>();
   let closed = false;
   let closing: Promise<void> | undefined;
@@ -371,6 +398,41 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       } catch (error) {
         report(error, recipientId, [id]);
       }
+  }
+
+  /** Announces one prompt to the dispatching listeners, then sends it. */
+  function announceDispatching<Result>(
+    recipientId: string,
+    sources: readonly (AgentPromptSource | null)[],
+    messageIds: readonly string[],
+    send: () => Promise<Result>,
+    dispatchedOf: (result: Result) => DispatchedPrompt | Promise<DispatchedPrompt>,
+  ): Promise<Result> {
+    // Nobody listens: the prompt goes straight to the provider, with no extra hop on this path.
+    if (!dispatchingListeners.size) return send();
+    let settleSent!: (sent: Promise<Result>) => void;
+    // Executor form: the server's ES2023 lib has no Promise.withResolvers types.
+    const sentLater = new Promise<Result>((resolve) => {
+      settleSent = resolve;
+    });
+    const disposition = sentLater.then(dispatchedOf);
+    disposition.catch(() => undefined);
+    for (const listener of dispatchingListeners)
+      try {
+        const pending = listener({ recipientId, sources, disposition });
+        if (pending instanceof Promise)
+          void pending.catch((error: unknown) => report(error, recipientId, messageIds));
+      } catch (error) {
+        report(error, recipientId, messageIds);
+      }
+    try {
+      const sent = send();
+      settleSent(sent);
+      return sent;
+    } catch (error) {
+      settleSent(Promise.reject(error));
+      throw error;
+    }
   }
 
   async function announceWithdrawn(recipientId: string, id: string): Promise<void> {
@@ -596,7 +658,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       let disposition: PromptDispatchDisposition;
       try {
         for (const message of messages) message.beforeDispatch?.();
-        disposition = await dependencies.dispatch(request);
+        const taken = await announceDispatching(
+          recipientId,
+          messages.map((message) => message.source),
+          request.messageIds,
+          () => dependencies.dispatch(request),
+          (dispatched) =>
+            typeof dispatched === "string" ? { disposition: dispatched } : dispatched,
+        );
+        disposition = dispositionOf(taken);
       } catch (error) {
         // A Stop reached the recipient before the provider admitted the prompt.
         if (stopped()) return handBack(recipientId, messages);
@@ -651,6 +721,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         const accepted = await tryRunOutOfBand(request, () => {
           if (!request.admit()) throw new Error("Queued agent message was withdrawn");
           message.beforeDispatch?.();
+          void announceDispatching(
+            recipientId,
+            [message.source],
+            [message.id],
+            () => Promise.resolve("out_of_band" as const),
+            (taken) => ({ disposition: taken }),
+          );
         });
         if (accepted) await complete(recipientId, [message], "out_of_band");
         else {
@@ -1109,7 +1186,21 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             riders = messagesOf(dispatching);
             for (const message of riders) message.state = "claimed";
             for (const message of riders) message.beforeDispatch?.();
-            result = await send(join(dispatching, direct));
+            result = await announceDispatching(
+              recipientId,
+              [...riders.map((message) => message.source), direct.source ?? null],
+              [...idsOf(riders), ...(direct.messageId ? [direct.messageId] : [])],
+              () => send(join(dispatching, direct)),
+              // A direct start settles after this returns: the turn is named, or refused, then.
+              (sent) =>
+                sent.disposition === "turn_started"
+                  ? sent.started.then(() =>
+                      sent.turnId !== undefined
+                        ? { disposition: "turn_started" as const, turnId: sent.turnId }
+                        : { disposition: "turn_started" as const },
+                    )
+                  : { disposition: sent.disposition },
+            );
           } catch (error) {
             await handBack(recipientId, riders);
             reject(error);
@@ -1193,6 +1284,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     onEnqueued(listener) {
       enqueuedListeners.add(listener);
       return () => enqueuedListeners.delete(listener);
+    },
+    onDispatching(listener) {
+      dispatchingListeners.add(listener);
+      return () => dispatchingListeners.delete(listener);
     },
     onWithdrawn(listener) {
       withdrawnListeners.add(listener);

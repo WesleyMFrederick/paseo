@@ -5,7 +5,7 @@ import type { FinishSubscription, FinishObservationSession } from "../index.js";
 import { createObservationBuffer } from "./observation-buffer.js";
 import type { ReportTracker } from "./report-tracker.js";
 
-type ObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported">;
+type ObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported" | "isEcho">;
 
 interface ObservationScope {
   use<T>(
@@ -26,9 +26,12 @@ function recordActivity(
   reportTracker?: ObservationReportTracker,
 ): boolean {
   if (event?.type === "turn_started") {
-    reportTracker?.onActivity({ type: "turn_started" });
+    reportTracker?.onActivity({ type: "turn_started", turnId: event.turnId });
     return true;
   }
+  // A permission answer enters the running turn as input; the event is still observed after this.
+  if (event?.type === "permission_requested" || event?.type === "permission_resolved")
+    reportTracker?.onActivity({ type: "permission" });
   if (event?.type === "timeline" && event.item.type === "tool_call" && !event.item.agentMessage) {
     reportTracker?.onActivity({
       type: "tool_call",
@@ -49,7 +52,10 @@ function terminalOutcome(
   const cleanCompletion = snapshot.status === "idle" && event?.type === "turn_completed";
   const reportedToCaller =
     reportTracker && cleanCompletion ? reportTracker.isReported() : undefined;
-  if (cleanCompletion) reportTracker?.onActivity({ type: "turn_completed" });
+  // Captured before the turn end is recorded, which ends that turn's echo state.
+  const echoOfCaller = reportTracker && cleanCompletion ? reportTracker.isEcho() : undefined;
+  if (cleanCompletion && event?.type === "turn_completed")
+    reportTracker?.onActivity({ type: "turn_completed", turnId: event.turnId });
   return {
     status: snapshot.status === "error" ? ("error" as const) : ("idle" as const),
     final: snapshot,
@@ -57,6 +63,7 @@ function terminalOutcome(
     error: snapshot.lastError ?? null,
     ...(event?.type === "turn_canceled" ? { reason: "was canceled" as const } : {}),
     ...(reportedToCaller !== undefined ? { reportedToCaller } : {}),
+    ...(echoOfCaller ? { echoOfCaller } : {}),
   };
 }
 function observeState(

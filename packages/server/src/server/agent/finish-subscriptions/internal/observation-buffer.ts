@@ -6,6 +6,8 @@ export type FinishObservationResult = WaitForFinishResult & {
   workChanged?: true;
   /** The child already reported to its caller at the end of this turn with no further tool work. */
   reportedToCaller?: boolean;
+  /** Set when this turn was started only by the caller's own `finished` notice: an echo. */
+  echoOfCaller?: boolean;
 };
 
 /** Coalesces duplicate checkpoints and retains one terminal result while delivery is pending. */

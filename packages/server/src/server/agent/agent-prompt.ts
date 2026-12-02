@@ -67,9 +67,12 @@ function toSubmissionOptions(
 
 export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started";
 
-/** A dispatched prompt. A started turn carries its sender's start outcome. */
+/**
+ * A dispatched prompt. A started turn carries its sender's start outcome and, once `started`
+ * resolved, the id of the turn it started when the provider named one.
+ */
 export type PromptDispatchResult =
-  | { disposition: "turn_started"; started: Promise<void> }
+  | { disposition: "turn_started"; started: Promise<void>; turnId?: string }
   | { disposition: Exclude<PromptDispatchDisposition, "turn_started"> };
 
 async function steerOrReplaceActiveRun(
@@ -288,7 +291,14 @@ async function startAgentRunInner(
       promptStart.end();
     }
   })();
-  return { disposition: "turn_started", started: promptStart.started };
+  return {
+    disposition: "turn_started",
+    started: promptStart.started,
+    // Known only once the turn started, after this result is returned.
+    get turnId() {
+      return promptStart.turnId;
+    },
+  };
 }
 
 /**

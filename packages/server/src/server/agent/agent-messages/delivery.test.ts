@@ -2,12 +2,13 @@ import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 import { writeUploadedImage } from "../../file-upload/index.js";
 import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
   parseAgentMessages,
+  type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./index.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
@@ -1611,6 +1612,168 @@ test("a person's prompt carries the queued messages ahead of it in the same prom
   await recipient.tick();
   expect(recipient.sent).toEqual([]);
   await recipient.delivery.close();
+});
+
+test("Given two queued messages from different senders, When they reach the recipient in one prompt, Then one dispatching event names both senders before the provider gets the prompt", async () => {
+  // Given
+  const recipient = createRecipient();
+  const dispatching: Array<{
+    recipientId: string;
+    sources: readonly unknown[];
+    receivedBefore: number;
+    disposition: Promise<unknown>;
+  }> = [];
+  recipient.delivery.onDispatching(({ recipientId, sources, disposition }) => {
+    dispatching.push({
+      recipientId,
+      sources,
+      receivedBefore: recipient.received.length,
+      disposition,
+    });
+  });
+  recipient.send("queue", "report", "worker");
+  await recipient.delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "finish",
+    text: "Reviewer finished",
+    source: { kind: "agent-notification", agentId: "reviewer", event: "finished" },
+  });
+  await recipient.tick();
+  // When
+  await recipient.endTurn();
+  // Then
+  expect(recipient.sent.map((dispatch) => dispatch.ids)).toEqual([["report", "finish"]]);
+  expect(dispatching).toHaveLength(1);
+  expect(dispatching[0]).toMatchObject({
+    recipientId: "recipient",
+    sources: [
+      { kind: "agent-message", agentId: "worker" },
+      { kind: "agent-notification", agentId: "reviewer", event: "finished" },
+    ],
+    receivedBefore: 0,
+  });
+  await expect(dispatching[0]!.disposition).resolves.toMatchObject({
+    disposition: "turn_started",
+  });
+  await recipient.delivery.close();
+});
+
+test("Given a queued message, When a person's prompt carries it, Then one dispatching event names the queued sender and the person before the prompt is sent", async () => {
+  // Given
+  const recipient = createRecipient();
+  const dispatching: Array<{ sources: readonly unknown[]; receivedBefore: number }> = [];
+  recipient.delivery.onDispatching(({ sources }) => {
+    dispatching.push({ sources, receivedBefore: recipient.received.length });
+  });
+  recipient.send("queue", "go-ahead");
+  await recipient.tick();
+  // When
+  const { ids } = await recipient.person("pause it", "person-1");
+  // Then
+  expect(ids).toEqual(["go-ahead", "person-1"]);
+  expect(dispatching).toEqual([
+    { sources: [{ kind: "agent-message", agentId: "sender" }, null], receivedBefore: 0 },
+  ]);
+  await recipient.delivery.close();
+});
+
+describe("a person's prompt that starts the recipient's turn", () => {
+  /** A delivery whose dispatching listeners' dispositions are collected. */
+  function watchedDelivery() {
+    const delivery = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      onError: (error) => {
+        throw error;
+      },
+      dispatch: async () => "turn_started",
+    });
+    const dispositions: Array<Promise<unknown>> = [];
+    delivery.onDispatching(({ disposition }) => {
+      dispositions.push(disposition);
+    });
+    return { delivery, dispositions };
+  }
+  /** Sends a direct prompt whose provider start settles later; the turn id is known only then. */
+  async function sendWithPendingStart(delivery: AgentMessageDelivery) {
+    const start = Promise.withResolvers<void>();
+    const turn: { id?: string } = {};
+    const result = await delivery.sendDirect(
+      { recipientId: "child", prompt: "build it" },
+      async () => ({
+        disposition: "turn_started" as const,
+        started: start.promise,
+        get turnId() {
+          return turn.id;
+        },
+      }),
+    );
+    return { result, start, turn };
+  }
+
+  test("Given the provider names the turn only once it started, When the start is accepted, Then the dispatching event's disposition carries that turn id", async () => {
+    // Given
+    const { delivery, dispositions } = watchedDelivery();
+    const { result, start, turn } = await sendWithPendingStart(delivery);
+    expect(result.disposition).toBe("turn_started");
+    // When
+    turn.id = "turn-7";
+    start.resolve();
+    // Then
+    expect(dispositions).toHaveLength(1);
+    await expect(dispositions[0]).resolves.toEqual({
+      disposition: "turn_started",
+      turnId: "turn-7",
+    });
+    await delivery.close();
+  });
+
+  test("Given sendDirect returned before the provider started the turn, When the provider refuses the start, Then the dispatching event's disposition rejects", async () => {
+    // Given
+    const { delivery, dispositions } = watchedDelivery();
+    const { result, start } = await sendWithPendingStart(delivery);
+    expect(result.disposition).toBe("turn_started");
+    // When
+    const refusal = new Error("provider refused the start");
+    start.reject(refusal);
+    // Then
+    expect(dispositions).toHaveLength(1);
+    await expect(dispositions[0]).rejects.toBe(refusal);
+    await delivery.close();
+  });
+});
+
+test("Given a dispatching listener whose promise rejects, When a prompt is dispatched, Then the rejection is reported through onError and never left unhandled", async () => {
+  // Given
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  onTestFinished(() => {
+    process.off("unhandledRejection", onUnhandled);
+  });
+  const reported: Array<{ error: unknown; recipientId: string }> = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    onError: (error, context) => {
+      reported.push({ error, recipientId: context.recipientId });
+    },
+    dispatch: async () => "turn_started",
+  });
+  const failure = new Error("listener rejected");
+  delivery.onDispatching(async () => {
+    throw failure;
+  });
+  // When
+  const result = await delivery.sendDirect(
+    { recipientId: "child", prompt: "real input" },
+    async () => ({ disposition: "steered" }),
+  );
+  // Then
+  expect(result).toMatchObject({ disposition: "steered" });
+  await expect.poll(() => reported).toEqual([{ error: failure, recipientId: "child" }]);
+  expect(unhandled).toEqual([]);
+  await delivery.close();
 });
 
 test("a person's prompt is untouched when nothing is queued, and a command travels alone", async () => {

@@ -53,9 +53,12 @@ export interface FinishObservationSession {
 /** What finish subscriptions need from message delivery. */
 export type FinishMessages = Pick<
   AgentMessageDelivery,
-  "dispatchOf" | "enqueue" | "hasPending" | "onEnqueued" | "waitForDispatch"
+  "dispatchOf" | "enqueue" | "hasPending" | "onDispatching" | "onEnqueued" | "waitForDispatch"
 >;
-export type FinishObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported">;
+export type FinishObservationReportTracker = Pick<
+  ReportTracker,
+  "onActivity" | "isReported" | "isEcho"
+>;
 export interface FinishObservation {
   open(
     subscription: FinishSubscription,
@@ -117,15 +120,60 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   const watches = new Map<string, Set<Watch>>();
   let closed = false;
   let recovering = true;
-  let unsubscribeEnqueued: (() => void) | undefined;
+  let unsubscribeMessages: (() => void) | undefined;
   const registering = new Map<string, number>();
   let mutations = Promise.resolve();
   function normalizeServerId(serverId: string | undefined): string | undefined {
     return serverId === deps.serverId ? undefined : serverId;
   }
+  /**
+   * Two local agents that each watch the other would otherwise wake each other forever: each
+   * interim `finished` notice starts the other's turn, whose own interim notice starts the first
+   * again. A child turn is an echo only when its turn id is the one a prompt carrying only its
+   * caller's `finished` notices started; that turn's interim notice is not sent. Any other input in
+   * the prompt, or entering the running turn, makes it a real turn again, and so does a turn whose
+   * id is unknown. Remote watches are never touched.
+   */
+  function trackEchoes({
+    recipientId,
+    sources,
+    disposition,
+  }: Parameters<Parameters<FinishMessages["onDispatching"]>[0]>[0]): void {
+    for (const group of watches.values())
+      for (const watch of group) {
+        const record = watch.records[0]!;
+        if (record.childAgentId !== recipientId || record.serverId) continue;
+        const onlyCallerNotices =
+          sources.length > 0 &&
+          sources.every(
+            (source) =>
+              source?.kind === "agent-notification" &&
+              source.agentId === record.callerAgentId &&
+              normalizeServerId(source.serverId) === undefined &&
+              source.event === finishNotificationEvents.finished,
+          );
+        if (!onlyCallerNotices) {
+          watch.reportTracker.cancelEcho();
+          continue;
+        }
+        const tracker = watch.reportTracker;
+        const ticket = tracker.expectEchoTurn();
+        void disposition.then(
+          ({ disposition: taken, turnId }) => {
+            if (taken === "turn_started" && turnId !== undefined)
+              tracker.resolveEchoTurn(ticket, turnId);
+            else tracker.dropEchoTurn(ticket);
+            return undefined;
+          },
+          () => tracker.dropEchoTurn(ticket),
+        );
+      }
+  }
   function ensureMessageSubscription(): void {
-    if (unsubscribeEnqueued || closed) return;
-    unsubscribeEnqueued = deps.messages().onEnqueued(({ recipientId, source }) => {
+    if (unsubscribeMessages || closed) return;
+    const messages = deps.messages();
+    const unsubscribeDispatching = messages.onDispatching(trackEchoes);
+    const unsubscribeEnqueued = messages.onEnqueued(({ recipientId, source }) => {
       if (source?.kind !== "agent-message") return;
       const group = watches.get(
         key({
@@ -139,6 +187,10 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         if (!watch.pending) watch.reportTracker.markReported();
       }
     });
+    unsubscribeMessages = () => {
+      unsubscribeEnqueued();
+      unsubscribeDispatching();
+    };
   }
   function serialize<T>(action: () => Promise<T>): Promise<T> {
     const result = mutations.then(action);
@@ -564,8 +616,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }),
     async close() {
       closed = true;
-      unsubscribeEnqueued?.();
-      unsubscribeEnqueued = undefined;
+      unsubscribeMessages?.();
+      unsubscribeMessages = undefined;
       await mutations;
       for (const group of watches.values())
         for (const watch of group) {
