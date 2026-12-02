@@ -245,6 +245,12 @@ export type SteerResult =
 
 export interface SteerActiveTurnOptions extends AgentSteerOptions {
   expectedTurnId: string;
+  /**
+   * Contract: when true, the provider answers unavailable unless its session still awaits
+   * background work at the moment it sends the steer, with no await between that check and the
+   * send. Only providers that report background work receive it; the manager refuses the rest.
+   */
+  onlyWhileAwaitingBackgroundWork?: boolean;
 }
 
 export interface AgentUsage {

@@ -63,6 +63,7 @@ import {
   type AgentRunResult,
   type AgentSession,
   type AgentSessionConfig,
+  type SteerActiveTurnOptions,
   type SteerResult,
   type AgentStreamEvent,
   type AgentTimelineItem,
@@ -5100,13 +5101,15 @@ export class AgentManager {
 
   /**
    * Steers the active turn. `admits` runs inside the steer admission, after it drained pending
-   * events; false leaves the turn alone and answers unavailable.
+   * events; false leaves the turn alone and answers unavailable. `providerGuard` reaches the
+   * provider so it can repeat the check atomically with its send.
    */
   async steerAgentRun(
     agentId: string,
     prompt: AgentPromptInput,
     options?: AgentPromptSteerOptions,
     admits: () => boolean = () => true,
+    providerGuard: Pick<SteerActiveTurnOptions, "onlyWhileAwaitingBackgroundWork"> = {},
   ): Promise<SteerResult> {
     const agent = this.requireSessionAgent(agentId);
     const expectedTurnId = agent.activeForegroundTurnId ?? agent.activeTurnId;
@@ -5117,6 +5120,7 @@ export class AgentManager {
       if (!admits()) return { status: "unavailable" as const };
       const admission = await agent.session.steerActiveTurn!(prompt, {
         ...toProviderSteerOptions(options),
+        ...providerGuard,
         expectedTurnId,
       });
       if (admission.status === "accepted") {
@@ -5142,8 +5146,11 @@ export class AgentManager {
   /**
    * Steers a turn kept open only for background work. Never starts, replaces or interrupts a turn.
    * Contract: throws {@link AgentSteerNotAdmittedError} unless the provider accepts the steer while
-   * the session still awaits background work once admission has drained pending events: a job
-   * that finished may have started a new model run under the same turn id.
+   * the session still awaits background work, checked once admission has drained pending events
+   * and again by the provider as it sends: a job that finished may have started a new model run
+   * under the same turn id. Any steer failure, including a provider transport failure, also
+   * throws it (with the original as `cause`) so the caller retries: delivery is at-least-once, and
+   * a message the provider received before the failure may arrive twice.
    */
   async steerWhileAwaitingBackgroundWork(
     agentId: string,
@@ -5151,11 +5158,21 @@ export class AgentManager {
     options?: AgentPromptSteerOptions,
   ): Promise<void> {
     const agent = this.requireSessionAgent(agentId);
-    const result = await this.steerAgentRun(agentId, prompt, options, () =>
-      Boolean(agent.session.isAwaitingBackgroundWork?.()),
-    ).catch((error: unknown): SteerResult => {
-      if (error instanceof AgentTurnChangedError) return { status: "unavailable" };
-      throw error;
+    const result = await this.steerAgentRun(
+      agentId,
+      prompt,
+      options,
+      () => Boolean(agent.session.isAwaitingBackgroundWork?.()),
+      { onlyWhileAwaitingBackgroundWork: true },
+    ).catch((error: unknown): never => {
+      this.logger.warn(
+        { err: error, agentId },
+        "Steer while awaiting background work failed; the message stays queued",
+      );
+      throw new AgentSteerNotAdmittedError(
+        `Agent ${agentId} could not be steered while awaiting background work`,
+        { cause: error },
+      );
     });
     if (result.status !== "accepted") {
       throw new AgentSteerNotAdmittedError(

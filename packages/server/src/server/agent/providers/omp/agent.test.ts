@@ -1136,6 +1136,36 @@ describe("OMP agent client and session", () => {
     );
   });
 
+  test("Given a steer that requires background work, When background work ended while the prompt was converting, Then the steer is unavailable and nothing is sent", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const promptStarted = runtime.nextPrompt();
+    const { turnId } = await session.startTurn("run it in the background");
+    await promptStarted;
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([
+      { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" },
+    ]);
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+    runtime.beginTurn();
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([]);
+  });
+
   test("follows the thinking level OMP switches to on its own", async () => {
     const omp = new OmpHarness();
     await omp.start({ thinkingOptionId: "low" });

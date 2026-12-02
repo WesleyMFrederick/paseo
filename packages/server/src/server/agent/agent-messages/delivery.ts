@@ -303,6 +303,12 @@ function beforeSwitch(messages: Admitted[]): Admitted[] {
   return index < 0 ? messages : messages.slice(0, index);
 }
 
+/** What precedes the first message that cannot go into a running turn as a steer. */
+function steerablePrefix(messages: Admitted[]): Admitted[] {
+  const index = messages.findIndex((message) => !isSteerable(message));
+  return index < 0 ? messages : messages.slice(0, index);
+}
+
 /**
  * Provider switches, explicitly conflicting session modes and non-agent commands require
  * separate, ordered dispatches.
@@ -765,9 +771,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const [next = []] = modeGroups(ahead.filter(isQueued));
     if (waiting() && !isRunning(recipientId)) await deliver(recipientId, next, true, stopped);
     // A turn kept open only for background work would hold the queue until the work ends, so the
-    // group goes in as a steer, steer-only. A provider switch, a mode change or a command waits.
-    else if (waiting() && takesQueueAsSteer(recipientId) && next.every(isSteerable))
-      await deliver(recipientId, next, false, stopped, true);
+    // group's leading ordinary messages go in as a steer, steer-only. A provider switch, a mode
+    // change or a command waits, with everything queued after it.
+    else if (waiting() && takesQueueAsSteer(recipientId)) {
+      const steers = steerablePrefix(next);
+      if (steers.length) await deliver(recipientId, steers, false, stopped, true);
+    }
   }
 
   /**

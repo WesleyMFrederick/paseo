@@ -1060,6 +1060,9 @@ export class OmpAgentSession implements AgentSession {
     if (this.closed || this.activeTurnId !== options.expectedTurnId)
       return { status: "unavailable" };
     if (this.parseSlashCommandInput(payload.text)) return { status: "unavailable" };
+    // No await between this check and the send: a job that ends now starts a model run.
+    if (options.onlyWhileAwaitingBackgroundWork && !this.isAwaitingBackgroundWork())
+      return { status: "unavailable" };
     const submission = this.rememberClientMessage(options.clientMessageId ?? null, payload.text);
     this.lastProviderActivityAt = Date.now();
     try {

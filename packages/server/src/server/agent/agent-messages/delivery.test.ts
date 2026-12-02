@@ -1445,6 +1445,35 @@ test("Given a running recipient that only awaits background work, When a message
   await recipient.delivery.close();
 });
 
+test("Given a running recipient that only awaits background work, When an ordinary message is queued ahead of a mode change, Then the ordinary message is steered and the mode change waits", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  recipient.send("queue", "report");
+  await recipient.delivery.enqueue({
+    recipientId: "recipient",
+    source: { kind: "agent-message", agentId: "sender" },
+    messageId: "plan",
+    text: "plan",
+    sessionMode: "plan",
+  });
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+  ]);
+  expect((await recipient.delivery.list("recipient")).items.map((item) => item.id)).toEqual([
+    "plan",
+  ]);
+  await recipient.endTurn();
+  expect(recipient.sent.slice(1)).toEqual([
+    { ids: ["plan"], behavior: "steer", idleOnly: true, mode: "plan" },
+  ]);
+  await recipient.delivery.close();
+});
+
 test("Given a running recipient that only awaits background work, When an agent queues a slash command, Then it waits for the turn to end and is never steered", async () => {
   // Given
   const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });

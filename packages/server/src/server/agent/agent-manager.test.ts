@@ -73,6 +73,8 @@ import type {
   ImportProviderSessionInput,
   ImportProviderSessionContext,
   ResolveAgentDefaultModeInput,
+  SteerActiveTurnOptions,
+  SteerResult,
 } from "./agent-sdk-types.js";
 import type { PaseoToolCatalog } from "./tools/types.js";
 import { buildProviderRegistry, type ProviderDefinition } from "./provider-registry.js";
@@ -1642,9 +1644,18 @@ test("orders buffered pre-steer output before an immediately accepted steer", as
 
 class BackgroundWorkSteeringSession extends SteeringTestSession {
   awaitingBackgroundWork = true;
+  steerOptions: SteerActiveTurnOptions[] = [];
 
   isAwaitingBackgroundWork(): boolean {
     return this.awaitingBackgroundWork;
+  }
+
+  override async steerActiveTurn(
+    prompt: AgentPromptInput,
+    options: SteerActiveTurnOptions,
+  ): Promise<SteerResult> {
+    this.steerOptions.push(options);
+    return super.steerActiveTurn(prompt, options);
   }
 }
 
@@ -1687,6 +1698,9 @@ test("Given a turn kept open only for background work, When a guarded steer is a
 
     // Then
     expect(session.steerCount).toBe(1);
+    expect(session.steerOptions).toEqual([
+      expect.objectContaining({ onlyWhileAwaitingBackgroundWork: true }),
+    ]);
     expect(session.startCount).toBe(1);
     expect(session.interruptCount).toBe(0);
   } finally {
@@ -1732,6 +1746,32 @@ test("Given a turn kept open only for background work, When the provider answers
 
     // Then
     await expect(steer).rejects.toBeInstanceOf(AgentSteerNotAdmittedError);
+    expect(session.steerCount).toBe(1);
+    expect(session.startCount).toBe(1);
+    expect(session.interruptCount).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("Given a turn kept open only for background work, When the provider steer fails in transport, Then it throws AgentSteerNotAdmittedError and does not replace the run", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const timeout = new Error("OMP RPC request timed out phase=steer");
+  session.steerResult = timeout;
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-transport-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  try {
+    // When
+    const steer = manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    await expect(steer).rejects.toSatisfy(
+      (error: unknown) => error instanceof AgentSteerNotAdmittedError && error.cause === timeout,
+    );
     expect(session.steerCount).toBe(1);
     expect(session.startCount).toBe(1);
     expect(session.interruptCount).toBe(0);
