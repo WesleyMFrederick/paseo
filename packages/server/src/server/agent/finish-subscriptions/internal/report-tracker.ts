@@ -7,6 +7,8 @@ import type { ToolCallTimelineItem } from "../../agent-sdk-types.js";
 export type FinishActivityEvent =
   | { type: "turn_started"; turnId?: string }
   | { type: "turn_completed"; turnId?: string }
+  /** A permission was requested or answered: an answer enters the running turn as input. */
+  | { type: "permission" }
   | {
       type: "tool_call";
       callId: string;
@@ -84,6 +86,12 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
       awaitingSendTool = options.remote && activeSendCalls.size === 0;
     },
     onActivity(event) {
+      if (event.type === "permission") {
+        // The answer is input from outside the caller's notices; the turn may report anew.
+        pendingTickets.clear();
+        echoTurnIds.clear();
+        return;
+      }
       if (event.type === "turn_completed") {
         turnEnded = true;
         // Only the named turn ends; an id-less or repeated completion leaves a newer turn alone.

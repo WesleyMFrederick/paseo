@@ -299,3 +299,36 @@ test("snapshots reportedToCaller on turn completion and resets on subsequent too
     await observation.close();
   }
 });
+
+test("Given the caller's notice started the child's turn, When the turn asks permission, gets the answer and completes, Then its completion is not an echo", async () => {
+  // Given
+  const host = new Host();
+  const controller = new AbortController();
+  const tracker = createReportTracker({ remote: false });
+  tracker.resolveEchoTurn(tracker.expectEchoTurn(), "echo-1");
+  const observation = await openFinishObservation(
+    { use: async (_server, action) => action(host) },
+    { id: "watch", callerAgentId: "parent", childAgentId: "child" },
+    controller.signal,
+    tracker,
+  );
+  try {
+    host.emit("running", { type: "turn_started", provider: "codex", turnId: "echo-1" });
+    // When
+    host.emit("running", permission("question"));
+    expect((await observation.next()).status).toBe("permission");
+    host.emit("running", {
+      type: "permission_resolved",
+      provider: "codex",
+      requestId: "question",
+      resolution: { behavior: "allow" },
+    });
+    host.emit("idle", { type: "turn_completed", provider: "codex", turnId: "echo-1" });
+    // Then
+    const completed = await observation.next();
+    expect(completed.status).toBe("idle");
+    expect(completed.echoOfCaller).toBeUndefined();
+  } finally {
+    await observation.close();
+  }
+});

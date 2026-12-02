@@ -259,11 +259,13 @@ ended. When two local agents each watch the other, each interim notice would sta
 turn, and its interim notice would start the first again, with nothing new said. So when the
 prompt that starts caller P's turn carries only local `finished` notices from child C, P's interim
 notice to C at the end of that turn is skipped. Anything else in that prompt, or any other input
-that enters the running turn (a person's prompt, an agent message, another agent's notice),
-cancels the skip. The delivery module announces each prompt's sources just before the provider
-gets it, and later tells the listener the id of the turn that prompt started. The skip applies only
-to the turn whose own start, seen on the child's stream, carries that id, so a late or delayed
-event cannot move it onto another turn; when the id is unknown, the notice is sent. A message that
+that enters the running turn (a person's prompt, an agent message, another agent's notice, a
+permission request or its answer), cancels the skip. The delivery module announces each prompt's
+sources just before the provider gets it, and later tells the listener the id of the turn that
+prompt started; for a direct prompt it tells this only once the provider started the turn, and
+reports a refused start as a failure. The skip applies only to the turn whose own start, seen on
+the child's stream, carries that id, so a late or delayed event cannot move it onto another turn;
+when the id is unknown, the notice is sent. A message that
 waits in the queue until a later turn does not cancel it: that later turn reports on its own. P's
 watch keeps following, and its final `finished`, errors, permission requests and closes are never
 skipped. The state is in memory, so after a daemon restart one extra round can happen. Baseline

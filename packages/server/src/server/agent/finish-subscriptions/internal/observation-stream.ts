@@ -29,6 +29,9 @@ function recordActivity(
     reportTracker?.onActivity({ type: "turn_started", turnId: event.turnId });
     return true;
   }
+  // A permission answer enters the running turn as input; the event is still observed after this.
+  if (event?.type === "permission_requested" || event?.type === "permission_resolved")
+    reportTracker?.onActivity({ type: "permission" });
   if (event?.type === "timeline" && event.item.type === "tool_call" && !event.item.agentMessage) {
     reportTracker?.onActivity({
       type: "tool_call",

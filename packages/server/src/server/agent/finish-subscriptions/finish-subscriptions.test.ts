@@ -80,6 +80,10 @@ class Observation implements FinishObservation {
         turnId === undefined ? { type: "turn_started" } : { type: "turn_started", turnId },
       );
   }
+  /** The child's live stream reports a permission request or its answer. */
+  permissionCheckpoint(childAgentId: string) {
+    this.trackers.get(childAgentId)!.onActivity({ type: "permission" });
+  }
   /**
    * The child's live stream reports a clean end of turn `turnId`: the outcome carries the turn's
    * echo mark, captured before the turn end is recorded, as the observation stream does.
@@ -1126,11 +1130,8 @@ describe("two agents that each wait on the other stop waking each other", () => 
     expect(notices(state, "child")[0]).toContain(STILL_WORKING);
   });
 
-  test("Given the child's turn was started by the parent's notice, When the child needs permission, Then the parent gets the permission notice", async () => {
-    // Given
-    const state = await scenario();
-    await noticeStartsChildTurn(state);
-    // When
+  /** The child stops at a permission question, as the observation reports it. */
+  function asksPermission(state: State) {
     const result = outcome("running", "child");
     result.status = "permission";
     result.final!.pendingPermissions = [
@@ -1138,11 +1139,36 @@ describe("two agents that each wait on the other stop waking each other", () => 
         typeof result.final
       >["pendingPermissions"][number],
     ];
+    state.observation.permissionCheckpoint("child");
     state.observation.waitsFor("child")[0]!.result.resolve(result);
+  }
+
+  test("Given the child's turn was started by the parent's notice, When the child needs permission, Then the parent gets the permission notice", async () => {
+    // Given
+    const state = await scenario();
+    await noticeStartsChildTurn(state);
+    // When
+    asksPermission(state);
     await until(() => notices(state, "child").length === 1);
     // Then
     expect(notices(state, "child")[0]).toContain("needs permission");
     expect(notices(state, "child")[0]).toContain("respond_to_permission");
+  });
+
+  test("Given the child's turn was started by the parent's notice, When it asks permission, gets the answer and ends with work pending, Then the parent gets the permission notice and the interim notice", async () => {
+    // Given
+    const state = await scenario();
+    await noticeStartsChildTurn(state);
+    // When
+    asksPermission(state);
+    await until(() => notices(state, "child").length === 1);
+    await acknowledgeChildNotice(state);
+    state.observation.permissionCheckpoint("child");
+    await childTurnEndsWithWork(state, "echo-1", 1);
+    // Then
+    expect(notices(state, "child")).toHaveLength(2);
+    expect(notices(state, "child")[0]).toContain("needs permission");
+    expect(notices(state, "child")[1]).toContain(STILL_WORKING);
   });
 });
 

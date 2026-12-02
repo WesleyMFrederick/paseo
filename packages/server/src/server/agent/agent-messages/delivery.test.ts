@@ -2,12 +2,13 @@ import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 import { writeUploadedImage } from "../../file-upload/index.js";
 import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
   parseAgentMessages,
+  type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./index.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
@@ -1676,29 +1677,69 @@ test("Given a queued message, When a person's prompt carries it, Then one dispat
   await recipient.delivery.close();
 });
 
-test("Given a person's prompt that starts the recipient's turn, When the provider names the started turn, Then the dispatching event's disposition carries that turn id", async () => {
-  // Given
-  const delivery = createAgentMessageDelivery({
-    store: createMemoryAgentMessageQueueStore(),
-    onError: (error) => {
-      throw error;
-    },
-    dispatch: async () => "turn_started",
+describe("a person's prompt that starts the recipient's turn", () => {
+  /** A delivery whose dispatching listeners' dispositions are collected. */
+  function watchedDelivery() {
+    const delivery = createAgentMessageDelivery({
+      store: createMemoryAgentMessageQueueStore(),
+      onError: (error) => {
+        throw error;
+      },
+      dispatch: async () => "turn_started",
+    });
+    const dispositions: Array<Promise<unknown>> = [];
+    delivery.onDispatching(({ disposition }) => {
+      dispositions.push(disposition);
+    });
+    return { delivery, dispositions };
+  }
+  /** Sends a direct prompt whose provider start settles later; the turn id is known only then. */
+  async function sendWithPendingStart(delivery: AgentMessageDelivery) {
+    const start = Promise.withResolvers<void>();
+    const turn: { id?: string } = {};
+    const result = await delivery.sendDirect(
+      { recipientId: "child", prompt: "build it" },
+      async () => ({
+        disposition: "turn_started" as const,
+        started: start.promise,
+        get turnId() {
+          return turn.id;
+        },
+      }),
+    );
+    return { result, start, turn };
+  }
+
+  test("Given the provider names the turn only once it started, When the start is accepted, Then the dispatching event's disposition carries that turn id", async () => {
+    // Given
+    const { delivery, dispositions } = watchedDelivery();
+    const { result, start, turn } = await sendWithPendingStart(delivery);
+    expect(result.disposition).toBe("turn_started");
+    // When
+    turn.id = "turn-7";
+    start.resolve();
+    // Then
+    expect(dispositions).toHaveLength(1);
+    await expect(dispositions[0]).resolves.toEqual({
+      disposition: "turn_started",
+      turnId: "turn-7",
+    });
+    await delivery.close();
   });
-  const dispositions: Array<Promise<unknown>> = [];
-  delivery.onDispatching(({ disposition }) => {
-    dispositions.push(disposition);
+
+  test("Given sendDirect returned before the provider started the turn, When the provider refuses the start, Then the dispatching event's disposition rejects", async () => {
+    // Given
+    const { delivery, dispositions } = watchedDelivery();
+    const { result, start } = await sendWithPendingStart(delivery);
+    expect(result.disposition).toBe("turn_started");
+    // When
+    const refusal = new Error("provider refused the start");
+    start.reject(refusal);
+    // Then
+    expect(dispositions).toHaveLength(1);
+    await expect(dispositions[0]).rejects.toBe(refusal);
+    await delivery.close();
   });
-  // When
-  await delivery.sendDirect({ recipientId: "child", prompt: "build it" }, async () => ({
-    disposition: "turn_started",
-    started: Promise.resolve(),
-    turnId: "turn-7",
-  }));
-  // Then
-  expect(dispositions).toHaveLength(1);
-  await expect(dispositions[0]).resolves.toEqual({ disposition: "turn_started", turnId: "turn-7" });
-  await delivery.close();
 });
 
 test("Given a dispatching listener whose promise rejects, When a prompt is dispatched, Then the rejection is reported through onError and never left unhandled", async () => {

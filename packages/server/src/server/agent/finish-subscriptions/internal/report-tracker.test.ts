@@ -37,6 +37,17 @@ describe("a turn started only by the caller's own finished notice is an echo", (
     expect(tracker.isEcho()).toBe(false);
   });
 
+  test("Given an echo turn is running, When it reaches a permission checkpoint, Then it is no longer an echo", () => {
+    // Given
+    const tracker = createReportTracker({ remote: false });
+    tracker.resolveEchoTurn(tracker.expectEchoTurn(), "echo-1");
+    tracker.onActivity({ type: "turn_started", turnId: "echo-1" });
+    // When
+    tracker.onActivity({ type: "permission" });
+    // Then
+    expect(tracker.isEcho()).toBe(false);
+  });
+
   test("Given the caller's notice is being dispatched, When other input arrives before the notice's turn is known, Then that turn is not an echo", () => {
     // Given
     const tracker = createReportTracker({ remote: false });

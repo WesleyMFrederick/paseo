@@ -406,7 +406,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     sources: readonly (AgentPromptSource | null)[],
     messageIds: readonly string[],
     send: () => Promise<Result>,
-    dispatchedOf: (result: Result) => DispatchedPrompt,
+    dispatchedOf: (result: Result) => DispatchedPrompt | Promise<DispatchedPrompt>,
   ): Promise<Result> {
     // Nobody listens: the prompt goes straight to the provider, with no extra hop on this path.
     if (!dispatchingListeners.size) return send();
@@ -1191,9 +1191,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
               [...riders.map((message) => message.source), direct.source ?? null],
               [...idsOf(riders), ...(direct.messageId ? [direct.messageId] : [])],
               () => send(join(dispatching, direct)),
+              // A direct start settles after this returns: the turn is named, or refused, then.
               (sent) =>
-                sent.disposition === "turn_started" && sent.turnId !== undefined
-                  ? { disposition: sent.disposition, turnId: sent.turnId }
+                sent.disposition === "turn_started"
+                  ? sent.started.then(() =>
+                      sent.turnId !== undefined
+                        ? { disposition: "turn_started" as const, turnId: sent.turnId }
+                        : { disposition: "turn_started" as const },
+                    )
                   : { disposition: sent.disposition },
             );
           } catch (error) {
