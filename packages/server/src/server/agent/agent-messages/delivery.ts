@@ -144,6 +144,11 @@ interface JoinedPrompt {
 }
 /** The messages an error concerns. */
 type ErrorContext = Pick<DispatchRequest, "recipientId" | "messageIds">;
+/** How the provider took a prompt; a started turn names itself when its id is known. */
+export interface DispatchedPrompt {
+  disposition: PromptDispatchDisposition;
+  turnId?: string;
+}
 interface Dependencies {
   /** Holds every admitted message until the provider takes it. */
   store: AgentMessageQueueStore;
@@ -168,7 +173,7 @@ interface Dependencies {
   onStop?: (listener: (recipientId: string) => void) => () => void;
   tryRunOutOfBand?(request: DispatchRequest, onAccepted: () => void): Promise<boolean>;
   /** Hand a batch to the recipient. Resolves once the provider admitted it. */
-  dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition>;
+  dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition | DispatchedPrompt>;
   /** Bound the wait for the provider to admit a direct prompt. Unbounded when absent. */
   awaitStart?(recipientId: string, started: Promise<void>): Promise<void>;
   onError(error: unknown, context: ErrorContext): void;
@@ -228,14 +233,15 @@ export interface AgentMessageDelivery {
    * One provider prompt is about to be handed to the recipient. Called synchronously before the
    * provider gets it, with the source of every message it carries in prompt order; `null` stands
    * for a direct prompt without a source. `disposition` settles with how the provider took the
-   * prompt and rejects when it did not take it. A listener error is reported, never thrown.
+   * prompt, naming the started turn when its id is known, and rejects when the provider did not
+   * take it. A listener error or rejection is reported, never thrown.
    */
   onDispatching(
     listener: (dispatch: {
       recipientId: string;
       sources: readonly (AgentPromptSource | null)[];
-      disposition: Promise<PromptDispatchDisposition>;
-    }) => void,
+      disposition: Promise<DispatchedPrompt>;
+    }) => void | Promise<void>,
   ): () => void;
   /** A message left the queue without being delivered. */
   onWithdrawn(
@@ -268,6 +274,13 @@ function isCommand(prompt: AgentPromptInput): boolean {
   if (typeof first !== "string" && first?.type !== "text") return false;
   const text = typeof first === "string" ? first : first.text;
   return /^\/[^\s/]+(\s|$)/.test(text.trim());
+}
+
+/** A queued dispatch answers with a bare disposition when it cannot name the started turn. */
+function dispositionOf(
+  taken: PromptDispatchDisposition | DispatchedPrompt,
+): PromptDispatchDisposition {
+  return typeof taken === "string" ? taken : taken.disposition;
 }
 
 function combine(prompts: AgentPromptInput[]): AgentPromptInput {
@@ -393,23 +406,33 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     sources: readonly (AgentPromptSource | null)[],
     messageIds: readonly string[],
     send: () => Promise<Result>,
-    dispositionOf: (result: Result) => PromptDispatchDisposition,
+    dispatchedOf: (result: Result) => DispatchedPrompt,
   ): Promise<Result> {
-    let settleDisposition!: (disposition: Promise<PromptDispatchDisposition>) => void;
+    // Nobody listens: the prompt goes straight to the provider, with no extra hop on this path.
+    if (!dispatchingListeners.size) return send();
+    let settleSent!: (sent: Promise<Result>) => void;
     // Executor form: the server's ES2023 lib has no Promise.withResolvers types.
-    const disposition = new Promise<PromptDispatchDisposition>((resolve) => {
-      settleDisposition = resolve;
+    const sentLater = new Promise<Result>((resolve) => {
+      settleSent = resolve;
     });
+    const disposition = sentLater.then(dispatchedOf);
     disposition.catch(() => undefined);
     for (const listener of dispatchingListeners)
       try {
-        listener({ recipientId, sources, disposition });
+        const pending = listener({ recipientId, sources, disposition });
+        if (pending instanceof Promise)
+          void pending.catch((error: unknown) => report(error, recipientId, messageIds));
       } catch (error) {
         report(error, recipientId, messageIds);
       }
-    const sent = (async () => await send())();
-    settleDisposition(sent.then(dispositionOf));
-    return sent;
+    try {
+      const sent = send();
+      settleSent(sent);
+      return sent;
+    } catch (error) {
+      settleSent(Promise.reject(error));
+      throw error;
+    }
   }
 
   async function announceWithdrawn(recipientId: string, id: string): Promise<void> {
@@ -635,13 +658,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       let disposition: PromptDispatchDisposition;
       try {
         for (const message of messages) message.beforeDispatch?.();
-        disposition = await announceDispatching(
+        const taken = await announceDispatching(
           recipientId,
           messages.map((message) => message.source),
           request.messageIds,
           () => dependencies.dispatch(request),
-          (taken) => taken,
+          (dispatched) =>
+            typeof dispatched === "string" ? { disposition: dispatched } : dispatched,
         );
+        disposition = dispositionOf(taken);
       } catch (error) {
         // A Stop reached the recipient before the provider admitted the prompt.
         if (stopped()) return handBack(recipientId, messages);
@@ -701,7 +726,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             [message.source],
             [message.id],
             () => Promise.resolve("out_of_band" as const),
-            (taken) => taken,
+            (taken) => ({ disposition: taken }),
           );
         });
         if (accepted) await complete(recipientId, [message], "out_of_band");
@@ -1166,7 +1191,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
               [...riders.map((message) => message.source), direct.source ?? null],
               [...idsOf(riders), ...(direct.messageId ? [direct.messageId] : [])],
               () => send(join(dispatching, direct)),
-              (sent) => sent.disposition,
+              (sent) =>
+                sent.disposition === "turn_started" && sent.turnId !== undefined
+                  ? { disposition: sent.disposition, turnId: sent.turnId }
+                  : { disposition: sent.disposition },
             );
           } catch (error) {
             await handBack(recipientId, riders);

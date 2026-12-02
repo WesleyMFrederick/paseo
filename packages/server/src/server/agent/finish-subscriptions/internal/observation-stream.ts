@@ -26,7 +26,7 @@ function recordActivity(
   reportTracker?: ObservationReportTracker,
 ): boolean {
   if (event?.type === "turn_started") {
-    reportTracker?.onActivity({ type: "turn_started" });
+    reportTracker?.onActivity({ type: "turn_started", turnId: event.turnId });
     return true;
   }
   if (event?.type === "timeline" && event.item.type === "tool_call" && !event.item.agentMessage) {
@@ -49,9 +49,10 @@ function terminalOutcome(
   const cleanCompletion = snapshot.status === "idle" && event?.type === "turn_completed";
   const reportedToCaller =
     reportTracker && cleanCompletion ? reportTracker.isReported() : undefined;
-  // Captured before the turn end is recorded, which resets the echo mark for the next turn.
+  // Captured before the turn end is recorded, which ends that turn's echo state.
   const echoOfCaller = reportTracker && cleanCompletion ? reportTracker.isEcho() : undefined;
-  if (cleanCompletion) reportTracker?.onActivity({ type: "turn_completed" });
+  if (cleanCompletion && event?.type === "turn_completed")
+    reportTracker?.onActivity({ type: "turn_completed", turnId: event.turnId });
   return {
     status: snapshot.status === "error" ? ("error" as const) : ("idle" as const),
     final: snapshot,

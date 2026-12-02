@@ -24,7 +24,6 @@ import {
 } from "./index.js";
 import type { FinishObservationResult } from "./internal/observation-buffer.js";
 import type { AgentPromptSource } from "../agent-messages/envelope.js";
-import type { PromptDispatchDisposition } from "../agent-prompt.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -73,21 +72,29 @@ class Observation implements FinishObservation {
   afterPermission() {
     return this.permission.promise;
   }
-  /** The child's live stream reports that a turn started. */
-  startTurn(childAgentId: string) {
-    this.trackers.get(childAgentId)!.onActivity({ type: "turn_started" });
+  /** The child's live stream reports that turn `turnId` started; `undefined` when the provider gave no id. */
+  startTurn(childAgentId: string, turnId: string | undefined) {
+    this.trackers
+      .get(childAgentId)!
+      .onActivity(
+        turnId === undefined ? { type: "turn_started" } : { type: "turn_started", turnId },
+      );
   }
   /**
-   * The child's live stream reports a clean turn end: the outcome carries the turn's echo mark,
-   * captured before the turn end is recorded, as the observation stream does.
+   * The child's live stream reports a clean end of turn `turnId`: the outcome carries the turn's
+   * echo mark, captured before the turn end is recorded, as the observation stream does.
    */
-  endTurn(childAgentId: string, index: number, result: FinishObservationResult) {
+  endTurn(childAgentId: string, index: number, result: FinishObservationResult, turnId: string) {
     const tracker = this.trackers.get(childAgentId)!;
     const echoOfCaller = tracker.isEcho();
-    tracker.onActivity({ type: "turn_completed" });
+    tracker.onActivity({ type: "turn_completed", turnId });
     this.waitsFor(childAgentId)[index]!.result.resolve({ ...result, echoOfCaller });
   }
 }
+/** How the recipient's provider took one dispatched prompt, as dispatching listeners learn it. */
+type DispatchedAs = Awaited<
+  Parameters<Parameters<FinishMessages["onDispatching"]>[0]>[0]["disposition"]
+>;
 class Delivery implements FinishMessages {
   prompts: string[] = [];
   /** Prompts as the recipient's provider receives them, inside their envelope. */
@@ -140,10 +147,10 @@ class Delivery implements FinishMessages {
   }
   /**
    * Hands the recipient's provider one prompt carrying messages from `sources`. Resolve the
-   * returned disposition with the provider's answer.
+   * returned disposition with the provider's answer and, for a started turn, its id.
    */
   dispatch(recipientId: string, sources: readonly (AgentPromptSource | null)[]) {
-    const disposition = deferred<PromptDispatchDisposition>();
+    const disposition = deferred<DispatchedAs>();
     for (const listener of this.dispatchingListeners)
       listener({ recipientId, sources, disposition: disposition.promise });
     return disposition;
@@ -906,25 +913,29 @@ describe("two agents that each wait on the other stop waking each other", () => 
       receipt: state.delivery.acknowledgments[index]!,
     };
   }
-  /** One prompt carrying messages from `sources` starts the child's turn. */
-  function childTurnStartsWith(state: State, sources: readonly (AgentPromptSource | null)[]) {
+  /** One prompt carrying messages from `sources` starts the child's turn `turnId`. */
+  function childTurnStartsWith(
+    state: State,
+    sources: readonly (AgentPromptSource | null)[],
+    turnId: string,
+  ) {
     const disposition = state.delivery.dispatch("child", sources);
-    state.observation.startTurn("child");
-    disposition.resolve("turn_started");
+    state.observation.startTurn("child", turnId);
+    disposition.resolve({ disposition: "turn_started", turnId });
   }
-  /** The parent's notice alone starts the child's turn, and the parent's own watch resumes. */
+  /** The parent's notice alone starts the child's turn `echo-1`, and the parent's own watch resumes. */
   async function noticeStartsChildTurn(state: State) {
     await watchEachOther(state);
     const notice = await parentNotifiesChild(state);
-    childTurnStartsWith(state, [notice.source]);
+    childTurnStartsWith(state, [notice.source], "echo-1");
     notice.receipt.resolve("turn_started");
     await until(() => state.observation.waitsFor("parent").length === 2);
   }
-  /** Ends the child's current turn with work pending, then waits until it is reported or watched again. */
-  async function childTurnEndsWithWork(state: State, index = 0) {
+  /** Ends the child's turn `turnId` with work pending, then waits until it is reported or watched again. */
+  async function childTurnEndsWithWork(state: State, turnId: string, index = 0) {
     const before = notices(state, "child").length;
     state.observation.work.set("child", ["background work"]);
-    state.observation.endTurn("child", index, outcome("idle", "child", "Still building"));
+    state.observation.endTurn("child", index, outcome("idle", "child", "Still building"), turnId);
     await until(
       () =>
         notices(state, "child").length > before ||
@@ -942,7 +953,7 @@ describe("two agents that each wait on the other stop waking each other", () => 
     const state = await scenario();
     await noticeStartsChildTurn(state);
     // When
-    await childTurnEndsWithWork(state);
+    await childTurnEndsWithWork(state, "echo-1");
     // Then
     expect(notices(state, "child")).toEqual([]);
     expect(state.observation.waitsFor("child")).toHaveLength(2);
@@ -953,7 +964,7 @@ describe("two agents that each wait on the other stop waking each other", () => 
     const state = await scenario();
     await noticeStartsChildTurn(state);
     // When
-    state.observation.endTurn("child", 0, outcome("idle", "child", "FINAL: built"));
+    state.observation.endTurn("child", 0, outcome("idle", "child", "FINAL: built"), "echo-1");
     await until(() => notices(state, "child").length === 1);
     // Then
     expect(notices(state, "child")[0]).toContain("Agent child (Child) finished.");
@@ -965,11 +976,11 @@ describe("two agents that each wait on the other stop waking each other", () => 
     // Given
     const state = await scenario();
     await noticeStartsChildTurn(state);
-    await childTurnEndsWithWork(state);
+    await childTurnEndsWithWork(state, "echo-1");
     // When
     state.observation.work.set("child", []);
-    state.observation.startTurn("child");
-    state.observation.endTurn("child", 1, outcome("idle", "child", "FINAL: built"));
+    state.observation.startTurn("child", "own-2");
+    state.observation.endTurn("child", 1, outcome("idle", "child", "FINAL: built"), "own-2");
     await until(() => hasNotice(state, "child", "FINAL: built"));
     // Then
     expect(notices(state, "child")).toHaveLength(1);
@@ -987,9 +998,9 @@ describe("two agents that each wait on the other stop waking each other", () => 
       // Given
       const state = await scenario();
       await noticeStartsChildTurn(state);
-      state.delivery.dispatch("child", [source]).resolve("steered");
+      state.delivery.dispatch("child", [source]).resolve({ disposition: "steered" });
       // When
-      await childTurnEndsWithWork(state);
+      await childTurnEndsWithWork(state, "echo-1");
       // Then
       expect(notices(state, "child")).toHaveLength(1);
       expect(notices(state, "child")[0]).toContain("Still building");
@@ -1002,11 +1013,11 @@ describe("two agents that each wait on the other stop waking each other", () => 
     const state = await scenario();
     await watchEachOther(state);
     const notice = await parentNotifiesChild(state);
-    childTurnStartsWith(state, [notice.source, otherAgent]);
+    childTurnStartsWith(state, [notice.source, otherAgent], "mixed-1");
     notice.receipt.resolve("turn_started");
     await until(() => state.observation.waitsFor("parent").length === 2);
     // When
-    await childTurnEndsWithWork(state);
+    await childTurnEndsWithWork(state, "mixed-1");
     // Then
     expect(notices(state, "child")).toHaveLength(1);
     expect(notices(state, "child")[0]).toContain(STILL_WORKING);
@@ -1016,53 +1027,103 @@ describe("two agents that each wait on the other stop waking each other", () => 
     // Given
     const state = await scenario();
     await watchEachOther(state);
-    childTurnStartsWith(state, [null]);
+    childTurnStartsWith(state, [null], "plain-1");
     // When
-    await childTurnEndsWithWork(state);
+    await childTurnEndsWithWork(state, "plain-1");
     // Then
     expect(notices(state, "child")).toHaveLength(1);
     expect(notices(state, "child")[0]).toContain(STILL_WORKING);
   });
 
-  test("Given the parent's notice started the child's turn but its dispatch was acknowledged only after that turn ended, When the child's next own turn ends with work pending, Then only that next turn is reported", async () => {
+  test("Given the parent's notice started the child's turn but the turn's id was not known, When it ends with work pending, Then the parent gets the interim notice", async () => {
     // Given
     const state = await scenario();
     await watchEachOther(state);
     const notice = await parentNotifiesChild(state);
     const disposition = state.delivery.dispatch("child", [notice.source]);
-    state.observation.startTurn("child");
-    await childTurnEndsWithWork(state);
-    expect(notices(state, "child")).toEqual([]);
-    disposition.resolve("turn_started");
-    notice.receipt.resolve("turn_started");
-    await until(() => state.observation.waitsFor("parent").length === 2);
+    state.observation.startTurn("child", undefined);
+    disposition.resolve({ disposition: "turn_started" });
     // When
-    state.observation.startTurn("child");
-    await childTurnEndsWithWork(state, 1);
+    await childTurnEndsWithWork(state, "echo-1");
     // Then
     expect(notices(state, "child")).toHaveLength(1);
     expect(notices(state, "child")[0]).toContain(STILL_WORKING);
+  });
+
+  test("Given the parent's notice started the child's turn but its id became known only after that turn ended, When that turn and the child's next own turn end with work pending, Then the parent gets both interim notices", async () => {
+    // Given
+    const state = await scenario();
+    await watchEachOther(state);
+    const notice = await parentNotifiesChild(state);
+    const disposition = state.delivery.dispatch("child", [notice.source]);
+    state.observation.startTurn("child", "echo-1");
+    // When
+    await childTurnEndsWithWork(state, "echo-1");
+    const unknownTurn = [...notices(state, "child")];
+    disposition.resolve({ disposition: "turn_started", turnId: "echo-1" });
+    notice.receipt.resolve("turn_started");
+    await until(() => state.observation.waitsFor("parent").length === 2);
+    await acknowledgeChildNotice(state);
+    state.observation.startTurn("child", "own-2");
+    await childTurnEndsWithWork(state, "own-2", 1);
+    // Then
+    expect(unknownTurn).toHaveLength(1);
+    expect(notices(state, "child")).toHaveLength(2);
+    for (const childNotice of notices(state, "child")) expect(childNotice).toContain(STILL_WORKING);
   });
 
   test("Given the parent's notice entered a child turn that something else started, When that turn and the child's next own turn each end with work pending, Then the parent gets both interim notices", async () => {
     // Given
     const state = await scenario();
     await watchEachOther(state);
-    childTurnStartsWith(state, [null]);
+    childTurnStartsWith(state, [null], "plain-1");
     const notice = await parentNotifiesChild(state);
-    state.delivery.dispatch("child", [notice.source]).resolve("steered");
+    state.delivery.dispatch("child", [notice.source]).resolve({ disposition: "steered" });
     notice.receipt.resolve("steered");
     await until(() => state.observation.waitsFor("parent").length === 2);
     // When
-    await childTurnEndsWithWork(state);
+    await childTurnEndsWithWork(state, "plain-1");
     const steeredTurn = [...notices(state, "child")];
     await acknowledgeChildNotice(state);
-    state.observation.startTurn("child");
-    await childTurnEndsWithWork(state, 1);
+    state.observation.startTurn("child", "own-2");
+    await childTurnEndsWithWork(state, "own-2", 1);
     // Then
     expect(steeredTurn).toHaveLength(1);
     expect(notices(state, "child")).toHaveLength(2);
     for (const childNotice of notices(state, "child")) expect(childNotice).toContain(STILL_WORKING);
+  });
+
+  test("Given the parent's notice was dispatched before the child's earlier own turn reached the watch, When that earlier turn's start and end arrive and it ended with work pending, Then the parent gets its interim notice", async () => {
+    // Given
+    const state = await scenario();
+    await watchEachOther(state);
+    const notice = await parentNotifiesChild(state);
+    const disposition = state.delivery.dispatch("child", [notice.source]);
+    // When
+    state.observation.startTurn("child", "own-1");
+    await childTurnEndsWithWork(state, "own-1");
+    // Then
+    expect(notices(state, "child")).toHaveLength(1);
+    expect(notices(state, "child")[0]).toContain(STILL_WORKING);
+    disposition.resolve({ disposition: "turn_started", turnId: "echo-2" });
+  });
+
+  test("Given the child's own turn started while the parent's notice was being dispatched, When that dispatch fails and the turn ends with work pending, Then the parent gets the interim notice", async () => {
+    // Given
+    const state = await scenario();
+    await watchEachOther(state);
+    const notice = await parentNotifiesChild(state);
+    const disposition = state.delivery.dispatch("child", [notice.source]);
+    state.observation.startTurn("child", "own-1");
+    // When
+    disposition.reject(new Error("recipient busy; notice not admitted"));
+    const settled = deferred<void>();
+    setImmediate(() => settled.resolve());
+    await settled.promise;
+    await childTurnEndsWithWork(state, "own-1");
+    // Then
+    expect(notices(state, "child")).toHaveLength(1);
+    expect(notices(state, "child")[0]).toContain(STILL_WORKING);
   });
 
   test("Given the child's turn was started by the parent's notice, When the child needs permission, Then the parent gets the permission notice", async () => {

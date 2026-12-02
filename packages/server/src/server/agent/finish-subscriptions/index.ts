@@ -129,9 +129,10 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   /**
    * Two local agents that each watch the other would otherwise wake each other forever: each
    * interim `finished` notice starts the other's turn, whose own interim notice starts the first
-   * again. A child turn started by a prompt that carries only its caller's `finished` notices is
-   * an echo; that turn's interim notice is not sent. Any other input in the prompt, or entering
-   * the running turn, makes it a real turn again. Remote watches are never touched.
+   * again. A child turn is an echo only when its turn id is the one a prompt carrying only its
+   * caller's `finished` notices started; that turn's interim notice is not sent. Any other input in
+   * the prompt, or entering the running turn, makes it a real turn again, and so does a turn whose
+   * id is unknown. Remote watches are never touched.
    */
   function trackEchoes({
     recipientId,
@@ -156,13 +157,15 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           continue;
         }
         const tracker = watch.reportTracker;
-        tracker.expectEchoTurn();
+        const ticket = tracker.expectEchoTurn();
         void disposition.then(
-          (taken) => {
-            if (taken !== "turn_started") tracker.clearExpectedEcho();
+          ({ disposition: taken, turnId }) => {
+            if (taken === "turn_started" && turnId !== undefined)
+              tracker.resolveEchoTurn(ticket, turnId);
+            else tracker.dropEchoTurn(ticket);
             return undefined;
           },
-          () => tracker.clearExpectedEcho(),
+          () => tracker.dropEchoTurn(ticket),
         );
       }
   }

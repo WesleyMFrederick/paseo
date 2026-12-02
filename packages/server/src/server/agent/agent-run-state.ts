@@ -355,6 +355,8 @@ export class ForegroundPromptStart {
   private rejectStarted!: (error: Error) => void;
   private run: PendingForegroundRun | null = null;
   private done = false;
+  /** The id of the turn this prompt started, set before `started` resolves. */
+  turnId: string | undefined;
 
   constructor(
     private readonly agentId: string,
@@ -386,6 +388,7 @@ export class ForegroundPromptStart {
     if (this.done || run !== this.run) return;
     if (run?.start.status === "started") {
       this.done = true;
+      this.turnId = run.start.turnId;
       this.resolveStarted();
       return;
     }

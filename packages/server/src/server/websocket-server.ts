@@ -878,9 +878,10 @@ export class VoiceAssistantWebSocketServer {
               sessionMode: batch.sessionMode,
               runOptions: { clientMessageId: batch.messageIds[0] },
             });
-        if (dispatch.disposition === "turn_started")
-          await waitForQueuedRunStart(agentManager, batch.recipientId, dispatch.started);
-        return dispatch.disposition;
+        if (dispatch.disposition !== "turn_started") return dispatch.disposition;
+        await waitForQueuedRunStart(agentManager, batch.recipientId, dispatch.started);
+        // The started turn's id is known now that its start resolved.
+        return { disposition: dispatch.disposition, turnId: dispatch.turnId };
       },
       awaitStart: (agentId, started) =>
         waitForAgentRunStartWithTimeout(agentManager, agentId, started),

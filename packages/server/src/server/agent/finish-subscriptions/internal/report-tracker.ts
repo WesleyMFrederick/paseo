@@ -5,14 +5,19 @@ import {
 import type { ToolCallTimelineItem } from "../../agent-sdk-types.js";
 
 export type FinishActivityEvent =
-  | { type: "turn_started" }
-  | { type: "turn_completed" }
+  | { type: "turn_started"; turnId?: string }
+  | { type: "turn_completed"; turnId?: string }
   | {
       type: "tool_call";
       callId: string;
       name: string;
       status: ToolCallTimelineItem["status"];
     };
+
+/** One dispatch of a prompt carrying only the caller's own `finished` notices. */
+export interface EchoTicket {
+  readonly echoTicket: true;
+}
 
 export interface ReportTracker {
   /** The watched child sent an agent message to its caller during this turn. */
@@ -21,18 +26,20 @@ export interface ReportTracker {
   onActivity(event: FinishActivityEvent): void;
   /** True when the child already messaged its caller and started no further tool work since. */
   isReported(): boolean;
-  /**
-   * A prompt carrying only the caller's own `finished` notice is about to reach the child: if it
-   * starts the child's next turn, that turn is an echo. A turn already running is unchanged.
-   */
-  expectEchoTurn(): void;
-  /** Other input reached the child: neither the running nor the expected turn is an echo. */
+  /** A prompt carrying only the caller's own `finished` notices is about to reach the child. */
+  expectEchoTurn(): EchoTicket;
+  /** That prompt started the turn with this id: the turn is an echo unless other input cancels it. */
+  resolveEchoTurn(ticket: EchoTicket, turnId: string): void;
+  /** That prompt started no turn, or its turn's id is unknown: no turn becomes an echo by it. */
+  dropEchoTurn(ticket: EchoTicket): void;
+  /** Other input reached the child: the running turn and every ticket issued so far are no echo. */
   cancelEcho(): void;
-  /** The expected echo prompt did not start a turn. A running echo turn stays one. */
-  clearExpectedEcho(): void;
-  /** True while the child runs a turn that only the caller's own `finished` notice started. */
+  /** True while the child runs a turn whose start id matches a resolved, uncancelled ticket. */
   isEcho(): boolean;
 }
+
+// Resolved echo ids whose completion never arrives are dropped beyond this many.
+const MAX_ECHO_TURNS = 8;
 
 export function isSendAgentPromptTool(name: string): boolean {
   const normalized = normalizeToolName(name);
@@ -64,10 +71,11 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
   let awaitingSendTool = false;
   const activeToolCalls = new Set<string>();
   const activeSendCalls = new Set<string>();
-  // Echo turns: a turn started only by the caller's own finished notice. Unlike `reported`, every
-  // turn_started decides it, the watch's first turn included.
-  let echoPending = false;
-  let echo = false;
+  // Echo turns, by turn id: a turn is an echo only when its start id matches an id a ticket
+  // resolved to. The id and the start may arrive in either order. Anything unknown is no echo.
+  const pendingTickets = new Set<EchoTicket>();
+  const echoTurnIds = new Set<string>();
+  let currentTurnId: string | undefined;
 
   return {
     markReported() {
@@ -78,12 +86,15 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
     onActivity(event) {
       if (event.type === "turn_completed") {
         turnEnded = true;
-        echo = false;
+        // Only the named turn ends; an id-less or repeated completion leaves a newer turn alone.
+        if (event.turnId !== undefined) {
+          echoTurnIds.delete(event.turnId);
+          if (currentTurnId === event.turnId) currentTurnId = undefined;
+        }
         return;
       }
       if (event.type === "turn_started") {
-        echo = echoPending;
-        echoPending = false;
+        currentTurnId = event.turnId;
         if (!turnEnded) return;
         turnEnded = false;
         reported = false;
@@ -114,17 +125,25 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
       return reported && !workedAfterReport;
     },
     expectEchoTurn() {
-      echoPending = true;
+      const ticket: EchoTicket = { echoTicket: true };
+      pendingTickets.add(ticket);
+      return ticket;
+    },
+    resolveEchoTurn(ticket, turnId) {
+      // A ticket cancelled before it resolved never makes its turn an echo.
+      if (!pendingTickets.delete(ticket)) return;
+      echoTurnIds.add(turnId);
+      if (echoTurnIds.size > MAX_ECHO_TURNS) echoTurnIds.delete(echoTurnIds.values().next().value!);
+    },
+    dropEchoTurn(ticket) {
+      pendingTickets.delete(ticket);
     },
     cancelEcho() {
-      echo = false;
-      echoPending = false;
-    },
-    clearExpectedEcho() {
-      echoPending = false;
+      pendingTickets.clear();
+      echoTurnIds.clear();
     },
     isEcho() {
-      return echo;
+      return currentTurnId !== undefined && echoTurnIds.has(currentTurnId);
     },
   };
 }

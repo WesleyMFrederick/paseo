@@ -1651,7 +1651,9 @@ test("Given two queued messages from different senders, When they reach the reci
     ],
     receivedBefore: 0,
   });
-  await expect(dispatching[0]!.disposition).resolves.toBe("turn_started");
+  await expect(dispatching[0]!.disposition).resolves.toMatchObject({
+    disposition: "turn_started",
+  });
   await recipient.delivery.close();
 });
 
@@ -1672,6 +1674,65 @@ test("Given a queued message, When a person's prompt carries it, Then one dispat
     { sources: [{ kind: "agent-message", agentId: "sender" }, null], receivedBefore: 0 },
   ]);
   await recipient.delivery.close();
+});
+
+test("Given a person's prompt that starts the recipient's turn, When the provider names the started turn, Then the dispatching event's disposition carries that turn id", async () => {
+  // Given
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    onError: (error) => {
+      throw error;
+    },
+    dispatch: async () => "turn_started",
+  });
+  const dispositions: Array<Promise<unknown>> = [];
+  delivery.onDispatching(({ disposition }) => {
+    dispositions.push(disposition);
+  });
+  // When
+  await delivery.sendDirect({ recipientId: "child", prompt: "build it" }, async () => ({
+    disposition: "turn_started",
+    started: Promise.resolve(),
+    turnId: "turn-7",
+  }));
+  // Then
+  expect(dispositions).toHaveLength(1);
+  await expect(dispositions[0]).resolves.toEqual({ disposition: "turn_started", turnId: "turn-7" });
+  await delivery.close();
+});
+
+test("Given a dispatching listener whose promise rejects, When a prompt is dispatched, Then the rejection is reported through onError and never left unhandled", async () => {
+  // Given
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  onTestFinished(() => {
+    process.off("unhandledRejection", onUnhandled);
+  });
+  const reported: Array<{ error: unknown; recipientId: string }> = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    onError: (error, context) => {
+      reported.push({ error, recipientId: context.recipientId });
+    },
+    dispatch: async () => "turn_started",
+  });
+  const failure = new Error("listener rejected");
+  delivery.onDispatching(async () => {
+    throw failure;
+  });
+  // When
+  const result = await delivery.sendDirect(
+    { recipientId: "child", prompt: "real input" },
+    async () => ({ disposition: "steered" }),
+  );
+  // Then
+  expect(result).toMatchObject({ disposition: "steered" });
+  await expect.poll(() => reported).toEqual([{ error: failure, recipientId: "child" }]);
+  expect(unhandled).toEqual([]);
+  await delivery.close();
 });
 
 test("a person's prompt is untouched when nothing is queued, and a command travels alone", async () => {
