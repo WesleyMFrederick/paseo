@@ -878,6 +878,7 @@ export class VoiceAssistantWebSocketServer {
           : await sendPreparedPromptToAgent({
               ...send,
               sessionMode: batch.sessionMode,
+              whileAwaitingBackgroundWork: batch.whileAwaitingBackgroundWork,
               runOptions: { clientMessageId: batch.messageIds[0] },
             });
         if (dispatch.disposition === "turn_started")

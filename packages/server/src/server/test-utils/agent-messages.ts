@@ -60,6 +60,7 @@ export function createTestAgentMessages(params: {
         idleOnly: request.idleOnly,
         admit: request.admit,
         clearPendingPermissions: request.clearPendingPermissions,
+        whileAwaitingBackgroundWork: request.whileAwaitingBackgroundWork,
         runOptions: { clientMessageId: request.messageIds[0] },
       });
       if (result.disposition === "turn_started")

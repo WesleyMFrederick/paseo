@@ -7,7 +7,11 @@ import { LaunchWrapUnsupportedError, ProviderOptionsValidationError } from "./pr
 import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
-import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
+import {
+  AgentSteerNotAdmittedError,
+  AgentTurnBusyError,
+  AgentTurnChangedError,
+} from "./agent-prompt.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -5094,10 +5098,15 @@ export class AgentManager {
     return this.replaceRunInForegroundLane(agentId, prompt, options, promptStart);
   }
 
+  /**
+   * Steers the active turn. `admits` runs inside the steer admission, after it drained pending
+   * events; false leaves the turn alone and answers unavailable.
+   */
   async steerAgentRun(
     agentId: string,
     prompt: AgentPromptInput,
     options?: AgentPromptSteerOptions,
+    admits: () => boolean = () => true,
   ): Promise<SteerResult> {
     const agent = this.requireSessionAgent(agentId);
     const expectedTurnId = agent.activeForegroundTurnId ?? agent.activeTurnId;
@@ -5105,6 +5114,7 @@ export class AgentManager {
       return { status: "unavailable" };
     }
     const result = await this.runSteerAdmission(agent, expectedTurnId, async () => {
+      if (!admits()) return { status: "unavailable" as const };
       const admission = await agent.session.steerActiveTurn!(prompt, {
         ...toProviderSteerOptions(options),
         expectedTurnId,
@@ -5127,6 +5137,31 @@ export class AgentManager {
       throw new AgentTurnChangedError("Active turn changed before steering could be delivered");
     }
     return result;
+  }
+
+  /**
+   * Steers a turn kept open only for background work. Never starts, replaces or interrupts a turn.
+   * Contract: throws {@link AgentSteerNotAdmittedError} unless the provider accepts the steer while
+   * the session still awaits background work once admission has drained pending events: a job
+   * that finished may have started a new model run under the same turn id.
+   */
+  async steerWhileAwaitingBackgroundWork(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options?: AgentPromptSteerOptions,
+  ): Promise<void> {
+    const agent = this.requireSessionAgent(agentId);
+    const result = await this.steerAgentRun(agentId, prompt, options, () =>
+      Boolean(agent.session.isAwaitingBackgroundWork?.()),
+    ).catch((error: unknown): SteerResult => {
+      if (error instanceof AgentTurnChangedError) return { status: "unavailable" };
+      throw error;
+    });
+    if (result.status !== "accepted") {
+      throw new AgentSteerNotAdmittedError(
+        `Agent ${agentId} is no longer waiting only on background work; the steer was not admitted`,
+      );
+    }
   }
 
   async steerOrReplaceActiveTurn(
