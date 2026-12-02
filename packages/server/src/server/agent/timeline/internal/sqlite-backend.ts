@@ -1133,7 +1133,9 @@ class StoredPageSelection {
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
     const requested = (limit > 0 && this.nthActiveFromEnd(limit)) || this.firstActive();
     const covered = this.spanStartAtOrBefore(requested);
-    const start = input.wholeTurns ? this.wholeTurnWindowStart(covered) : covered;
+    const start = input.wholeTurns
+      ? this.wholeTurnWindowStart(covered, input.wholeTurnRowBudget)
+      : covered;
     return {
       entries: readActiveRows(this.sql, this.scopeId, { fromSeq: start }),
       startSeq: start,
@@ -1230,35 +1232,43 @@ class StoredPageSelection {
     }
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
     const requested = (limit > 0 && this.nthActiveFromEnd(limit, endSeq)) || this.firstActive();
-    const start = input.wholeTurns ? this.wholeTurnWindowStart(requested) : requested;
+    const start = input.wholeTurns
+      ? this.wholeTurnWindowStart(requested, input.wholeTurnRowBudget)
+      : requested;
     // The first active row after the page; undefined when the page reaches the end.
-    let after = this.sql.get<RowShape>(
+    const firstAfter = this.sql.get<RowShape>(
       `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE} AND seq_start > ? ` +
         "ORDER BY seq_start LIMIT 1",
       this.scopeId,
       endSeq,
     );
-    if (input.wholeTurns && after) {
-      // Choose the window before extending the right edge, so a prompt jump cannot lose its
-      // target when the next turn is arbitrarily large.
-      let previous = lastInPage;
-      after = undefined;
-      for (const row of this.sql.iterate<RowShape>(
-        `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE} AND seq_start > ? ` +
-          "ORDER BY seq_start",
-        this.scopeId,
-        endSeq,
-      )) {
-        if (!continuesShape(previous, row)) {
-          after = row;
-          break;
-        }
-        previous = row;
-      }
-    }
+    let after = firstAfter;
     let selectedEnd = endSeq;
     if (input.wholeTurns) {
-      selectedEnd = after ? after.seq_start - 1 : input.bounds.maxSeq;
+      const budget = input.wholeTurnRowBudget ?? Infinity;
+      let extended = 0;
+      if (after) {
+        // Choose the window before extending the right edge, so a prompt jump cannot lose its
+        // target when the next turn is arbitrarily large.
+        let previous = lastInPage;
+        after = undefined;
+        for (const row of this.sql.iterate<RowShape>(
+          `SELECT ${SHAPE_COLUMNS} FROM timeline_rows WHERE ${ACTIVE} AND seq_start > ? ` +
+            "ORDER BY seq_start",
+          this.scopeId,
+          endSeq,
+        )) {
+          if (!continuesShape(previous, row)) {
+            after = row;
+            break;
+          }
+          if (++extended > budget) break;
+          previous = row;
+        }
+      }
+      // An extension over budget leaves the plain page's right edge.
+      if (extended > budget) after = firstAfter;
+      else selectedEnd = after ? after.seq_start - 1 : input.bounds.maxSeq;
     }
     return {
       entries: readActiveRows(this.sql, this.scopeId, {
@@ -1273,9 +1283,13 @@ class StoredPageSelection {
     };
   }
 
-  /** Extends a window start back to whole turns and whole coverage spans. */
-  private wholeTurnWindowStart(requested: number): number {
+  /**
+   * Extends a window start back to whole turns and whole coverage spans. An extension of more than
+   * `budget` active rows is dropped: the window keeps `requested`.
+   */
+  private wholeTurnWindowStart(requested: number, budget?: number): number {
     let start = requested;
+    let added = 0;
     for (;;) {
       let next = this.shape(start);
       for (const row of this.sql.iterate<RowShape>(
@@ -1285,14 +1299,31 @@ class StoredPageSelection {
         start,
       )) {
         if (!continuesShape(row, next)) break;
+        if (budget !== undefined && ++added > budget) return requested;
         start = row.seq_start;
         next = row;
       }
       // Source coverage can pull in an earlier tool and therefore its entire run.
       const covered = this.spanStartAtOrBefore(start);
       if (covered === start) return start;
+      if (budget !== undefined) {
+        added += this.activeCountIn(covered, start, budget - added + 1);
+        if (added > budget) return requested;
+      }
       start = covered;
     }
+  }
+
+  /** Active rows anchored in [startSeq, endSeq), counting at most `atMost`. */
+  private activeCountIn(startSeq: number, endSeq: number, atMost: number): number {
+    return this.sql.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM (SELECT 1 FROM timeline_rows WHERE " +
+        `${ACTIVE} AND seq_start >= ? AND seq_start < ? LIMIT ?)`,
+      this.scopeId,
+      startSeq,
+      endSeq,
+      atMost,
+    )!.count;
   }
 
   private shape(seqStart: number): RowShape {

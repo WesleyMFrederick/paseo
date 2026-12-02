@@ -49,12 +49,14 @@ export function fetchTimelinePage(input: {
     cursor !== undefined &&
     ((hasRows && cursor.seq < history.minSeq - 1) || cursor.seq > window.maxSeq);
   const reset = staleCursor || gap;
+  const limit = options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT;
   const page = input.selectPage({
     bounds: window,
     direction: reset ? "tail" : direction,
     cursorSeq: cursor?.seq,
-    limit: options.limit ?? DEFAULT_TIMELINE_FETCH_LIMIT,
+    limit,
     wholeTurns: options.wholeTurns,
+    wholeTurnRowBudget: options.boundWholeTurns && limit > 0 ? limit : undefined,
   });
   return {
     epoch: history.epoch,

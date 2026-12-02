@@ -9242,6 +9242,7 @@ export class Session {
         cursor,
         limit: msg.limit,
         wholeTurns: msg.wholeTurns,
+        boundWholeTurns: true,
       });
       const selectedTimeline = {
         timeline: fetchedControlTimeline,
