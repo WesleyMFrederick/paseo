@@ -1,6 +1,6 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -2839,4 +2839,161 @@ test("OMP catalog sessions skip startup work that agent sessions keep", async ()
   for (const flag of catalogOnlyFlags) {
     expect(agentLaunch?.argv).not.toContain(flag);
   }
+});
+
+describe("OMP catalogue cache key", () => {
+  async function createRepositoryWithWorktree(): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), "omp-catalog-key-"));
+    const adminDir = path.join(root, "main", ".git", "worktrees", "worktree");
+    await mkdir(adminDir, { recursive: true });
+    await writeFile(path.join(adminDir, "commondir"), "../..\n");
+    await mkdir(path.join(root, "worktree"), { recursive: true });
+    await writeFile(path.join(root, "worktree", ".git"), `gitdir: ${adminDir}\n`);
+    await mkdir(path.join(root, "main", "packages", "app"), { recursive: true });
+    return root;
+  }
+
+  function createClient(env?: Record<string, string>): OmpAgentClient {
+    return new OmpAgentClient({
+      logger: createTestLogger(),
+      runtime: new FakeOmp(),
+      ...(env ? { runtimeSettings: { env } } : {}),
+    });
+  }
+
+  test("shares one catalogue across the worktrees and subfolders of one repository", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const otherRoot = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, worktreeKey, subfolderKey, otherRepositoryKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "worktree")),
+      keyFor(path.join(root, "main", "packages", "app")),
+      keyFor(path.join(otherRoot, "main")),
+    ]);
+
+    // Then
+    expect(worktreeKey).toBe(mainKey);
+    expect(subfolderKey).toBe(mainKey);
+    expect(otherRepositoryKey).not.toBe(mainKey);
+  });
+
+  test("keeps folders outside any repository and different launch settings apart", async () => {
+    // Given
+    const client = createClient();
+    const profileClient = createClient({ PI_PROFILE: "cos" });
+    const firstFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-folder-"));
+    const secondFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-folder-"));
+    const repositoryMain = path.join(await createRepositoryWithWorktree(), "main");
+
+    // When
+    const keys = await Promise.all([
+      client.getCatalogCacheKey({ scope: "workspace", cwd: firstFolder, force: false }),
+      client.getCatalogCacheKey({ scope: "workspace", cwd: secondFolder, force: false }),
+      client.getCatalogCacheKey({ scope: "global", force: false }),
+      client.getCatalogCacheKey({ scope: "workspace", cwd: repositoryMain, force: false }),
+      profileClient.getCatalogCacheKey({ scope: "workspace", cwd: repositoryMain, force: false }),
+    ]);
+
+    // Then
+    expect(new Set(keys).size).toBe(5);
+  });
+
+  test("shares one catalogue when the repository is reached through a symlink", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const linkFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-link-"));
+    const symlinkToMain = path.join(linkFolder, "main-link");
+    const symlinkToRoot = path.join(linkFolder, "root-link");
+    await symlink(path.join(root, "main"), symlinkToMain, "dir");
+    await symlink(root, symlinkToRoot, "dir");
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, mainLinkKey, worktreeLinkKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(symlinkToMain),
+      keyFor(path.join(symlinkToRoot, "worktree")),
+    ]);
+
+    // Then
+    expect(mainLinkKey).toBe(mainKey);
+    expect(worktreeLinkKey).toBe(mainKey);
+  });
+
+  test("shares one catalogue across worktrees only while their project settings match", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const writeProjectConfig = async (worktree: string, contents: string) => {
+      await mkdir(path.join(root, worktree, ".omp"), { recursive: true });
+      await writeFile(path.join(root, worktree, ".omp", "config.yml"), contents);
+    };
+    const keysForWorktrees = () =>
+      Promise.all(
+        ["main", "worktree"].map((worktree) =>
+          client.getCatalogCacheKey({
+            scope: "workspace",
+            cwd: path.join(root, worktree),
+            force: false,
+          }),
+        ),
+      );
+
+    // When
+    await writeProjectConfig("main", "enabledModels: [a]\n");
+    await writeProjectConfig("worktree", "enabledModels: [b]\n");
+    const [mainKeyDiffering, worktreeKeyDiffering] = await keysForWorktrees();
+    await writeProjectConfig("worktree", "enabledModels: [a]\n");
+    const [mainKeyMatching, worktreeKeyMatching] = await keysForWorktrees();
+
+    // Then
+    expect(worktreeKeyDiffering).not.toBe(mainKeyDiffering);
+    expect(worktreeKeyMatching).toBe(mainKeyMatching);
+  });
+
+  test("keeps a missing folder inside a repository apart from its worktrees", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, missingFolderKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "main", "deleted-worktree")),
+    ]);
+
+    // Then
+    expect(missingFolderKey).not.toBe(mainKey);
+  });
+
+  test("keeps worktrees apart when the omp command is a relative path", async () => {
+    // Given
+    const client = new OmpAgentClient({
+      logger: createTestLogger(),
+      runtime: new FakeOmp(),
+      runtimeSettings: { command: { mode: "replace", argv: ["./tools/omp"] } },
+    });
+    const root = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, worktreeKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "worktree")),
+    ]);
+
+    // Then
+    expect(worktreeKey).not.toBe(mainKey);
+  });
 });

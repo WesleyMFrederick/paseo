@@ -4,8 +4,10 @@ import {
   MessageContentStream,
   type AssistantMessageContentChunk,
 } from "../message-content-stream.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
+import path from "node:path";
 import { homedir } from "node:os";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
@@ -134,6 +136,7 @@ import {
   mapOmpRpcUiPermissionRequest,
 } from "./rpc-ui-permission-mapper.js";
 import { DEFAULT_OMP_THINKING_LEVEL, mapOmpModel } from "./map-omp-model.js";
+import { getGitCommonDirForWorktreeRoot } from "../../../../utils/worktree-metadata.js";
 
 const OMP_PROVIDER = "omp";
 const OMP_CORE_CAPABILITIES: AgentCapabilityFlags = {
@@ -2641,6 +2644,88 @@ export class OmpAgentSession implements AgentSession {
   }
 }
 
+async function findGitCommonDir(dir: string): Promise<string | null> {
+  const commonDir = await getGitCommonDirForWorktreeRoot(dir);
+  if (commonDir) return commonDir;
+  const parent = path.dirname(dir);
+  return parent === dir ? null : findGitCommonDir(parent);
+}
+
+async function realpathOrSelf(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return target;
+  }
+}
+
+/**
+ * Project settings files omp reads from its launch cwd (no parent walk): the native `.omp`
+ * files plus the project files of the claude, codex, cursor, gemini and opencode providers.
+ */
+const OMP_PROJECT_SETTINGS_FILES = [
+  ".omp/settings.json",
+  ".omp/config.yml",
+  ".claude/settings.json",
+  ".codex/config.toml",
+  ".cursor/settings.json",
+  ".gemini/settings.json",
+  "opencode.json",
+  "opencode.jsonc",
+  ".opencode/opencode.json",
+  ".opencode/opencode.jsonc",
+];
+
+/** Hashes the project settings omp would read in `folder`; a missing file hashes as `null`. */
+async function hashOmpProjectSettings(folder: string): Promise<string> {
+  const contents = await Promise.all(
+    OMP_PROJECT_SETTINGS_FILES.map((file) =>
+      readFile(path.join(folder, file), "utf8").catch(() => null),
+    ),
+  );
+  return createHash("sha256").update(JSON.stringify(contents)).digest("hex");
+}
+
+/**
+ * Resolves the catalogue cache context for one launch: global, one repository, or one folder.
+ * Paths are resolved through symlinks so one repository reached by two paths shares one key.
+ * The repository context also carries a hash of the folder's project settings files, which may
+ * be untracked, so worktrees share a key only while their project settings match.
+ * A folder that cannot be resolved, or a relative launch command (resolved against the cwd),
+ * keys by folder alone.
+ *
+ * Known limits: omp settings can scope `enabledModels`/`disabledProviders` to a path inside one
+ * settings file; the key ignores that scope, so folders of one repository with identical
+ * settings files get the catalogue of whichever folder probed first. A bare repository root
+ * keys by folder, so it does not share a probe with its linked worktrees (one extra probe).
+ */
+async function resolveOmpCatalogContext(
+  options: FetchCatalogOptions,
+  launchCommand: string | null,
+): Promise<string[]> {
+  if (options.scope === "global") return ["global"];
+  const requested = path.resolve(options.cwd);
+  const folder = await realpath(requested).catch(() => null);
+  if (folder === null) return ["folder", requested];
+  const relativeLaunch =
+    launchCommand !== null &&
+    !path.isAbsolute(launchCommand) &&
+    (launchCommand.includes("/") || launchCommand.includes(path.sep));
+  if (relativeLaunch) return ["folder", folder];
+  try {
+    const commonDir = await findGitCommonDir(folder);
+    return commonDir
+      ? [
+          "repository",
+          await realpathOrSelf(path.resolve(commonDir)),
+          await hashOmpProjectSettings(folder),
+        ]
+      : ["folder", folder];
+  } catch {
+    return ["folder", folder];
+  }
+}
+
 export class OmpAgentClient implements AgentClient {
   readonly provider: AgentProvider = OMP_PROVIDER;
   readonly capabilities: AgentCapabilityFlags = withOmpCapabilities();
@@ -2955,6 +3040,49 @@ export class OmpAgentClient implements AgentClient {
       context?.signal.removeEventListener("abort", handleAbort);
       await closeSession();
     }
+  }
+
+  /**
+   * Keys the catalogue by repository, not folder, so worktrees and subfolders of one repository
+   * whose project settings files match share one catalogue probe (see
+   * {@link resolveOmpCatalogContext}). {@link OmpAgentClient.fetchCatalog} runs in the cwd of the
+   * first workspace bound to the key.
+   * Binary, launch args, provider env (profile) and provider options stay in the key.
+   */
+  async getCatalogCacheKey(options: FetchCatalogOptions): Promise<string> {
+    const launchModeArgs = this.resolveLaunchMode(undefined, options.providerOptions).extraArgs;
+    const sortedEnv = Object.entries(this.runtimeSettings?.env ?? {}).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    let command: string;
+    let args: string[];
+    let launchCommand: string | null = null;
+    try {
+      const launch = await this.resolveOmpLaunch();
+      launchCommand = launch.command;
+      const availability = await checkProviderLaunchAvailable(launch, undefined, { probe: false });
+      command = availability.resolvedPath
+        ? path.resolve(availability.resolvedPath)
+        : `unresolved:${launch.command}`;
+      args = launch.args;
+    } catch {
+      command = "unresolved:omp";
+      args = [];
+    }
+    const context = await resolveOmpCatalogContext(options, launchCommand);
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          "omp:catalog/1",
+          command,
+          args,
+          launchModeArgs,
+          options.providerOptions ?? null,
+          sortedEnv,
+          context,
+        ]),
+      )
+      .digest("hex");
   }
 
   async listControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
