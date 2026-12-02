@@ -742,6 +742,57 @@ describe("OMP agent client and session", () => {
     expect(argv).not.toContain("scout");
   });
 
+  test("Given a handle saved with agent scout and a configured default agent implementer, When resumed through the registry wrapper with no caller agent, Then OMP launches with --agent scout", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: {} },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+    expect(argv).not.toContain("implementer");
+    expect(session.describePersistence()?.metadata?.agent).toBe("scout");
+  });
+
+  test("Given a handle saved with agent scout and a caller option agent implementer, When resumed through the registry wrapper, Then OMP launches with --agent implementer", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: { agent: "implementer" } },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "implementer"]));
+    expect(argv).not.toContain("scout");
+  });
+
   test("accepts an agent name and rejects other provider option shapes", () => {
     expect(
       validateProviderOptions("omp", OmpProviderOptionsSchema, { agent: "implementer" }),

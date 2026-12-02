@@ -446,20 +446,32 @@ function parsePersistenceMetadata(metadata: AgentMetadata | undefined): OmpPersi
   };
 }
 
+/**
+ * Agent precedence: a caller-chosen agent, then the agent saved in the handle, then a
+ * configured default. Without callerProviderOptions (a direct call, not through the
+ * registry), overrides.providerOptions stands in for the caller's options.
+ */
 function buildResumeConfig(
   metadata: OmpPersistenceMetadata,
   overrides: Partial<AgentSessionConfig> | undefined,
   provider: AgentProvider,
+  callerProviderOptions?: ProviderOptions,
 ): OmpResumeConfig {
   const overrideConfig = overrides ?? {};
   const cwd = overrideConfig.cwd ?? metadata.cwd ?? process.cwd();
   const model = overrideConfig.model ?? metadata.model;
   const thinkingOptionId = overrideConfig.thinkingOptionId ?? metadata.thinkingOptionId;
   const modeId = overrideConfig.modeId ?? metadata.modeId;
-  const providerOptions =
-    resolveOmpProviderOptions(overrideConfig.providerOptions).agent === undefined && metadata.agent
-      ? { ...overrideConfig.providerOptions, agent: metadata.agent }
-      : overrideConfig.providerOptions;
+  const callerAgent = resolveOmpProviderOptions(
+    callerProviderOptions ?? overrideConfig.providerOptions,
+  ).agent;
+  const agent =
+    callerAgent ??
+    metadata.agent ??
+    resolveOmpProviderOptions(overrideConfig.providerOptions).agent;
+  const providerOptions = agent
+    ? { ...overrideConfig.providerOptions, agent }
+    : overrideConfig.providerOptions;
   return {
     cwd,
     model,
@@ -2772,7 +2784,12 @@ export class OmpAgentClient implements AgentClient {
     }
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
-    const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    const resumeConfig = buildResumeConfig(
+      persistenceMetadata,
+      overrides,
+      this.provider,
+      options?.callerProviderOptions,
+    );
 
     if (options?.purpose === "history") {
       return new OmpHistorySession(
