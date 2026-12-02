@@ -1518,6 +1518,33 @@ test("Given a running recipient that only awaits background work, When the steer
   await recipient.delivery.close();
 });
 
+test("Given a running recipient that only awaits background work, When the steer dispatch fails with an unexpected error, Then the messages stay queued and go again on a later poll", async () => {
+  // Given
+  const failures = [new Error("resume failed")];
+  const recipient = createRecipient({
+    awaitingBackgroundWork: true,
+    canSteer: true,
+    refuse: () => failures.shift(),
+  });
+
+  // When
+  recipient.send("queue", "report");
+  await recipient.tick();
+
+  // Then
+  expect(recipient.attempts).toEqual([["report"]]);
+  expect(recipient.sent).toEqual([]);
+  expect((await recipient.delivery.list("recipient")).items.map((item) => item.id)).toEqual([
+    "report",
+  ]);
+  await recipient.tick();
+  expect(recipient.attempts).toEqual([["report"], ["report"]]);
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+  ]);
+  await recipient.delivery.close();
+});
+
 test("Given a running recipient that does not await background work, When a message is queued, Then it waits for the turn to end", async () => {
   // Given
   const recipient = createRecipient({ awaitingBackgroundWork: false, canSteer: true });

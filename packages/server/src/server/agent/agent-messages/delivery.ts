@@ -649,9 +649,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     error: unknown,
   ): Promise<boolean> {
     // A Stop reached the recipient before the provider admitted the prompt.
-    // A steer-only dispatch was not admitted: the turn no longer waits only on background work, or
-    // the provider refused the steer. Going again now would busy-loop; the queue's poll tries again.
-    if (stopped() || error instanceof AgentSteerNotAdmittedError) {
+    // A steer-only dispatch never discards: whether the steer was not admitted (the turn no longer
+    // waits only on background work, or the provider refused it) or anything before it failed
+    // (such as a session reload whose resume threw), the batch stays queued. Going again now
+    // would busy-loop; the queue's poll tries again.
+    if (
+      stopped() ||
+      request.whileAwaitingBackgroundWork ||
+      error instanceof AgentSteerNotAdmittedError
+    ) {
       await handBack(recipientId, messages);
       return false;
     }
