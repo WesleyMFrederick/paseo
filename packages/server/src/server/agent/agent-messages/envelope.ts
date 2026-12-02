@@ -65,6 +65,11 @@ const MARKER_START = "\n\n<paseo-message ";
 const MARKER_PATTERN = /^<paseo-message((?:\s+[a-z-]+="[^"<>]*")+)\/>$/;
 /** A person's prompt containing this syntax gets its own marker so it replays as their text. */
 const RESERVED_SYNTAX = /<paseo-(?:message|system)\b/;
+/**
+ * Providers read a command from the raw start of the prompt: a slash and a name with no second
+ * slash (so `/tmp/x.log` is plain text).
+ */
+const LEADING_COMMAND = /^\/[^\s/]+(\s|$)/;
 
 function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => {
@@ -229,6 +234,13 @@ function renderMessageText(block: AgentPromptContentBlock): string[] {
   return [renderPromptAttachmentAsText(block)];
 }
 
+function leadsWithAttachmentCommand(prompt: AgentPromptInput): boolean {
+  if (typeof prompt === "string") return false;
+  const first = prompt.find((block) => block.type !== "image");
+  if (!first || (first.type === "text" && !("mimeType" in first))) return false;
+  return LEADING_COMMAND.test(renderMessageText(first).join("").trim());
+}
+
 export function prepareAgentMessage(
   prompt: AgentPromptInput,
   source?: AgentPromptSource,
@@ -244,8 +256,11 @@ export function prepareAgentMessage(
             )
             .join("\n");
     // Mark reserved syntax only when it arrived through the human send path. This provenance
-    // must survive provider history, not only the accepted local row.
-    if (!RESERVED_SYNTAX.test(submittedText)) return { prompt, messageId: id };
+    // must survive provider history, not only the accepted local row. An attachment leading
+    // with command text is marked too, because unmarked the provider runs or refuses it as a
+    // command.
+    if (!RESERVED_SYNTAX.test(submittedText) && !leadsWithAttachmentCommand(prompt))
+      return { prompt, messageId: id };
   }
   return envelopeMessage(prompt, source ?? null, id);
 }

@@ -32,6 +32,7 @@ export function createTestAgentMessages(params: {
       ),
     isRunning: (agentId) => params.agentManager.hasInFlightRun(agentId),
     canSteer: (agentId) => params.agentManager.canSteer(agentId),
+    isAwaitingBackgroundWork: (agentId) => params.agentManager.isAwaitingBackgroundWork(agentId),
     hasPendingPermission: (agentId) => params.agentManager.hasPendingPermissions(agentId),
     subscribe: (notify) =>
       params.agentManager.subscribe(
@@ -59,6 +60,7 @@ export function createTestAgentMessages(params: {
         idleOnly: request.idleOnly,
         admit: request.admit,
         clearPendingPermissions: request.clearPendingPermissions,
+        whileAwaitingBackgroundWork: request.whileAwaitingBackgroundWork,
         runOptions: { clientMessageId: request.messageIds[0] },
       });
       if (result.disposition === "turn_started")

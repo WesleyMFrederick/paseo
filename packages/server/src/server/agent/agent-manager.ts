@@ -7,7 +7,11 @@ import { LaunchWrapUnsupportedError, ProviderOptionsValidationError } from "./pr
 import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
-import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
+import {
+  AgentSteerNotAdmittedError,
+  AgentTurnBusyError,
+  AgentTurnChangedError,
+} from "./agent-prompt.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -59,6 +63,7 @@ import {
   type AgentRunResult,
   type AgentSession,
   type AgentSessionConfig,
+  type SteerActiveTurnOptions,
   type SteerResult,
   type AgentStreamEvent,
   type AgentTimelineItem,
@@ -1588,6 +1593,11 @@ export class AgentManager {
    */
   canSteer(agentId: string): boolean {
     return Boolean(this.agents.get(agentId)?.session?.steerActiveTurn);
+  }
+
+  /** The agent's running turn stays open only for background work its model is not part of. */
+  isAwaitingBackgroundWork(agentId: string): boolean {
+    return this.agents.get(agentId)?.session?.isAwaitingBackgroundWork?.() ?? false;
   }
 
   private reserveProviderSwitch(
@@ -5089,10 +5099,17 @@ export class AgentManager {
     return this.replaceRunInForegroundLane(agentId, prompt, options, promptStart);
   }
 
+  /**
+   * Steers the active turn. `admits` runs inside the steer admission, after it drained pending
+   * events; false leaves the turn alone and answers unavailable. `providerGuard` reaches the
+   * provider so it can repeat the check atomically with its send.
+   */
   async steerAgentRun(
     agentId: string,
     prompt: AgentPromptInput,
     options?: AgentPromptSteerOptions,
+    admits: () => boolean = () => true,
+    providerGuard: Pick<SteerActiveTurnOptions, "onlyWhileAwaitingBackgroundWork"> = {},
   ): Promise<SteerResult> {
     const agent = this.requireSessionAgent(agentId);
     const expectedTurnId = agent.activeForegroundTurnId ?? agent.activeTurnId;
@@ -5100,8 +5117,10 @@ export class AgentManager {
       return { status: "unavailable" };
     }
     const result = await this.runSteerAdmission(agent, expectedTurnId, async () => {
+      if (!admits()) return { status: "unavailable" as const };
       const admission = await agent.session.steerActiveTurn!(prompt, {
         ...toProviderSteerOptions(options),
+        ...providerGuard,
         expectedTurnId,
       });
       if (admission.status === "accepted") {
@@ -5122,6 +5141,45 @@ export class AgentManager {
       throw new AgentTurnChangedError("Active turn changed before steering could be delivered");
     }
     return result;
+  }
+
+  /**
+   * Steers a turn kept open only for background work. Never starts, replaces or interrupts a turn.
+   * Contract: throws {@link AgentSteerNotAdmittedError} unless the provider accepts the steer while
+   * the session still awaits background work, checked once admission has drained pending events
+   * and again by the provider as it sends: a job that finished may have started a new model run
+   * under the same turn id. Any steer failure, including a provider transport failure, also
+   * throws it (with the original as `cause`) so the caller retries: delivery is at-least-once, and
+   * a message the provider received before the failure may arrive twice.
+   */
+  async steerWhileAwaitingBackgroundWork(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options?: AgentPromptSteerOptions,
+  ): Promise<void> {
+    // The session lookup runs inside steerAgentRun's promise, so a session gone in a reload race
+    // also lands in the catch below and is handed back as not admitted.
+    const result = await this.steerAgentRun(
+      agentId,
+      prompt,
+      options,
+      () => this.isAwaitingBackgroundWork(agentId),
+      { onlyWhileAwaitingBackgroundWork: true },
+    ).catch((error: unknown): never => {
+      this.logger.warn(
+        { err: error, agentId },
+        "Steer while awaiting background work failed; the message stays queued",
+      );
+      throw new AgentSteerNotAdmittedError(
+        `Agent ${agentId} could not be steered while awaiting background work`,
+        { cause: error },
+      );
+    });
+    if (result.status !== "accepted") {
+      throw new AgentSteerNotAdmittedError(
+        `Agent ${agentId} is no longer waiting only on background work; the steer was not admitted`,
+      );
+    }
   }
 
   async steerOrReplaceActiveTurn(

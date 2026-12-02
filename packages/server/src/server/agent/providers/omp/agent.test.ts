@@ -517,6 +517,28 @@ describe("OMP agent client and session", () => {
     await omp.requireStartTurn("follow up");
   });
 
+  test("Given an agent_end that is non-terminal and awaits async work, Then the session awaits background work until the next turn_start", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask" }, createToolCatalog());
+    await omp.requireStartTurn("run it in the background");
+    expect(omp.isAwaitingBackgroundWork()).toBe(false);
+
+    // When
+    const runtime = omp.runtime();
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([SLEEP_JOB]);
+    await waitForImmediate();
+
+    // Then
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+    runtime.beginTurn();
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(false);
+  });
+
   test("keeps the turn waiting until Stop reaches the last of two background jobs", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());
@@ -1112,6 +1134,139 @@ describe("OMP agent client and session", () => {
     await expect(session.steerActiveTurn?.("second", { expectedTurnId: turnId })).rejects.toBe(
       timeout,
     );
+  });
+
+  test("Given a steer that requires background work, When background work ended while the prompt was converting, Then the steer is unavailable and nothing is sent", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const promptStarted = runtime.nextPrompt();
+    const { turnId } = await session.startTurn("run it in the background");
+    await promptStarted;
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([
+      { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" },
+    ]);
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+    runtime.beginTurn();
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([]);
+  });
+
+  async function startTurnAwaitingBackgroundJobs() {
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const promptStarted = runtime.nextPrompt();
+    const { turnId } = await session.startTurn("run it in the background");
+    await promptStarted;
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([
+      { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" },
+    ]);
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+    return { session, runtime, turnId };
+  }
+
+  test("Given a turn awaiting background jobs, When OMP refuses the conditional steer, Then the steer is unavailable", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "not_queued";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      clientMessageId: "client-report",
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([
+      { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given an OMP without conditional steer, When a steer requires background work, Then it is unavailable and nothing is sent", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.supportsConditionalSteer = false;
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([]);
+  });
+
+  test("Given a turn awaiting background jobs, When an OMP extension handles the conditional steer locally, Then the steer is accepted", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "handled_locally";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+  });
+
+  test("Given a turn awaiting background jobs, When OMP queues the conditional steer, Then the steer is accepted and sent conditionally", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "queued";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([
+      { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given an OMP with conditional steer, When a normal steer arrives during a live run, Then it is sent as a plain steer", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const { turnId } = await session.startTurn("first");
+
+    // When
+    const steer = session.steerActiveTurn?.("second", { expectedTurnId: turnId });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([{ message: "second", imageCount: 0 }]);
   });
 
   test("follows the thinking level OMP switches to on its own", async () => {

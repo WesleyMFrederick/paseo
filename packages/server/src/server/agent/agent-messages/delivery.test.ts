@@ -1,4 +1,8 @@
-import { AgentTurnBusyError, AgentTurnChangedError } from "../agent-prompt.js";
+import {
+  AgentSteerNotAdmittedError,
+  AgentTurnBusyError,
+  AgentTurnChangedError,
+} from "../agent-prompt.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1069,6 +1073,8 @@ interface Dispatched {
   mode?: string;
   /** The provider a queued switch moves the recipient to. */
   switchTo?: string;
+  /** A steer-only dispatch into a turn kept open only for background work. */
+  steerOnly?: true;
 }
 
 /** One recipient with a running turn, observed the way the daemon wires the queue. */
@@ -1076,12 +1082,18 @@ function createRecipient(
   options: {
     running?: boolean;
     canSteer?: boolean;
+    /** The running turn stays open only for background work. */
+    awaitingBackgroundWork?: boolean;
     outOfBand?: (prompt: AgentPromptInput) => boolean;
     store?: AgentMessageQueueStore;
+    /** The manager refuses an admitted dispatch with this error; undefined lets it through. */
+    refuse?: () => Error | undefined;
   } = {},
 ) {
   const clock = createClock();
   const sent: Dispatched[] = [];
+  /** Message ids of every admitted dispatch, refused ones included. */
+  const attempts: Array<readonly string[]> = [];
   /** Message ids in the order the provider received them, whoever sent the prompt. */
   const received: string[] = [];
   const settleListeners = new Set<(recipientId: string) => void>();
@@ -1096,6 +1108,7 @@ function createRecipient(
     schedule: clock.schedule,
     isRunning: () => running,
     canSteer: () => options.canSteer ?? true,
+    isAwaitingBackgroundWork: () => options.awaitingBackgroundWork ?? false,
     subscribe: (listener) => {
       settleListeners.add(listener);
       return () => settleListeners.delete(listener);
@@ -1116,6 +1129,9 @@ function createRecipient(
       // The manager admits the prompt, the provider gets it, and the provider answers.
       await managerReady;
       if (!request.admit()) throw new Error("The prompt was not admitted");
+      attempts.push(request.messageIds);
+      const refusal = options.refuse?.();
+      if (refusal) throw refusal;
       received.push(...request.messageIds);
       sent.push({
         ids: request.messageIds,
@@ -1123,6 +1139,7 @@ function createRecipient(
         idleOnly: request.idleOnly,
         mode: request.sessionMode,
         ...(request.providerSwitch ? { switchTo: request.providerSwitch.provider } : {}),
+        ...(request.whileAwaitingBackgroundWork ? { steerOnly: true as const } : {}),
       });
       // An accepted dispatch leaves the recipient with a running turn.
       running = true;
@@ -1138,6 +1155,7 @@ function createRecipient(
   return {
     clock,
     sent,
+    attempts,
     received,
     delivery,
     settle,
@@ -1379,6 +1397,199 @@ test("a message without a behavior is queued", async () => {
   expect(receipt.activeTurnBehavior).toBe("queue");
   await recipient.tick();
   expect(recipient.sent).toEqual([]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work and can steer, When a message is queued, Then it is dispatched as a steer within the quiet window", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  recipient.send("queue", "report");
+  recipient.send("queue", "follow-up");
+  await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([
+    {
+      ids: ["report", "follow-up"],
+      behavior: "steer",
+      idleOnly: false,
+      mode: undefined,
+      steerOnly: true,
+    },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When a message that changes the session mode is queued, Then it waits for the turn to end and is never steered", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  await recipient.delivery.enqueue({
+    recipientId: "recipient",
+    source: { kind: "agent-message", agentId: "sender" },
+    messageId: "plan",
+    text: "plan",
+    sessionMode: "plan",
+  });
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.attempts).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent).toEqual([
+    { ids: ["plan"], behavior: "steer", idleOnly: true, mode: "plan" },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When an ordinary message is queued ahead of a mode change, Then the ordinary message is steered and the mode change waits", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  recipient.send("queue", "report");
+  await recipient.delivery.enqueue({
+    recipientId: "recipient",
+    source: { kind: "agent-message", agentId: "sender" },
+    messageId: "plan",
+    text: "plan",
+    sessionMode: "plan",
+  });
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+  ]);
+  expect((await recipient.delivery.list("recipient")).items.map((item) => item.id)).toEqual([
+    "plan",
+  ]);
+  await recipient.endTurn();
+  expect(recipient.sent.slice(1)).toEqual([
+    { ids: ["plan"], behavior: "steer", idleOnly: true, mode: "plan" },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When an agent queues a slash command, Then it waits for the turn to end and is never steered", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  recipient.send("queue", "/compact");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.attempts).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent).toEqual([
+    { ids: ["/compact"], behavior: "steer", idleOnly: true, mode: undefined },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When the steer is not admitted, Then the messages stay queued and go again on a later poll, not in the same tick", async () => {
+  // Given
+  const refusals = [new AgentSteerNotAdmittedError("a background job finished")];
+  const recipient = createRecipient({
+    awaitingBackgroundWork: true,
+    canSteer: true,
+    refuse: () => refusals.shift(),
+  });
+
+  // When
+  recipient.send("queue", "report");
+  await recipient.tick();
+
+  // Then
+  expect(recipient.attempts).toEqual([["report"]]);
+  expect(recipient.sent).toEqual([]);
+  expect((await recipient.delivery.list("recipient")).items.map((item) => item.id)).toEqual([
+    "report",
+  ]);
+  await recipient.tick();
+  expect(recipient.attempts).toEqual([["report"], ["report"]]);
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When the steer dispatch fails with an unexpected error, Then the messages stay queued and go again on a later poll", async () => {
+  // Given
+  const failures = [new Error("resume failed")];
+  const recipient = createRecipient({
+    awaitingBackgroundWork: true,
+    canSteer: true,
+    refuse: () => failures.shift(),
+  });
+
+  // When
+  recipient.send("queue", "report");
+  await recipient.tick();
+
+  // Then
+  expect(recipient.attempts).toEqual([["report"]]);
+  expect(recipient.sent).toEqual([]);
+  expect((await recipient.delivery.list("recipient")).items.map((item) => item.id)).toEqual([
+    "report",
+  ]);
+  await recipient.tick();
+  expect(recipient.attempts).toEqual([["report"], ["report"]]);
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that does not await background work, When a message is queued, Then it waits for the turn to end", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: false, canSteer: true });
+
+  // When
+  recipient.send("queue", "report");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent).toEqual([
+    { ids: ["report"], behavior: "steer", idleOnly: true, mode: undefined },
+  ]);
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that awaits background work but cannot steer, When a message is queued, Then it waits for the turn to end", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: false });
+
+  // When
+  recipient.send("queue", "report");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent.map((dispatch) => dispatch.ids)).toEqual([["report"]]);
+  expect(recipient.sent[0]).toMatchObject({ idleOnly: true });
+  await recipient.delivery.close();
+});
+
+test("Given a running recipient that only awaits background work, When a provider switch is queued, Then it waits for the turn to end", async () => {
+  // Given
+  const recipient = createRecipient({ awaitingBackgroundWork: true, canSteer: true });
+
+  // When
+  await recipient.queueSwitch("switch");
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 2000) await recipient.tick();
+
+  // Then
+  expect(recipient.sent).toEqual([]);
+  await recipient.endTurn();
+  expect(recipient.sent.map((dispatch) => dispatch.ids)).toEqual([["switch"]]);
   await recipient.delivery.close();
 });
 
