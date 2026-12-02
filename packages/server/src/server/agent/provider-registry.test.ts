@@ -1,7 +1,10 @@
+import { tmpdir } from "node:os";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ToolPolicy } from "@getpaseo/protocol/agent-types";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
+import { AgentManager } from "./agent-manager.js";
+import { toAgentPayload } from "./agent-projections.js";
 import type {
   AgentClient,
   AgentDraftControls,
@@ -721,6 +724,59 @@ test("Given an OMP handle saved with agent scout and a configured default agent 
   expect(argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
   expect(argv).not.toContain("implementer");
   await session.close();
+});
+
+test("Given an OMP agent launched with configured default agent scout, When the default changes to implementer and the agent is resumed with no overrides, Then the resumed agent's options report agent scout", async () => {
+  // Given
+  const launchOmp = new FakeOmp();
+  const launchRegistry = buildProviderRegistry(logger, {
+    ompRuntime: launchOmp,
+    providerOverrides: { omp: { options: { agent: "scout" } } },
+  });
+  // FakeOmp has no binary on PATH; the manager only needs the provider to report available.
+  const availableOmpClient = (registry: typeof launchRegistry): AgentClient => {
+    const client = registry.omp.createClient(logger);
+    vi.spyOn(client, "isAvailable").mockResolvedValue(true);
+    return client;
+  };
+  // The manager also launches a catalog-only OMP (--no-session); the agent launch is the other one.
+  const agentLaunchArgv = (omp: FakeOmp): string[] =>
+    omp.recordedLaunches.find((launch) => !launch.argv.includes("--no-session"))?.argv ?? [];
+  const launchManager = new AgentManager({
+    clients: { omp: availableOmpClient(launchRegistry) },
+    logger,
+  });
+  const launched = await launchManager.createAgent({ provider: "omp", cwd: tmpdir() }, undefined, {
+    workspaceId: undefined,
+  });
+  expect(agentLaunchArgv(launchOmp)).toEqual(expect.arrayContaining(["--agent", "scout"]));
+  const handle = launched.persistence;
+  if (!handle) throw new Error("expected a persistence handle");
+  expect(handle.metadata?.agent).toBe("scout");
+  await launchManager.closeAgent(launched.id);
+
+  const resumeOmp = new FakeOmp();
+  const resumeRegistry = buildProviderRegistry(logger, {
+    ompRuntime: resumeOmp,
+    providerOverrides: { omp: { options: { agent: "implementer" } } },
+  });
+  const resumeManager = new AgentManager({
+    clients: { omp: availableOmpClient(resumeRegistry) },
+    logger,
+  });
+
+  // When
+  const resumed = await resumeManager.resumeAgentFromPersistence(handle);
+
+  // Then
+  try {
+    const argv = agentLaunchArgv(resumeOmp);
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+    expect(argv).not.toContain("implementer");
+    expect(toAgentPayload(resumed).options?.agent).toBe("scout");
+  } finally {
+    await resumeManager.closeAgent(resumed.id);
+  }
 });
 
 test("new provider extending acp uses GenericACPAgentClient", () => {

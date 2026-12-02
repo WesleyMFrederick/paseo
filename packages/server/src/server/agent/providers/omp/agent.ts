@@ -243,6 +243,8 @@ interface OmpAgentSessionOptions {
    * timeline items.
    */
   live?: boolean;
+  /** An agent the session opened with that differs from the one in the options it was given. */
+  openedAgent?: string;
 }
 
 // True when OMP has nothing running, queued, or able to resume the session.
@@ -823,7 +825,10 @@ export class OmpAgentSession implements AgentSession {
     this.restartRuntime = options.restartRuntime;
     this.config = options.config;
     this.state = options.initialState;
-    this.openOptionsPatch = this.fastModeDifference(options.config.providerOptions?.fast_mode);
+    this.openOptionsPatch = {
+      ...this.fastModeDifference(options.config.providerOptions?.fast_mode),
+      ...(options.openedAgent ? { agent: options.openedAgent } : {}),
+    };
     // A replacement runtime starts from the Fast this one opened with, not the one it was asked for.
     if (typeof this.openOptionsPatch.fast_mode === "boolean")
       this.rememberFastMode(this.openOptionsPatch.fast_mode);
@@ -2828,6 +2833,8 @@ export class OmpAgentClient implements AgentClient {
         model: modelToId(resumedState.model) ?? resumeConfig.config.model,
       };
       const initialState = await this.restoreFastMode(runtimeSession, config, resumedState);
+      // The saved agent can win over the configured default the caller passed in; report it.
+      const openedAgent = resolveOmpProviderOptions(config.providerOptions).agent;
       return new OmpAgentSession({
         runtimeSession,
         hostTools,
@@ -2842,6 +2849,9 @@ export class OmpAgentClient implements AgentClient {
         usagePollScheduler: this.usagePollScheduler,
         providerIdleDeadlineMs: this.providerIdleDeadlineMs,
         live: false,
+        ...(openedAgent !== resolveOmpProviderOptions(overrides?.providerOptions).agent
+          ? { openedAgent }
+          : {}),
       });
     } catch (error) {
       await hostTools?.close();

@@ -793,6 +793,38 @@ describe("OMP agent client and session", () => {
     expect(argv).not.toContain("scout");
   });
 
+  test("Given a handle saved with agent scout and a configured default agent implementer, When resumed through the registry wrapper, Then openOptionsPatch reports agent scout only when the saved agent wins", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+    const handle = {
+      provider: "omp",
+      sessionId: "omp-session-1",
+      nativeHandle: "/tmp/omp-session.jsonl",
+      metadata: { cwd: "/workspace/project", agent: "scout" },
+    };
+
+    // When
+    const savedWins = await client.resumeSession(
+      handle,
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: {} },
+    );
+    onTestFinished(() => savedWins.close());
+    const callerWins = await client.resumeSession(
+      handle,
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: { agent: "implementer" } },
+    );
+    onTestFinished(() => callerWins.close());
+
+    // Then
+    expect(savedWins.openOptionsPatch).toMatchObject({ agent: "scout" });
+    expect(callerWins.openOptionsPatch).not.toHaveProperty("agent");
+  });
+
   test("accepts an agent name and rejects other provider option shapes", () => {
     expect(
       validateProviderOptions("omp", OmpProviderOptionsSchema, { agent: "implementer" }),
