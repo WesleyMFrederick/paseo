@@ -1166,6 +1166,109 @@ describe("OMP agent client and session", () => {
     expect(runtime.steerRequests).toEqual([]);
   });
 
+  async function startTurnAwaitingBackgroundJobs() {
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const promptStarted = runtime.nextPrompt();
+    const { turnId } = await session.startTurn("run it in the background");
+    await promptStarted;
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([
+      { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" },
+    ]);
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+    return { session, runtime, turnId };
+  }
+
+  test("Given a turn awaiting background jobs, When OMP refuses the conditional steer, Then the steer is unavailable", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "not_queued";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      clientMessageId: "client-report",
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([
+      { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given an OMP without conditional steer, When a steer requires background work, Then it is unavailable and nothing is sent", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.supportsConditionalSteer = false;
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([]);
+  });
+
+  test("Given a turn awaiting background jobs, When an OMP extension handles the conditional steer locally, Then the steer is accepted", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "handled_locally";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+  });
+
+  test("Given a turn awaiting background jobs, When OMP queues the conditional steer, Then the steer is accepted and sent conditionally", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "queued";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([
+      { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given an OMP with conditional steer, When a normal steer arrives during a live run, Then it is sent as a plain steer", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const { turnId } = await session.startTurn("first");
+
+    // When
+    const steer = session.steerActiveTurn?.("second", { expectedTurnId: turnId });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([{ message: "second", imageCount: 0 }]);
+  });
+
   test("follows the thinking level OMP switches to on its own", async () => {
     const omp = new OmpHarness();
     await omp.start({ thinkingOptionId: "low" });

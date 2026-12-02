@@ -1060,13 +1060,27 @@ export class OmpAgentSession implements AgentSession {
     if (this.closed || this.activeTurnId !== options.expectedTurnId)
       return { status: "unavailable" };
     if (this.parseSlashCommandInput(payload.text)) return { status: "unavailable" };
-    // No await between this check and the send: a job that ends now starts a model run.
-    if (options.onlyWhileAwaitingBackgroundWork && !this.isAwaitingBackgroundWork())
+    // Local precheck only: OMP repeats the check atomically with its enqueue, because a job that
+    // ends while the steer is in flight starts a model run. An OMP without that check gets no steer.
+    if (
+      options.onlyWhileAwaitingBackgroundWork &&
+      (!this.runtimeSession.supportsConditionalSteer || !this.isAwaitingBackgroundWork())
+    )
       return { status: "unavailable" };
     const submission = this.rememberClientMessage(options.clientMessageId ?? null, payload.text);
     this.lastProviderActivityAt = Date.now();
     try {
-      await this.runtimeSession.steer(payload.text, payload.images);
+      if (options.onlyWhileAwaitingBackgroundWork) {
+        const outcome = await this.runtimeSession.steerWhileAwaitingBackgroundWork(
+          payload.text,
+          payload.images,
+        );
+        // handled_locally: an OMP extension consumed it, so no echo will claim the entry.
+        if (outcome !== "queued") this.forgetClientMessage(submission);
+        if (outcome === "not_queued") return { status: "unavailable" };
+      } else {
+        await this.runtimeSession.steer(payload.text, payload.images);
+      }
     } catch (error) {
       this.forgetClientMessage(submission);
       if (isOmpSteerTransportFailure(error)) throw error;

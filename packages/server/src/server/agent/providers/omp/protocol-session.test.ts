@@ -115,4 +115,26 @@ describe("establishOmpProtocol", () => {
     harness.emitReady(V2_READY);
     await expect(negotiation).rejects.toThrow("OMP did not accept RPC protocol v2");
   });
+
+  it("Given ready frames with and without the flag, When the protocol is established, Then conditional steer is supported only for exactly true", async () => {
+    // Given
+    const frames = [
+      { ...V2_READY, supportsConditionalSteer: true },
+      { type: "ready" },
+      { type: "ready", supportsConditionalSteer: "true" },
+    ];
+
+    // When
+    const results = await Promise.all(
+      frames.map(async (frame) => {
+        const harness = transportHarness();
+        const negotiation = establishOmpProtocol(harness.transport, pino({ level: "silent" }));
+        harness.emitReady(frame);
+        return (await negotiation).supportsConditionalSteer;
+      }),
+    );
+
+    // Then
+    expect(results).toEqual([true, false, false]);
+  });
 });

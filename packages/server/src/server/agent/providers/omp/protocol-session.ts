@@ -18,21 +18,29 @@ export interface OmpProtocolTimeouts {
   requestTimeoutMs?: number;
 }
 
+/** What the OMP process advertised in its ready frame that the session relies on. */
+export interface OmpProtocolCapabilities {
+  /** Contract: true only when the ready frame carries `supportsConditionalSteer: true`. */
+  supportsConditionalSteer: boolean;
+}
+
 export async function establishOmpProtocol(
   transport: OmpProtocolTransport,
   logger: Logger,
   timeouts: OmpProtocolTimeouts = {},
-): Promise<void> {
+): Promise<OmpProtocolCapabilities> {
   const readyTimeoutMs = timeouts.readyTimeoutMs ?? OMP_READY_TIMEOUT_MS;
   const requestTimeoutMs = timeouts.requestTimeoutMs ?? JSONL_RPC_DEFAULT_TIMEOUT_MS;
   const ready = await waitForReady(transport, readyTimeoutMs);
-  if (!supportsJsonlRpcProtocolV2(ready)) return;
+  const capabilities = { supportsConditionalSteer: ready.supportsConditionalSteer === true };
+  if (!supportsJsonlRpcProtocolV2(ready)) return capabilities;
   const response = (await transport.request(
     { type: "negotiate_protocol", protocolVersion: 2 },
     requestTimeoutMs,
   )) as { protocolVersion?: unknown } | undefined;
   if (response?.protocolVersion !== 2) throw new Error("OMP did not accept RPC protocol v2");
   logger.debug({}, "Negotiated OMP RPC protocol v2 (chunked frame transport)");
+  return capabilities;
 }
 
 function waitForReady(
