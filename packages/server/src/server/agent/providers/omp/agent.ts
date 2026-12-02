@@ -6,7 +6,7 @@ import {
 } from "../message-content-stream.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
@@ -2660,20 +2660,66 @@ async function realpathOrSelf(target: string): Promise<string> {
 }
 
 /**
+ * Project settings files omp reads from its launch cwd (no parent walk): the native `.omp`
+ * files plus the project files of the claude, codex, cursor, gemini and opencode providers.
+ */
+const OMP_PROJECT_SETTINGS_FILES = [
+  ".omp/settings.json",
+  ".omp/config.yml",
+  ".claude/settings.json",
+  ".codex/config.toml",
+  ".cursor/settings.json",
+  ".gemini/settings.json",
+  "opencode.json",
+  "opencode.jsonc",
+  ".opencode/opencode.json",
+  ".opencode/opencode.jsonc",
+];
+
+/** Hashes the project settings omp would read in `folder`; a missing file hashes as `null`. */
+async function hashOmpProjectSettings(folder: string): Promise<string> {
+  const contents = await Promise.all(
+    OMP_PROJECT_SETTINGS_FILES.map((file) =>
+      readFile(path.join(folder, file), "utf8").catch(() => null),
+    ),
+  );
+  return createHash("sha256").update(JSON.stringify(contents)).digest("hex");
+}
+
+/**
  * Resolves the catalogue cache context for one launch: global, one repository, or one folder.
  * Paths are resolved through symlinks so one repository reached by two paths shares one key.
+ * The repository context also carries a hash of the folder's project settings files, which may
+ * be untracked, so worktrees share a key only while their project settings match.
+ * A folder that cannot be resolved, or a relative launch command (resolved against the cwd),
+ * keys by folder alone.
  *
- * Known limit: omp settings can scope `enabledModels`/`disabledProviders` to a path, but the
- * key is per repository, so such a path-scoped filter is ignored and every folder of the
- * repository gets the catalogue of whichever folder probed first.
+ * Known limits: omp settings can scope `enabledModels`/`disabledProviders` to a path inside one
+ * settings file; the key ignores that scope, so folders of one repository with identical
+ * settings files get the catalogue of whichever folder probed first. A bare repository root
+ * keys by folder, so it does not share a probe with its linked worktrees (one extra probe).
  */
-async function resolveOmpCatalogContext(options: FetchCatalogOptions): Promise<string[]> {
+async function resolveOmpCatalogContext(
+  options: FetchCatalogOptions,
+  launchCommand: string | null,
+): Promise<string[]> {
   if (options.scope === "global") return ["global"];
-  const folder = await realpathOrSelf(path.resolve(options.cwd));
+  const requested = path.resolve(options.cwd);
+  const folder = await realpath(requested).catch(() => null);
+  if (folder === null) return ["folder", requested];
+  const relativeLaunch =
+    launchCommand !== null &&
+    !path.isAbsolute(launchCommand) &&
+    (launchCommand.includes("/") || launchCommand.includes(path.sep));
+  if (relativeLaunch) return ["folder", folder];
   try {
     const commonDir = await findGitCommonDir(folder);
     return commonDir
-      ? ["repository", await realpathOrSelf(path.resolve(commonDir))]
+      ? [
+          "repository",
+          await realpathOrSelf(path.resolve(commonDir)),
+          await hashOmpProjectSettings(folder),
+        ]
       : ["folder", folder];
   } catch {
     return ["folder", folder];
@@ -2997,9 +3043,10 @@ export class OmpAgentClient implements AgentClient {
   }
 
   /**
-   * Keys the catalogue by repository, not folder: OMP project settings come from tracked repo
-   * files, so every worktree and subfolder of one repository shares one catalogue probe.
-   * {@link OmpAgentClient.fetchCatalog} runs in the cwd of the first workspace bound to the key.
+   * Keys the catalogue by repository, not folder, so worktrees and subfolders of one repository
+   * whose project settings files match share one catalogue probe (see
+   * {@link resolveOmpCatalogContext}). {@link OmpAgentClient.fetchCatalog} runs in the cwd of the
+   * first workspace bound to the key.
    * Binary, launch args, provider env (profile) and provider options stay in the key.
    */
   async getCatalogCacheKey(options: FetchCatalogOptions): Promise<string> {
@@ -3009,8 +3056,10 @@ export class OmpAgentClient implements AgentClient {
     );
     let command: string;
     let args: string[];
+    let launchCommand: string | null = null;
     try {
       const launch = await this.resolveOmpLaunch();
+      launchCommand = launch.command;
       const availability = await checkProviderLaunchAvailable(launch, undefined, { probe: false });
       command = availability.resolvedPath
         ? path.resolve(availability.resolvedPath)
@@ -3020,7 +3069,7 @@ export class OmpAgentClient implements AgentClient {
       command = "unresolved:omp";
       args = [];
     }
-    const context = await resolveOmpCatalogContext(options);
+    const context = await resolveOmpCatalogContext(options, launchCommand);
     return createHash("sha256")
       .update(
         JSON.stringify([
