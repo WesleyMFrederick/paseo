@@ -157,6 +157,64 @@ describe("trailing marker", () => {
       ],
     });
   });
+
+  test("Given a person's prompt that is only a command-text attachment, When prepared, Then it is marked", () => {
+    // Given
+    const attachment = {
+      type: "text" as const,
+      mimeType: "text/plain" as const,
+      text: "/status now",
+    };
+    // When
+    const delivery = prepareAgentMessage([attachment], undefined, "human");
+    // Then
+    expect(delivery.messageId).toBe("human");
+    const [first] = delivery.prompt as Array<{ type: string; text?: string }>;
+    expect(first?.type).toBe("text");
+    expect(parseAgentMessages(String(first?.text))).toEqual([
+      { id: "human", source: null, text: "/status now" },
+    ]);
+  });
+
+  test("Given a typed slash command block first, When prepared, Then the prompt is unchanged", () => {
+    // Given
+    const prompt = [{ type: "text" as const, text: "/status" }];
+    // When
+    const delivery = prepareAgentMessage(prompt, undefined, "human");
+    // Then
+    expect(delivery).toEqual({ prompt, messageId: "human" });
+  });
+
+  test("Given an attachment that starts with a path, When prepared, Then the prompt is unchanged", () => {
+    // Given
+    const prompt = [
+      { type: "text" as const, mimeType: "text/plain" as const, text: "/tmp/build.log" },
+    ];
+    // When
+    const delivery = prepareAgentMessage(prompt, undefined, "human");
+    // Then
+    expect(delivery).toEqual({ prompt, messageId: "human" });
+  });
+
+  test("Given an image then a command-text attachment, When prepared, Then it is marked", () => {
+    // Given
+    const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+    const attachment = {
+      type: "text" as const,
+      mimeType: "text/plain" as const,
+      text: "/status",
+    };
+    // When
+    const delivery = prepareAgentMessage([image, attachment], undefined, "human");
+    // Then
+    expect(delivery).toEqual({
+      messageId: "human",
+      prompt: [
+        { type: "text", text: formatAgentMessage({ id: "human", source: null, text: "/status" }) },
+        image,
+      ],
+    });
+  });
 });
 
 describe("projection", () => {
