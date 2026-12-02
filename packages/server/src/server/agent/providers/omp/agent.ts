@@ -6,6 +6,7 @@ import {
 } from "../message-content-stream.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
@@ -2626,12 +2627,30 @@ async function findGitCommonDir(dir: string): Promise<string | null> {
   return parent === dir ? null : findGitCommonDir(parent);
 }
 
+async function realpathOrSelf(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return target;
+  }
+}
+
+/**
+ * Resolves the catalogue cache context for one launch: global, one repository, or one folder.
+ * Paths are resolved through symlinks so one repository reached by two paths shares one key.
+ *
+ * Known limit: omp settings can scope `enabledModels`/`disabledProviders` to a path, but the
+ * key is per repository, so such a path-scoped filter is ignored and every folder of the
+ * repository gets the catalogue of whichever folder probed first.
+ */
 async function resolveOmpCatalogContext(options: FetchCatalogOptions): Promise<string[]> {
   if (options.scope === "global") return ["global"];
-  const folder = path.resolve(options.cwd);
+  const folder = await realpathOrSelf(path.resolve(options.cwd));
   try {
     const commonDir = await findGitCommonDir(folder);
-    return commonDir ? ["repository", path.resolve(commonDir)] : ["folder", folder];
+    return commonDir
+      ? ["repository", await realpathOrSelf(path.resolve(commonDir))]
+      : ["folder", folder];
   } catch {
     return ["folder", folder];
   }

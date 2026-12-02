@@ -1,6 +1,6 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -2726,5 +2726,29 @@ describe("OMP catalogue cache key", () => {
 
     // Then
     expect(new Set(keys).size).toBe(5);
+  });
+
+  test("shares one catalogue when the repository is reached through a symlink", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const linkFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-link-"));
+    const symlinkToMain = path.join(linkFolder, "main-link");
+    const symlinkToRoot = path.join(linkFolder, "root-link");
+    await symlink(path.join(root, "main"), symlinkToMain, "dir");
+    await symlink(root, symlinkToRoot, "dir");
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, mainLinkKey, worktreeLinkKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(symlinkToMain),
+      keyFor(path.join(symlinkToRoot, "worktree")),
+    ]);
+
+    // Then
+    expect(mainLinkKey).toBe(mainKey);
+    expect(worktreeLinkKey).toBe(mainKey);
   });
 });
