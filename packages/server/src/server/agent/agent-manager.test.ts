@@ -1781,6 +1781,29 @@ test("Given a turn kept open only for background work, When the provider steer f
   }
 });
 
+test("Given an agent whose session is gone, When a guarded steer is sent, Then it throws AgentSteerNotAdmittedError", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-gone-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  await manager.closeAgent(agentId);
+  try {
+    // When
+    const steer = manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    await expect(steer).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof AgentSteerNotAdmittedError && error.cause instanceof Error,
+    );
+    expect(session.steerCount).toBe(0);
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("a steer the provider names without echoing it can be rewound to", async () => {
   // Claude takes a steered message into the running turn without echoing it back as a user
   // message, so the id it minted for the message reaches the manager only through the admission.

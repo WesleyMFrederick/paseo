@@ -5157,12 +5157,13 @@ export class AgentManager {
     prompt: AgentPromptInput,
     options?: AgentPromptSteerOptions,
   ): Promise<void> {
-    const agent = this.requireSessionAgent(agentId);
+    // The session lookup runs inside steerAgentRun's promise, so a session gone in a reload race
+    // also lands in the catch below and is handed back as not admitted.
     const result = await this.steerAgentRun(
       agentId,
       prompt,
       options,
-      () => Boolean(agent.session.isAwaitingBackgroundWork?.()),
+      () => this.isAwaitingBackgroundWork(agentId),
       { onlyWhileAwaitingBackgroundWork: true },
     ).catch((error: unknown): never => {
       this.logger.warn(
