@@ -130,7 +130,7 @@ function MermaidFenceHostImpl({
       ) : null}
       <div inert={!diagramVisible} style={boundaryStyle} {...diagramCopyAttributes}>
         <ZoomableViewport
-          accessibilityLabel={t("message.diagram.diagram")}
+          accessibilityLabel={diagramVisible ? t("message.diagram.diagram") : undefined}
           actions={actions}
           contentSize={diagramSize}
           style={viewportStyle}
