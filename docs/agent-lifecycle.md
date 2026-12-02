@@ -254,6 +254,20 @@ After 24 hours of following, the caller gets a final `finished` with the child's
 subscription ends. Remote children and providers without the probe report their first turn end as a
 settled `finished`.
 
+An interim notice is not sent back to an agent whose own finish notice started the turn that just
+ended. When two local agents each watch the other, each interim notice would start the other's
+turn, and its interim notice would start the first again, with nothing new said. So when the
+prompt that starts caller P's turn carries only local `finished` notices from child C, P's interim
+notice to C at the end of that turn is skipped. Anything else in that prompt, or any other input
+that enters the running turn (a person's prompt, an agent message, another agent's notice),
+cancels the skip. The delivery module announces each prompt's sources just before the provider
+gets it, and the turn's echo state is read from the child's own stream at its turn end, so a late
+dispatch acknowledgment cannot move the skip onto another turn. A message that waits in the queue
+until a later turn does not cancel it: that later turn reports on its own. P's watch keeps
+following, and its final `finished`, errors, permission requests and closes are never skipped. The
+state is in memory, so after a daemon restart one extra round can happen. Baseline and replay:
+[wake-loop-baseline-and-design.md](features/20261202T170500-agent-notices-wake-loop/wake-loop-baseline-and-design.md).
+
 Permission requests are notification checkpoints, not the end of that subscription. The caller is notified again after a permission response when the child finishes, errors, or requests another permission.
 The permission notification includes the normalized request plus the child and request IDs, so the caller can inspect it and respond without fetching agent status.
 A watched child that closes before its finish event also notifies the caller so delegated work cannot disappear silently during archive or workspace teardown.

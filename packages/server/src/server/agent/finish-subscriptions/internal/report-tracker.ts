@@ -21,6 +21,17 @@ export interface ReportTracker {
   onActivity(event: FinishActivityEvent): void;
   /** True when the child already messaged its caller and started no further tool work since. */
   isReported(): boolean;
+  /**
+   * A prompt carrying only the caller's own `finished` notice is about to reach the child: if it
+   * starts the child's next turn, that turn is an echo. A turn already running is unchanged.
+   */
+  expectEchoTurn(): void;
+  /** Other input reached the child: neither the running nor the expected turn is an echo. */
+  cancelEcho(): void;
+  /** The expected echo prompt did not start a turn. A running echo turn stays one. */
+  clearExpectedEcho(): void;
+  /** True while the child runs a turn that only the caller's own `finished` notice started. */
+  isEcho(): boolean;
 }
 
 export function isSendAgentPromptTool(name: string): boolean {
@@ -53,6 +64,10 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
   let awaitingSendTool = false;
   const activeToolCalls = new Set<string>();
   const activeSendCalls = new Set<string>();
+  // Echo turns: a turn started only by the caller's own finished notice. Unlike `reported`, every
+  // turn_started decides it, the watch's first turn included.
+  let echoPending = false;
+  let echo = false;
 
   return {
     markReported() {
@@ -63,9 +78,12 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
     onActivity(event) {
       if (event.type === "turn_completed") {
         turnEnded = true;
+        echo = false;
         return;
       }
       if (event.type === "turn_started") {
+        echo = echoPending;
+        echoPending = false;
         if (!turnEnded) return;
         turnEnded = false;
         reported = false;
@@ -94,6 +112,19 @@ export function createReportTracker(options: { remote: boolean }): ReportTracker
     },
     isReported() {
       return reported && !workedAfterReport;
+    },
+    expectEchoTurn() {
+      echoPending = true;
+    },
+    cancelEcho() {
+      echo = false;
+      echoPending = false;
+    },
+    clearExpectedEcho() {
+      echoPending = false;
+    },
+    isEcho() {
+      return echo;
     },
   };
 }

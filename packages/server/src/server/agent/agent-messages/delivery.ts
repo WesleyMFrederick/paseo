@@ -224,6 +224,19 @@ export interface AgentMessageDelivery {
       source: AgentPromptSource | null;
     }) => void,
   ): () => void;
+  /**
+   * One provider prompt is about to be handed to the recipient. Called synchronously before the
+   * provider gets it, with the source of every message it carries in prompt order; `null` stands
+   * for a direct prompt without a source. `disposition` settles with how the provider took the
+   * prompt and rejects when it did not take it. A listener error is reported, never thrown.
+   */
+  onDispatching(
+    listener: (dispatch: {
+      recipientId: string;
+      sources: readonly (AgentPromptSource | null)[];
+      disposition: Promise<PromptDispatchDisposition>;
+    }) => void,
+  ): () => void;
   /** A message left the queue without being delivered. */
   onWithdrawn(
     listener: (message: { recipientId: string; id: string }) => void | Promise<void>,
@@ -344,6 +357,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const writes = new Set<Promise<void>>();
   const changeListeners = new Set<(recipientId: string) => void>();
   const enqueuedListeners = new Set<Parameters<AgentMessageDelivery["onEnqueued"]>[0]>();
+  const dispatchingListeners = new Set<Parameters<AgentMessageDelivery["onDispatching"]>[0]>();
   const withdrawnListeners = new Set<Parameters<AgentMessageDelivery["onWithdrawn"]>[0]>();
   let closed = false;
   let closing: Promise<void> | undefined;
@@ -371,6 +385,31 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       } catch (error) {
         report(error, recipientId, [id]);
       }
+  }
+
+  /** Announces one prompt to the dispatching listeners, then sends it. */
+  function announceDispatching<Result>(
+    recipientId: string,
+    sources: readonly (AgentPromptSource | null)[],
+    messageIds: readonly string[],
+    send: () => Promise<Result>,
+    dispositionOf: (result: Result) => PromptDispatchDisposition,
+  ): Promise<Result> {
+    let settleDisposition!: (disposition: Promise<PromptDispatchDisposition>) => void;
+    // Executor form: the server's ES2023 lib has no Promise.withResolvers types.
+    const disposition = new Promise<PromptDispatchDisposition>((resolve) => {
+      settleDisposition = resolve;
+    });
+    disposition.catch(() => undefined);
+    for (const listener of dispatchingListeners)
+      try {
+        listener({ recipientId, sources, disposition });
+      } catch (error) {
+        report(error, recipientId, messageIds);
+      }
+    const sent = (async () => await send())();
+    settleDisposition(sent.then(dispositionOf));
+    return sent;
   }
 
   async function announceWithdrawn(recipientId: string, id: string): Promise<void> {
@@ -596,7 +635,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       let disposition: PromptDispatchDisposition;
       try {
         for (const message of messages) message.beforeDispatch?.();
-        disposition = await dependencies.dispatch(request);
+        disposition = await announceDispatching(
+          recipientId,
+          messages.map((message) => message.source),
+          request.messageIds,
+          () => dependencies.dispatch(request),
+          (taken) => taken,
+        );
       } catch (error) {
         // A Stop reached the recipient before the provider admitted the prompt.
         if (stopped()) return handBack(recipientId, messages);
@@ -651,6 +696,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         const accepted = await tryRunOutOfBand(request, () => {
           if (!request.admit()) throw new Error("Queued agent message was withdrawn");
           message.beforeDispatch?.();
+          void announceDispatching(
+            recipientId,
+            [message.source],
+            [message.id],
+            () => Promise.resolve("out_of_band" as const),
+            (taken) => taken,
+          );
         });
         if (accepted) await complete(recipientId, [message], "out_of_band");
         else {
@@ -1109,7 +1161,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             riders = messagesOf(dispatching);
             for (const message of riders) message.state = "claimed";
             for (const message of riders) message.beforeDispatch?.();
-            result = await send(join(dispatching, direct));
+            result = await announceDispatching(
+              recipientId,
+              [...riders.map((message) => message.source), direct.source ?? null],
+              [...idsOf(riders), ...(direct.messageId ? [direct.messageId] : [])],
+              () => send(join(dispatching, direct)),
+              (sent) => sent.disposition,
+            );
           } catch (error) {
             await handBack(recipientId, riders);
             reject(error);
@@ -1193,6 +1251,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     onEnqueued(listener) {
       enqueuedListeners.add(listener);
       return () => enqueuedListeners.delete(listener);
+    },
+    onDispatching(listener) {
+      dispatchingListeners.add(listener);
+      return () => dispatchingListeners.delete(listener);
     },
     onWithdrawn(listener) {
       withdrawnListeners.add(listener);

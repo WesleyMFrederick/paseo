@@ -1613,6 +1613,67 @@ test("a person's prompt carries the queued messages ahead of it in the same prom
   await recipient.delivery.close();
 });
 
+test("Given two queued messages from different senders, When they reach the recipient in one prompt, Then one dispatching event names both senders before the provider gets the prompt", async () => {
+  // Given
+  const recipient = createRecipient();
+  const dispatching: Array<{
+    recipientId: string;
+    sources: readonly unknown[];
+    receivedBefore: number;
+    disposition: Promise<unknown>;
+  }> = [];
+  recipient.delivery.onDispatching(({ recipientId, sources, disposition }) => {
+    dispatching.push({
+      recipientId,
+      sources,
+      receivedBefore: recipient.received.length,
+      disposition,
+    });
+  });
+  recipient.send("queue", "report", "worker");
+  await recipient.delivery.enqueue({
+    recipientId: "recipient",
+    messageId: "finish",
+    text: "Reviewer finished",
+    source: { kind: "agent-notification", agentId: "reviewer", event: "finished" },
+  });
+  await recipient.tick();
+  // When
+  await recipient.endTurn();
+  // Then
+  expect(recipient.sent.map((dispatch) => dispatch.ids)).toEqual([["report", "finish"]]);
+  expect(dispatching).toHaveLength(1);
+  expect(dispatching[0]).toMatchObject({
+    recipientId: "recipient",
+    sources: [
+      { kind: "agent-message", agentId: "worker" },
+      { kind: "agent-notification", agentId: "reviewer", event: "finished" },
+    ],
+    receivedBefore: 0,
+  });
+  await expect(dispatching[0]!.disposition).resolves.toBe("turn_started");
+  await recipient.delivery.close();
+});
+
+test("Given a queued message, When a person's prompt carries it, Then one dispatching event names the queued sender and the person before the prompt is sent", async () => {
+  // Given
+  const recipient = createRecipient();
+  const dispatching: Array<{ sources: readonly unknown[]; receivedBefore: number }> = [];
+  recipient.delivery.onDispatching(({ sources }) => {
+    dispatching.push({ sources, receivedBefore: recipient.received.length });
+  });
+  recipient.send("queue", "go-ahead");
+  await recipient.tick();
+  // When
+  const { ids } = await recipient.person("pause it", "person-1");
+  // Then
+  expect(ids).toEqual(["go-ahead", "person-1"]);
+  expect(dispatching).toEqual([
+    { sources: [{ kind: "agent-message", agentId: "sender" }, null], receivedBefore: 0 },
+  ]);
+  await recipient.delivery.close();
+});
+
 test("a person's prompt is untouched when nothing is queued, and a command travels alone", async () => {
   const recipient = createRecipient();
   expect((await recipient.person("hello", "person-1")).prompt).toBe("hello");

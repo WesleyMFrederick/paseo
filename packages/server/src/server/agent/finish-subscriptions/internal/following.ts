@@ -125,7 +125,9 @@ export function createFollowing(options: Options) {
         return reported ? { done: true } : { notice: { reason, result: outcome }, done: true };
       if (!since) await follow();
       // Work that changed, or a turn that already reported via send_agent_prompt, needs no notice.
-      if (outcome.workChanged || reported) return KEEP_WATCHING;
+      // Neither does a turn the caller's own notice started: it would wake the caller to wake this
+      // child again. The final notice still goes when the child settles.
+      if (outcome.workChanged || reported || outcome.echoOfCaller) return KEEP_WATCHING;
       return { notice: { reason, result: outcome, pendingWork }, done: false };
     },
   };

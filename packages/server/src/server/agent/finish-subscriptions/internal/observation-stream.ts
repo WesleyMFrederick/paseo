@@ -5,7 +5,7 @@ import type { FinishSubscription, FinishObservationSession } from "../index.js";
 import { createObservationBuffer } from "./observation-buffer.js";
 import type { ReportTracker } from "./report-tracker.js";
 
-type ObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported">;
+type ObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported" | "isEcho">;
 
 interface ObservationScope {
   use<T>(
@@ -49,6 +49,8 @@ function terminalOutcome(
   const cleanCompletion = snapshot.status === "idle" && event?.type === "turn_completed";
   const reportedToCaller =
     reportTracker && cleanCompletion ? reportTracker.isReported() : undefined;
+  // Captured before the turn end is recorded, which resets the echo mark for the next turn.
+  const echoOfCaller = reportTracker && cleanCompletion ? reportTracker.isEcho() : undefined;
   if (cleanCompletion) reportTracker?.onActivity({ type: "turn_completed" });
   return {
     status: snapshot.status === "error" ? ("error" as const) : ("idle" as const),
@@ -57,6 +59,7 @@ function terminalOutcome(
     error: snapshot.lastError ?? null,
     ...(event?.type === "turn_canceled" ? { reason: "was canceled" as const } : {}),
     ...(reportedToCaller !== undefined ? { reportedToCaller } : {}),
+    ...(echoOfCaller ? { echoOfCaller } : {}),
   };
 }
 function observeState(
