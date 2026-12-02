@@ -177,6 +177,27 @@ await client.close();
 
 `ask` 会在 Paseo 中变成一个权限请求，请求待处理期间 `waitForFinish()` 返回 `permission`。无人值守的运行请使用 `allow` 和 `deny`。如何响应待处理的请求，请参见[事件](/docs/sdk/events)。
 
+## OMP {#omp}
+
+`agent` 指定一个 OMP 任务智能体定义。该定义由 OMP 管理，Paseo 只发送名称。智能体决定角色（指令、工具、默认值）；模型仍由 Paseo 的模型选择单独决定。名称未知或已禁用时，会在会话启动前失败。
+
+```ts
+await client.agents.create({
+  config: {
+    provider: "omp/gpt-5.4",
+    options: { agent: "scout" },
+  },
+  cwd: "/repo",
+  prompt: "Map the auth flow",
+});
+```
+
+在命令行中，传入 `--agent`：
+
+```bash
+paseo run --provider omp --model gpt-5.4 --agent scout "Map the auth flow"
+```
+
 ## 模式与选项 {#modes-and-options}
 
 `modeId` 从 Provider 公布的列表中选择一个 Paseo 模式，daemon 会在应用中显示这个列表，并通过 [Provider 发现](/docs/sdk/providers)报告它。`options` 是 Provider 自己的配置。两者是独立的控制项，可以同时设置：
