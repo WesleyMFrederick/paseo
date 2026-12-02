@@ -194,6 +194,7 @@ interface OmpPersistenceMetadata {
   thinkingOptionId?: string;
   modeId?: string;
   systemPrompt?: string;
+  agent?: string;
   bridgedTools: Map<string, OmpBridgedToolIdentity>;
 }
 
@@ -439,6 +440,9 @@ function parsePersistenceMetadata(metadata: AgentMetadata | undefined): OmpPersi
       : {}),
     ...(typeof metadata.modeId === "string" ? { modeId: metadata.modeId } : {}),
     ...(typeof metadata.systemPrompt === "string" ? { systemPrompt: metadata.systemPrompt } : {}),
+    ...(typeof metadata.agent === "string" && metadata.agent.trim()
+      ? { agent: metadata.agent }
+      : {}),
   };
 }
 
@@ -452,6 +456,10 @@ function buildResumeConfig(
   const model = overrideConfig.model ?? metadata.model;
   const thinkingOptionId = overrideConfig.thinkingOptionId ?? metadata.thinkingOptionId;
   const modeId = overrideConfig.modeId ?? metadata.modeId;
+  const providerOptions =
+    resolveOmpProviderOptions(overrideConfig.providerOptions).agent === undefined && metadata.agent
+      ? { ...overrideConfig.providerOptions, agent: metadata.agent }
+      : overrideConfig.providerOptions;
   return {
     cwd,
     model,
@@ -465,6 +473,7 @@ function buildResumeConfig(
       thinkingOptionId,
       modeId,
       systemPrompt: overrideConfig.systemPrompt ?? metadata.systemPrompt,
+      ...(providerOptions ? { providerOptions } : {}),
     },
   };
 }
@@ -1234,6 +1243,7 @@ export class OmpAgentSession implements AgentSession {
   }
 
   describePersistence(): AgentPersistenceHandle | null {
+    const agent = resolveOmpProviderOptions(this.config.providerOptions).agent;
     return {
       provider: this.provider,
       sessionId: this.state.sessionId,
@@ -1246,6 +1256,7 @@ export class OmpAgentSession implements AgentSession {
         ...(this.config.model ? { model: this.config.model } : {}),
         ...(this.config.thinkingOptionId ? { thinkingOptionId: this.config.thinkingOptionId } : {}),
         ...(this.currentModeId ? { modeId: this.currentModeId } : {}),
+        ...(agent ? { agent } : {}),
       },
     };
   }
