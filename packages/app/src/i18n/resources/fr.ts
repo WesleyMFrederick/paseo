@@ -380,6 +380,8 @@ export const fr: TranslationResources = {
       fullscreen: "Plein écran",
       viewSource: "Afficher la source",
       viewDiagram: "Afficher le diagramme",
+      renderFailed: "Impossible de dessiner le diagramme",
+      renderFailedAtLine: "Impossible de dessiner le diagramme (ligne {{line}})",
     },
     actions: {
       copyQuote: "Copier la citation",

@@ -14,7 +14,8 @@ import type { MarkdownFenceRendererProps } from "./types";
 import { MermaidFullscreenViewer } from "./fullscreen-viewer.web";
 import { MermaidIframeRuntime, type MermaidRenderedMessage } from "./iframe-runtime.web";
 import { useMermaidRenderModel } from "./use-render-model";
-import { getDiagramBoxStyle } from "./presentation";
+import { DiagramFailureNote } from "./failure-note";
+import { getDiagramBoxStyle, splitFenceMargins } from "./presentation";
 
 interface MermaidFenceHostImplProps extends MarkdownFenceRendererProps {
   colorScheme?: "light" | "dark";
@@ -28,7 +29,7 @@ function MermaidFenceHostImpl({
   colorScheme = "dark",
 }: MermaidFenceHostImplProps) {
   const { t } = useTranslation();
-  const { state, request, rendered, renderFailed } = useMermaidRenderModel({
+  const { state, request, failure, rendered, renderFailed } = useMermaidRenderModel({
     source: code,
     phase,
     colorScheme,
@@ -84,6 +85,7 @@ function MermaidFenceHostImpl({
     () => (visible ? { width: visible.width, height: visible.height } : MEASURING_SIZE),
     [visible],
   );
+  const sourceView = useMemo(() => splitFenceMargins(textStyle), [textStyle]);
   const sourceVisible = !diagramVisible;
   // A visible diagram stands in for its fence, so copying the surrounding block takes
   // the source from here: the revision on screen, which lags `code` while a streamed
@@ -100,13 +102,14 @@ function MermaidFenceHostImpl({
   return (
     <>
       {sourceVisible ? (
-        <View style={sourceContainerStyle}>
+        <View style={[sourceView.margins, sourceContainerStyle]}>
           <HighlightedCodeBlock
             code={code}
             language="mermaid"
             inheritedStyles={inheritedStyles}
-            textStyle={textStyle}
+            textStyle={sourceView.text}
           />
+          {failure ? <DiagramFailureNote failure={failure} /> : null}
           {showSource && canShowDiagram ? (
             <Pressable
               accessibilityLabel={t("message.diagram.viewDiagram")}
@@ -127,7 +130,7 @@ function MermaidFenceHostImpl({
       ) : null}
       <div inert={!diagramVisible} style={boundaryStyle} {...diagramCopyAttributes}>
         <ZoomableViewport
-          accessibilityLabel={t("message.diagram.diagram")}
+          accessibilityLabel={diagramVisible ? t("message.diagram.diagram") : undefined}
           actions={actions}
           contentSize={diagramSize}
           style={viewportStyle}

@@ -22,6 +22,9 @@ export const OmpProviderOptionsSchema = z
     smolModel: z.string().min(1).optional(),
     slowModel: z.string().min(1).optional(),
     planModel: z.string().min(1).optional(),
+    // OMP owns the task-agent definitions. Paseo sends only the name (`--agent`); OMP resolves
+    // the role, tool limits, and defaults. Kept separate from the model selection.
+    agent: z.string().trim().min(1).optional(),
   })
   .strict();
 
@@ -133,6 +136,7 @@ export function formatOmpVersionSupport(versionOutput: string): string {
 export function resolveOmpProviderOptions(providerOptions: unknown): {
   runtimeOptions: OmpRuntimeOptions;
   modelRoles: OmpModelRoles;
+  agent?: string;
 } {
   const options = OmpProviderOptionsSchema.parse(providerOptions ?? {});
   const configuredRpcTimeoutMs = options.rpcTimeoutMs;
@@ -147,6 +151,7 @@ export function resolveOmpProviderOptions(providerOptions: unknown): {
       ...(options.slowModel ? { slowModel: options.slowModel } : {}),
       ...(options.planModel ? { planModel: options.planModel } : {}),
     },
+    ...(options.agent ? { agent: options.agent } : {}),
   };
 }
 

@@ -375,6 +375,8 @@ export const zhCN: TranslationResources = {
       fullscreen: "全屏",
       viewSource: "查看源码",
       viewDiagram: "查看图表",
+      renderFailed: "无法绘制图表",
+      renderFailedAtLine: "无法绘制图表（第 {{line}} 行）",
     },
     actions: {
       copyQuote: "复制引用",

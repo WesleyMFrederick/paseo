@@ -376,6 +376,8 @@ export const ko: TranslationResources = {
       fullscreen: "전체 화면",
       viewSource: "소스 보기",
       viewDiagram: "다이어그램 보기",
+      renderFailed: "다이어그램을 그릴 수 없습니다",
+      renderFailedAtLine: "다이어그램을 그릴 수 없습니다 ({{line}}번째 줄)",
     },
     actions: {
       copyQuote: "인용문 복사",

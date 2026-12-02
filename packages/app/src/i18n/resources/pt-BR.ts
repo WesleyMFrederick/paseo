@@ -379,6 +379,8 @@ export const ptBR: TranslationResources = {
       fullscreen: "Tela cheia",
       viewSource: "Ver fonte",
       viewDiagram: "Ver diagrama",
+      renderFailed: "Não foi possível desenhar o diagrama",
+      renderFailedAtLine: "Não foi possível desenhar o diagrama (linha {{line}})",
     },
     actions: {
       copyQuote: "Copiar citação",

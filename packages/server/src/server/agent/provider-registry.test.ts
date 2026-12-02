@@ -699,6 +699,30 @@ test("built-in OMP override keeps the real OMP adapter enabled and launchable", 
   await session.close();
 });
 
+test("Given an OMP handle saved with agent scout and a configured default agent implementer, When resumed through the registry with no overrides, Then OMP launches with --agent scout", async () => {
+  // Given
+  const omp = new FakeOmp();
+  const registry = buildProviderRegistry(logger, {
+    ompRuntime: omp,
+    providerOverrides: { omp: { options: { agent: "implementer" } } },
+  });
+  const client = registry.omp.createClient(logger);
+
+  // When
+  const session = await client.resumeSession({
+    provider: "omp",
+    sessionId: "omp-session-1",
+    nativeHandle: "/tmp/omp-session.jsonl",
+    metadata: { cwd: "/tmp/registry-resume", agent: "scout" },
+  });
+
+  // Then
+  const argv = omp.recordedLaunches[0]?.argv ?? [];
+  expect(argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+  expect(argv).not.toContain("implementer");
+  await session.close();
+});
+
 test("new provider extending acp uses GenericACPAgentClient", () => {
   const registry = buildProviderRegistry(logger, {
     providerOverrides: {

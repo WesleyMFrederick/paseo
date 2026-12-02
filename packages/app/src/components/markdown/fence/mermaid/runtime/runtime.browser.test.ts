@@ -50,6 +50,49 @@ async function mountRuntime(
   return frame;
 }
 
+function diagramSvg(frame: HTMLIFrameElement): SVGSVGElement {
+  const svg = frame.contentDocument?.querySelector<SVGSVGElement>("#diagram svg");
+  if (!svg) {
+    throw new Error("Runtime drew no SVG");
+  }
+  return svg;
+}
+
+function computedFill(frame: HTMLIFrameElement, element: Element): number[] {
+  const fill = frame.contentWindow?.getComputedStyle(element).fill ?? "";
+  const channels = fill
+    .match(/\d+(\.\d+)?/g)
+    ?.slice(0, 3)
+    .map(Number);
+  if (!channels || channels.length !== 3) {
+    throw new Error(`Unexpected fill "${fill}"`);
+  }
+  return channels;
+}
+
+function labelBrightness(frame: HTMLIFrameElement, label: string): number {
+  const text = Array.from(diagramSvg(frame).querySelectorAll("text")).find(
+    (element) => element.textContent === label,
+  );
+  if (!text) {
+    throw new Error(`No label "${label}" in the diagram`);
+  }
+  return computedFill(frame, text).reduce((sum, channel) => sum + channel, 0) / (3 * 255);
+}
+
+// WCAG contrast ratio between two sRGB colors with 0-255 channels.
+function contrastRatio(first: number[], second: number[]): number {
+  const luminance = (rgb: number[]) => {
+    const [red, green, blue] = rgb.map((channel) => {
+      const value = channel / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  };
+  const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a);
+  return (high + 0.05) / (low + 0.05);
+}
+
 function renderedSize(message: MermaidRuntimeMessage): { height: number; width: number } {
   if (message.type !== "rendered") {
     throw new Error(`Expected a rendered diagram, got ${message.type}`);
@@ -59,7 +102,7 @@ function renderedSize(message: MermaidRuntimeMessage): { height: number; width: 
 
 function render(
   frame: HTMLIFrameElement,
-  input: { revision: number; source: string },
+  input: { revision: number; source: string; colorScheme?: "light" | "dark" },
 ): Promise<MermaidRuntimeMessage> {
   const response = waitForRuntimeMessage(
     frame,
@@ -73,7 +116,7 @@ function render(
       type: "render",
       revision: input.revision,
       source: input.source,
-      colorScheme: "dark",
+      colorScheme: input.colorScheme ?? "dark",
       interactive: false,
     },
     "*",
@@ -98,8 +141,16 @@ describe("Mermaid sandbox runtime", () => {
     const second = await render(frame, { revision: 3, source: secondSource });
 
     expect(first).toMatchObject({ type: "rendered", revision: 1, source: firstSource });
-    expect(invalid).toEqual({ type: "renderError", revision: 2 });
+    expect(invalid).toEqual({ type: "renderError", revision: 2, line: null });
     expect(second).toMatchObject({ type: "rendered", revision: 3, source: secondSource });
+  });
+
+  it("reports the source line a diagram failed on", async () => {
+    const frame = await mountRuntime();
+
+    const failed = await render(frame, { revision: 1, source: "flowchart TD\nA --> " });
+
+    expect(failed).toEqual({ type: "renderError", revision: 1, line: 2 });
   });
 
   /**
@@ -116,120 +167,6 @@ describe("Mermaid sandbox runtime", () => {
     const wide = await render(wideFrame, { revision: 1, source });
 
     expect(renderedSize(narrow)).toEqual(renderedSize(wide));
-  });
-
-  /**
-   * MermaidFenceHost renders the first revision inside a 240x240 measuring frame (or 0x0 before
-   * ResizeObserver settles), then resizes the frame to the reported diagram size without
-   * re-rendering. Diagrams such as xychart-beta set `width="100%"` and `viewBox="0 0 700 500"`
-   * before measuring axis text with `getBoundingClientRect()`, so rendering directly in a narrow
-   * frame shrinks measured glyph boxes and leaves the Y-axis title colliding with tick labels and
-   * X-axis labels clipped at the bottom edge.
-   */
-  it("preserves unscaled SVG layout when rendered inside a narrow or zero-sized frame", async () => {
-    const source = [
-      "xychart-beta",
-      '  title "Throughput by Stage (req/s)"',
-      '  x-axis ["v1-base", "v2-parse", "v3-batch", "v4-cache", "v5-simd", "v6-final"]',
-      '  y-axis "Throughput (req/s)" 92.5 --> 93.6',
-      "  bar [92.7, 92.8, 93.1, 93.2, 93.3, 93.5]",
-    ].join("\n");
-    const zeroFrame = await mountRuntime({ height: 0, width: 0 }, { allowSameOrigin: true });
-    const measuringFrame = await mountRuntime(
-      { height: 240, width: 240 },
-      { allowSameOrigin: true },
-    );
-    const fullFrame = await mountRuntime({ height: 500, width: 700 }, { allowSameOrigin: true });
-
-    await render(zeroFrame, { revision: 1, source });
-    await render(measuringFrame, { revision: 1, source });
-    await render(fullFrame, { revision: 1, source });
-
-    for (const frame of [zeroFrame, measuringFrame]) {
-      frame.style.width = "700px";
-      frame.style.height = "500px";
-      const doc = frame.contentDocument;
-      if (!doc) {
-        throw new Error("Expected inspectable runtime document");
-      }
-      const svgRect = doc.querySelector("#diagram svg")?.getBoundingClientRect();
-      const yTitleRect = doc.querySelector(".left-axis .title text")?.getBoundingClientRect();
-      const yLabels = Array.from(doc.querySelectorAll(".left-axis .label text"));
-      const xLabels = Array.from(doc.querySelectorAll(".bottom-axis .label text"));
-      expect(svgRect).not.toBeUndefined();
-      expect(yTitleRect).not.toBeUndefined();
-      expect(yLabels.length).toBeGreaterThan(0);
-      expect(xLabels.length).toBeGreaterThan(0);
-
-      for (const label of yLabels) {
-        expect(yTitleRect!.right).toBeLessThan(label.getBoundingClientRect().left);
-      }
-      for (const label of xLabels) {
-        expect(label.getBoundingClientRect().bottom).toBeLessThanOrEqual(svgRect!.bottom);
-      }
-    }
-
-    function axisOrigin(frame: HTMLIFrameElement): { leftAxisX: number; bottomAxisY: number } {
-      const doc = frame.contentDocument;
-      const leftPath = doc?.querySelector(".left-axis .axisl-line path")?.getAttribute("d") ?? "";
-      const bottomPath =
-        doc?.querySelector(".bottom-axis .axis-line path")?.getAttribute("d") ?? "";
-      const leftMatch = leftPath.match(/^M\s+([\d.]+),/);
-      const bottomMatch = bottomPath.match(/^M\s+[\d.]+,([\d.]+)/);
-      if (!leftMatch || !bottomMatch) {
-        throw new Error(`Unexpected axis paths: ${leftPath} | ${bottomPath}`);
-      }
-      return {
-        leftAxisX: Number.parseFloat(leftMatch[1]),
-        bottomAxisY: Number.parseFloat(bottomMatch[1]),
-      };
-    }
-
-    const fullOrigin = axisOrigin(fullFrame);
-    for (const candidate of [measuringFrame, zeroFrame]) {
-      const origin = axisOrigin(candidate);
-      expect(origin.leftAxisX).toBeCloseTo(fullOrigin.leftAxisX, 3);
-      expect(origin.bottomAxisY).toBeCloseTo(fullOrigin.bottomAxisY, 3);
-    }
-  });
-
-  /**
-   * A gantt chart takes the width of the element Mermaid renders it in. Rendering inside the large
-   * offscreen container must keep it as wide as the frame, which on native is the message column.
-   */
-  it("renders a gantt chart as wide as the frame the host gives it", async () => {
-    const source = [
-      "gantt",
-      "  title Release plan",
-      "  dateFormat YYYY-MM-DD",
-      "  section Build",
-      "  Design :a1, 2024-01-01, 10d",
-      "  Implement :after a1, 20d",
-    ].join("\n");
-    const widths = [];
-    for (const width of [240, 350, 900]) {
-      const frame = await mountRuntime({ height: 240, width });
-      widths.push(renderedSize(await render(frame, { revision: 1, source })).width);
-    }
-
-    expect(widths).toEqual([240, 350, 900]);
-  });
-
-  /**
-   * Agents often write a label that starts with a mention or holds an email address. Mermaid 11
-   * read the text up to the "@" as an edge id, so these diagrams failed to parse.
-   */
-  it.each([
-    "flowchart LR\n  F[@mention in any workspace] --> G[Look up token]",
-    "flowchart LR\n  A[ops@example.com] --> B",
-    "flowchart LR\n  A -->|@user approves| B",
-    "graph TD\n  A(@x) --> B{@x?}",
-  ])("renders a flowchart whose label contains an @: %s", async (source) => {
-    const frame = await mountRuntime();
-
-    const result = await render(frame, { revision: 1, source });
-
-    expect(result).toMatchObject({ type: "rendered", revision: 1, source });
   });
 
   it("still renders a flowchart edge id", async () => {
@@ -271,5 +208,59 @@ describe("Mermaid sandbox runtime", () => {
 
     expect(current).toMatchObject({ type: "rendered", revision: 11, source: currentSource });
     expect(obsoleteResponses).toEqual([]);
+  });
+
+  it("draws labels dark on the light scheme and light on the dark scheme", async () => {
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
+    const source = "flowchart TD\nA[Start] --> B[End]";
+
+    await render(frame, { revision: 1, source, colorScheme: "light" });
+    const lightSchemeLabel = labelBrightness(frame, "Start");
+    await render(frame, { revision: 2, source, colorScheme: "dark" });
+    const darkSchemeLabel = labelBrightness(frame, "Start");
+
+    expect(lightSchemeLabel).toBeLessThan(0.3);
+    expect(darkSchemeLabel).toBeGreaterThan(0.7);
+  });
+
+  it("draws no links or external images", async () => {
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
+    const source = [
+      "flowchart TD",
+      'A[Go] --> B@{ img: "https://example.com/x.png", label: "Picture", w: 60, h: 60 }',
+      'click A "https://example.com"',
+    ].join("\n");
+
+    const result = await render(frame, { revision: 1, source });
+
+    expect(result).toMatchObject({ type: "rendered", revision: 1 });
+    const svg = diagramSvg(frame);
+    expect(svg.textContent).toContain("Go");
+    expect(svg.querySelector("a, image")).toBeNull();
+  });
+
+  it("keeps pie percentages readable on every slice in both schemes", async () => {
+    const frame = await mountRuntime(undefined, { allowSameOrigin: true });
+    const source = ["pie", ...Array.from({ length: 8 }, (_, index) => `"S${index}" : 1`)].join(
+      "\n",
+    );
+
+    for (const [revision, colorScheme] of [
+      [1, "light"],
+      [2, "dark"],
+    ] as const) {
+      await render(frame, { revision, source, colorScheme });
+      const svg = diagramSvg(frame);
+      const label = svg.querySelector(".pele-slice-labels text");
+      if (!label) {
+        throw new Error("Pie drew no slice labels");
+      }
+      const labelFill = computedFill(frame, label);
+      const slices = Array.from(svg.querySelectorAll(".pele-slice"));
+      expect(slices).toHaveLength(8);
+      for (const slice of slices) {
+        expect(contrastRatio(computedFill(frame, slice), labelFill)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 });

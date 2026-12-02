@@ -595,7 +595,11 @@ function wrapClientProvider(
             providerOptions: withDefaults(overrides?.providerOptions),
           },
           launchContext,
-          { ...options, configuredModelIds },
+          {
+            ...options,
+            configuredModelIds,
+            callerProviderOptions: overrides?.providerOptions ?? {},
+          },
         ),
       ),
     fetchCatalog: async (options, context) => {

@@ -961,8 +961,9 @@ function createToolCatalog(
   const resolveCreateAgentConfig = (
     selectedProvider: string,
     rawSystemPrompt?: string,
+    requestedAgent?: string,
   ): Partial<AgentSessionConfig> | undefined => {
-    const inheritedConfig = resolveInheritedProviderConfig(selectedProvider);
+    const inheritedConfig = resolveCreateAgentProviderConfig(selectedProvider, requestedAgent);
     const systemPrompt = rawSystemPrompt?.trim();
     if (!inheritedConfig && !systemPrompt) {
       return undefined;
@@ -981,6 +982,20 @@ function createToolCatalog(
       return undefined;
     }
     return { providerOptions: callerAgent.config.providerOptions };
+  };
+
+  // `settings.agent` names a provider-owned task-agent definition. It must be
+  // merged with inherited options from the caller, not replace them, because it
+  // travels as a provider-native option.
+  const resolveCreateAgentProviderConfig = (
+    selectedProvider: string,
+    requestedAgent: string | undefined,
+  ): Pick<AgentSessionConfig, "providerOptions"> | undefined => {
+    const inherited = resolveInheritedProviderConfig(selectedProvider);
+    if (!requestedAgent) {
+      return inherited;
+    }
+    return { providerOptions: { ...inherited?.providerOptions, agent: requestedAgent } };
   };
 
   const resolveScopedCwd = (requestedCwd?: string, opts?: { required?: boolean }): string => {
@@ -1208,6 +1223,14 @@ function createToolCatalog(
     .object({
       modeId: z.string().optional().describe("Session mode to configure before the first run."),
       thinkingOptionId: z.string().optional().describe("Thinking option ID."),
+      agent: z
+        .string()
+        .trim()
+        .min(1, "settings.agent cannot be empty")
+        .optional()
+        .describe(
+          "OMP task-agent definition name, for example scout. Separate from the model choice.",
+        ),
       features: z
         .record(z.string(), z.unknown())
         .optional()
@@ -1761,6 +1784,7 @@ function createToolCatalog(
       const createConfig = resolveCreateAgentConfig(
         selectedProvider,
         parsedArgs.settings?.systemPrompt,
+        parsedArgs.settings?.agent,
       );
       const { snapshot, initialPromptStarted } = await createAgentCommand(
         {

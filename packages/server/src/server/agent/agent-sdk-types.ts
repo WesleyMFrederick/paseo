@@ -803,6 +803,14 @@ export interface AgentResumeSessionOptions {
   purpose?: AgentResumePurpose;
   /** See AgentCreateSessionOptions.configuredModelIds. */
   configuredModelIds?: readonly string[];
+  /**
+   * Provider options the caller set, before configured defaults were merged in.
+   * A provider uses it to rank values it saved in the handle above configured
+   * defaults while explicit caller values still win.
+   * Contract: the registry always sets it (`{}` when the caller set none); undefined means a
+   * direct call that did not go through the registry.
+   */
+  callerProviderOptions?: ProviderOptions;
 }
 
 /**

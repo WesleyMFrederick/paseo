@@ -197,6 +197,7 @@ interface OmpPersistenceMetadata {
   thinkingOptionId?: string;
   modeId?: string;
   systemPrompt?: string;
+  agent?: string;
   bridgedTools: Map<string, OmpBridgedToolIdentity>;
 }
 
@@ -442,19 +443,38 @@ function parsePersistenceMetadata(metadata: AgentMetadata | undefined): OmpPersi
       : {}),
     ...(typeof metadata.modeId === "string" ? { modeId: metadata.modeId } : {}),
     ...(typeof metadata.systemPrompt === "string" ? { systemPrompt: metadata.systemPrompt } : {}),
+    ...(typeof metadata.agent === "string" && metadata.agent.trim()
+      ? { agent: metadata.agent }
+      : {}),
   };
 }
 
+/**
+ * Agent precedence: a caller-chosen agent, then the agent saved in the handle, then a
+ * configured default. Without callerProviderOptions (a direct call, not through the
+ * registry), overrides.providerOptions stands in for the caller's options.
+ */
 function buildResumeConfig(
   metadata: OmpPersistenceMetadata,
   overrides: Partial<AgentSessionConfig> | undefined,
   provider: AgentProvider,
+  callerProviderOptions?: ProviderOptions,
 ): OmpResumeConfig {
   const overrideConfig = overrides ?? {};
   const cwd = overrideConfig.cwd ?? metadata.cwd ?? process.cwd();
   const model = overrideConfig.model ?? metadata.model;
   const thinkingOptionId = overrideConfig.thinkingOptionId ?? metadata.thinkingOptionId;
   const modeId = overrideConfig.modeId ?? metadata.modeId;
+  const callerAgent = resolveOmpProviderOptions(
+    callerProviderOptions ?? overrideConfig.providerOptions,
+  ).agent;
+  const agent =
+    callerAgent ??
+    metadata.agent ??
+    resolveOmpProviderOptions(overrideConfig.providerOptions).agent;
+  const providerOptions = agent
+    ? { ...overrideConfig.providerOptions, agent }
+    : overrideConfig.providerOptions;
   return {
     cwd,
     model,
@@ -468,6 +488,7 @@ function buildResumeConfig(
       thinkingOptionId,
       modeId,
       systemPrompt: overrideConfig.systemPrompt ?? metadata.systemPrompt,
+      ...(providerOptions ? { providerOptions } : {}),
     },
   };
 }
@@ -484,6 +505,7 @@ function buildResumeStartInput(input: {
     env: input.launchContext?.env,
     wrap: input.launchContext?.wrap,
     session: input.sessionFile,
+    agent: resolveOmpProviderOptions(input.resumeConfig.config.providerOptions).agent,
     thinkingOptionId: normalizeOmpThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
     ...(input.launchMode.modeId ? { modeId: input.launchMode.modeId } : {}),
     ...(input.launchMode.extraArgs ? { extraArgs: input.launchMode.extraArgs } : {}),
@@ -1236,6 +1258,7 @@ export class OmpAgentSession implements AgentSession {
   }
 
   describePersistence(): AgentPersistenceHandle | null {
+    const agent = resolveOmpProviderOptions(this.config.providerOptions).agent;
     return {
       provider: this.provider,
       sessionId: this.state.sessionId,
@@ -1248,6 +1271,7 @@ export class OmpAgentSession implements AgentSession {
         ...(this.config.model ? { model: this.config.model } : {}),
         ...(this.config.thinkingOptionId ? { thinkingOptionId: this.config.thinkingOptionId } : {}),
         ...(this.currentModeId ? { modeId: this.currentModeId } : {}),
+        ...(agent ? { agent } : {}),
       },
     };
   }
@@ -2737,6 +2761,7 @@ export class OmpAgentClient implements AgentClient {
       cwd: config.cwd,
       protocolMode: "rpc-ui",
       model: config.model,
+      agent: resolveOmpProviderOptions(config.providerOptions).agent,
       thinkingOptionId: normalizeOmpThinkingOption(config.thinkingOptionId) ?? undefined,
       noSession: config.internal === true,
       modeId: launchMode.modeId,
@@ -2798,7 +2823,12 @@ export class OmpAgentClient implements AgentClient {
     }
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
-    const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    const resumeConfig = buildResumeConfig(
+      persistenceMetadata,
+      overrides,
+      this.provider,
+      options?.callerProviderOptions,
+    );
 
     if (options?.purpose === "history") {
       return new OmpHistorySession(

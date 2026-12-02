@@ -374,6 +374,8 @@ export const en = {
       fullscreen: "Fullscreen",
       viewSource: "View source",
       viewDiagram: "View diagram",
+      renderFailed: "Unable to draw diagram",
+      renderFailedAtLine: "Unable to draw diagram (line {{line}})",
     },
     actions: {
       copyQuote: "Copy quote",

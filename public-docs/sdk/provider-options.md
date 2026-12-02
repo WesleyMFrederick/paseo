@@ -191,6 +191,27 @@ Every permission is `ask`, `allow`, or `deny`. Tools that take a target — `rea
 
 An `ask` resolves to a permission request in Paseo, and `waitForFinish()` returns `permission` while it is pending. Use `allow` and `deny` for unattended runs. See [Events](/docs/sdk/events) for reacting to a pending request.
 
+## OMP
+
+`agent` names an OMP task-agent definition. OMP owns the definition, so Paseo sends only the name. The agent picks the role (instructions, tools, defaults); Paseo's model selection still picks the model separately. An unknown or disabled name fails before the session starts.
+
+```ts
+await client.agents.create({
+  config: {
+    provider: "omp/gpt-5.4",
+    options: { agent: "scout" },
+  },
+  cwd: "/repo",
+  prompt: "Map the auth flow",
+});
+```
+
+From the command line, pass `--agent`:
+
+```bash
+paseo run --provider omp --model gpt-5.4 --agent scout "Map the auth flow"
+```
+
 ## Modes and options
 
 `modeId` picks a Paseo mode from the provider's published list, which the daemon shows in the app and reports through [provider discovery](/docs/sdk/providers). `options` is the provider's own configuration. They are separate controls and you can set both:

@@ -9,7 +9,8 @@ import type { PaseoToolCatalog } from "../../tools/types.js";
 import type { OmpAgentMessage } from "./rpc-types.js";
 import type { OmpNoTurnScheduler, OmpProviderIdleScheduler } from "./agent.js";
 import type { OmpUsagePollScheduler } from "./usage-poller.js";
-import { resolveOmpProviderOptions } from "./provider-config.js";
+import { validateProviderOptions } from "../../provider-options.js";
+import { OmpProviderOptionsSchema, resolveOmpProviderOptions } from "./provider-config.js";
 import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
 import { OmpAgentClient } from "./agent.js";
@@ -627,6 +628,181 @@ describe("OMP agent client and session", () => {
       "--thinking",
       "xhigh",
     ]);
+  });
+
+  test("launches with --agent when provider options select an agent", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask", providerOptions: { agent: "implementer" } });
+
+    expect(omp.launchConfiguration().argv).toEqual([
+      "omp",
+      "--mode",
+      "rpc-ui",
+      "--approval-mode",
+      "always-ask",
+      "--agent",
+      "implementer",
+    ]);
+  });
+
+  test("keeps the agent selection separate from the model selection", async () => {
+    const omp = new OmpHarness();
+    await omp.start({
+      modeId: "ask",
+      model: "anthropic/claude-opus-5",
+      providerOptions: { agent: "implementer" },
+    });
+
+    expect(omp.launchConfiguration().argv).toEqual([
+      "omp",
+      "--mode",
+      "rpc-ui",
+      "--approval-mode",
+      "always-ask",
+      "--model",
+      "anthropic/claude-opus-5",
+      "--agent",
+      "implementer",
+    ]);
+  });
+
+  test("omits --agent when provider options select no agent", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask", model: "anthropic/claude-opus-5" });
+
+    expect(omp.launchConfiguration().argv).not.toContain("--agent");
+  });
+
+  test("resumes with the stored agent selection", async () => {
+    const omp = new OmpHarness();
+    await omp.resume(
+      {
+        user: { id: "user-history", text: "continue the audit" },
+        assistant: { id: "assistant-history", text: "audit context restored" },
+      },
+      { modeId: "ask", providerOptions: { agent: "implementer" } },
+    );
+
+    expect(omp.launchConfiguration().argv).toEqual(
+      expect.arrayContaining(["--agent", "implementer"]),
+    );
+  });
+
+  test("Given a handle whose metadata names agent scout, When resumed with no overrides, Then OMP launches with --agent scout and persistence keeps the agent", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession({
+      provider: "omp",
+      sessionId: "omp-session-1",
+      nativeHandle: "/tmp/omp-session.jsonl",
+      metadata: { cwd: "/workspace/project", agent: "scout" },
+    });
+    onTestFinished(() => session.close());
+
+    // Then
+    expect(runtime.recordedLaunches[0]?.argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+    expect(session.describePersistence()?.metadata?.agent).toBe("scout");
+  });
+
+  test("Given a started session with agent implementer, When describing persistence, Then metadata.agent is implementer", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask", providerOptions: { agent: "implementer" } });
+
+    // When
+    const persistence = omp.persistence();
+
+    // Then
+    expect(persistence?.metadata?.agent).toBe("implementer");
+  });
+
+  test("Given stored agent scout and override agent implementer, When resumed, Then --agent implementer", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "implementer"]));
+    expect(argv).not.toContain("scout");
+  });
+
+  test("Given a handle saved with agent scout and a configured default agent implementer, When resumed through the registry wrapper with no caller agent, Then OMP launches with --agent scout", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: {} },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+    expect(argv).not.toContain("implementer");
+    expect(session.describePersistence()?.metadata?.agent).toBe("scout");
+  });
+
+  test("Given a handle saved with agent scout and a caller option agent implementer, When resumed through the registry wrapper, Then OMP launches with --agent implementer", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: { agent: "implementer" } },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "implementer"]));
+    expect(argv).not.toContain("scout");
+  });
+
+  test("accepts an agent name and rejects other provider option shapes", () => {
+    expect(
+      validateProviderOptions("omp", OmpProviderOptionsSchema, { agent: "implementer" }),
+    ).toEqual({ agent: "implementer" });
+    expect(() => validateProviderOptions("omp", OmpProviderOptionsSchema, { agent: "  " })).toThrow(
+      "providerOptions.agent",
+    );
+    expect(() =>
+      validateProviderOptions("omp", OmpProviderOptionsSchema, { model: "anthropic/opus" }),
+    ).toThrow("Invalid providerOptions for 'omp'");
   });
 
   test("streams a prompt through completion", async () => {

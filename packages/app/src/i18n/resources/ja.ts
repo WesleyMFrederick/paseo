@@ -380,6 +380,8 @@ export const ja: TranslationResources = {
       fullscreen: "全画面表示",
       viewSource: "ソースを表示",
       viewDiagram: "図を表示",
+      renderFailed: "図を描画できません",
+      renderFailedAtLine: "図を描画できません（{{line}} 行）",
     },
     actions: {
       copyQuote: "引用をコピー",

@@ -380,6 +380,8 @@ export const es: TranslationResources = {
       fullscreen: "Pantalla completa",
       viewSource: "Ver fuente",
       viewDiagram: "Ver diagrama",
+      renderFailed: "No se puede dibujar el diagrama",
+      renderFailedAtLine: "No se puede dibujar el diagrama (línea {{line}})",
     },
     actions: {
       copyQuote: "Copiar cita",
