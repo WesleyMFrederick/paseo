@@ -164,11 +164,10 @@ import {
   physicalSocketHasCapacity,
   sendBoundedPhysicalFrameAndWait,
   sendBoundedPhysicalFrame,
+  TRANSPORT_FRAME_BYTES,
 } from "./websocket/physical-socket.js";
 
 const WS_CLOSE_DAEMON_AUTH_FAILED = 4401;
-// Give clients intermediate messages that count as progress during large transfers.
-const DIRECT_WEBSOCKET_FRAME_BYTES = 512 * 1024;
 
 export interface ExternalSocketMetadata {
   transport: "relay" | "hub";
@@ -1060,7 +1059,7 @@ export class VoiceAssistantWebSocketServer {
       },
     });
     wss.on("connection", (ws, request) => {
-      const socket = Object.assign(ws, { maxFrameBytes: DIRECT_WEBSOCKET_FRAME_BYTES });
+      const socket = Object.assign(ws, { maxFrameBytes: TRANSPORT_FRAME_BYTES });
       void this.attachAuthenticatedSocket(socket, request, password);
     });
     return wss;

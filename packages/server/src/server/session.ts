@@ -9242,6 +9242,8 @@ export class Session {
         cursor,
         limit: msg.limit,
         wholeTurns: msg.wholeTurns,
+        boundWholeTurns: true,
+        beforePageEndsAtCursor: msg.mergeWindow !== true,
       });
       const selectedTimeline = {
         timeline: fetchedControlTimeline,

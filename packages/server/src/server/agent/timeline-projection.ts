@@ -347,6 +347,10 @@ export type ProjectedTimelineRow = AgentTimelineRow & TimelineProjectionEntry;
 
 export interface ProjectedTimelinePageOptions {
   wholeTurns?: boolean;
+  /** Most rows whole-turn expansion may add at each page edge; omitted = no bound. */
+  wholeTurnRowBudget?: number;
+  /** A before page ends at the cursor; whole turns do not grow its right edge. */
+  beforePageEndsAtCursor?: boolean;
   bounds: { minSeq: number; maxSeq: number };
   direction: TimelineLimitDirection;
   cursorSeq?: number;
@@ -677,7 +681,9 @@ export class TimelineProjection {
     const limit = Math.max(0, Math.floor(input.limit ?? 0));
     const requestedStart = limit === 0 ? 0 : Math.max(0, this.rows.length - limit);
     const coveredStart = this.spans[this.spanIndex(requestedStart)].start;
-    const start = input.wholeTurns ? this.wholeTurnWindowStart(coveredStart) : coveredStart;
+    const start = input.wholeTurns
+      ? this.wholeTurnWindowStart(coveredStart, input.wholeTurnRowBudget)
+      : coveredStart;
     return {
       entries: this.rows.slice(start),
       startSeq: this.rows[start].seqStart,
@@ -688,13 +694,22 @@ export class TimelineProjection {
     };
   }
 
-  private wholeTurnWindowStart(requestedStart: number): number {
+  /**
+   * Extends a window start back to whole turns and whole coverage spans. An extension of more than
+   * `budget` rows is dropped: the window keeps `requestedStart`.
+   */
+  private wholeTurnWindowStart(requestedStart: number, budget = Infinity): number {
+    const floor = requestedStart - budget;
     let start = requestedStart;
     for (;;) {
-      while (start > 0 && continuesProjectedTurn(this.rows[start - 1], this.rows[start])) start--;
+      while (start > 0 && continuesProjectedTurn(this.rows[start - 1], this.rows[start])) {
+        if (start - 1 < floor) return requestedStart;
+        start--;
+      }
       // Source coverage can pull in an earlier tool and therefore its entire run.
       const coveredStart = this.spans[this.spanIndex(start)].start;
       if (coveredStart === start) return start;
+      if (coveredStart < floor) return requestedStart;
       start = coveredStart;
     }
   }
@@ -778,16 +793,23 @@ export class TimelineProjection {
     if (endSeq >= input.bounds.minSeq && low > 0) {
       const limit = Math.max(0, Math.floor(input.limit ?? 0));
       const requestedStart = limit === 0 ? 0 : Math.max(0, low - limit);
-      const start = input.wholeTurns ? this.wholeTurnWindowStart(requestedStart) : requestedStart;
+      const start = input.wholeTurns
+        ? this.wholeTurnWindowStart(requestedStart, input.wholeTurnRowBudget)
+        : requestedStart;
       // Choose the window before extending the right edge, so a prompt jump
       // cannot lose its target when the next turn is arbitrarily large.
-      if (input.wholeTurns && low > 0) {
-        while (low < this.rows.length && continuesProjectedTurn(this.rows[low - 1], this.rows[low]))
-          low++;
-      }
       let selectedEnd = endSeq;
-      if (input.wholeTurns)
-        selectedEnd = low === this.rows.length ? input.bounds.maxSeq : this.rows[low].seqStart - 1;
+      if (input.wholeTurns && !input.beforePageEndsAtCursor) {
+        let end = low;
+        while (end < this.rows.length && continuesProjectedTurn(this.rows[end - 1], this.rows[end]))
+          end++;
+        // An extension over budget leaves the plain page's right edge.
+        if (end - low <= (input.wholeTurnRowBudget ?? Infinity)) {
+          low = end;
+          selectedEnd =
+            low === this.rows.length ? input.bounds.maxSeq : this.rows[low].seqStart - 1;
+        }
+      }
       const pageStart = this.rows[start]?.seqStart ?? null;
       return {
         entries: this.rows.slice(start, low),

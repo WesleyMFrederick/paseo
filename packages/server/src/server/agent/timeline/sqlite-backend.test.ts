@@ -200,13 +200,22 @@ function expectSameHistory(
   expect(sqlite.lastItem(target)).toEqual(memory.lastItem(target));
   expect(sqlite.lastAssistantMessage(target)).toEqual(memory.lastAssistantMessage(target));
   const maxSeq = memory.head(target)!.seq;
+  const wholeTurnModes = [false, true].flatMap((wholeTurns) =>
+    [false, true].flatMap((boundWholeTurns) =>
+      [false, true].map((beforePageEndsAtCursor) => ({
+        wholeTurns,
+        boundWholeTurns,
+        beforePageEndsAtCursor,
+      })),
+    ),
+  );
   for (const direction of ["tail", "before", "after"] as const) {
-    for (const wholeTurns of [false, true]) {
+    for (const mode of wholeTurnModes) {
       for (const limit of [0, 1, 3, 10]) {
         for (const cursorSeq of [0, 1, Math.floor(maxSeq / 3), Math.floor(maxSeq / 2), maxSeq]) {
           const options: AgentTimelineFetchOptions = {
             direction,
-            wholeTurns,
+            ...mode,
             limit,
             cursor: { epoch: "e", seq: cursorSeq },
           };
@@ -219,6 +228,107 @@ function expectSameHistory(
     }
   }
 }
+
+describe.each([
+  { name: "memory", makeBackend: () => new MemoryTimelineBackend() },
+  {
+    name: "SQLite",
+    makeBackend: () => new SqliteTimelineBackend(openTestTimelineDatabase(nextTestDatabasePath())),
+  },
+])("Whole-turn pages with a row budget ($name backend)", ({ makeBackend }) => {
+  /** `turns` turns, each a prompt followed by `toolsPerTurn` completed tool calls. */
+  function history(turns: number, toolsPerTurn: number) {
+    const backend = makeBackend();
+    backend.create(scope, { epoch: "e" });
+    for (let turn = 0; turn < turns; turn++) {
+      const turnId = `t${turn}`;
+      const entries = [
+        entry({ type: "user_message", text: turnId, messageId: turnId }, { turnId }),
+      ];
+      for (let index = 0; index < toolsPerTurn; index++) {
+        entries.push(entry(tool(`${turnId}-call-${index}`, "completed"), { turnId }));
+      }
+      backend.append(scope, entries);
+    }
+    return backend;
+  }
+
+  it("serves the plain tail page when the current turn is longer than the budget", () => {
+    const backend = history(1, 300);
+    const plain = backend.fetch(scope, { direction: "tail", limit: 20 });
+    const bounded = backend.fetch(scope, {
+      direction: "tail",
+      limit: 20,
+      wholeTurns: true,
+      boundWholeTurns: true,
+    });
+    expect(bounded.rows).toHaveLength(20);
+    expect(bounded.rows).toEqual(plain.rows);
+    expect(bounded.startSeq).toBe(plain.startSeq);
+    expect(bounded.hasOlder).toBe(true);
+    expect(
+      backend.fetch(scope, { direction: "tail", limit: 20, wholeTurns: true }).rows,
+    ).toHaveLength(301);
+  });
+
+  it("pages back through a long turn with each older page ending at its cursor", () => {
+    const backend = history(1, 300);
+    const options = {
+      limit: 20,
+      wholeTurns: true,
+      boundWholeTurns: true,
+      beforePageEndsAtCursor: true,
+    };
+    let page = backend.fetch(scope, { direction: "tail", ...options });
+    const pages = [page.rows.map((row) => row.seq)];
+    for (let count = 0; page.hasOlder && count < 100; count++) {
+      const cursor = { epoch: page.epoch, seq: page.startSeq! };
+      page = backend.fetch(scope, { direction: "before", cursor, ...options });
+      expect(page.staleCursor).toBe(false);
+      expect(page.endSeq).toBe(cursor.seq - 1);
+      expect(page.rows.length).toBeGreaterThan(0);
+      expect(page.rows.length).toBeLessThanOrEqual(40);
+      pages.push(page.rows.map((row) => row.seq));
+    }
+    expect(page.hasOlder).toBe(false);
+    expect(pages.toReversed().flat()).toEqual(backend.readRows(scope).map((row) => row.seq));
+  });
+
+  it("grows a prompt jump's before page right to finish the turn within the budget", () => {
+    const backend = history(1, 300);
+    const options = { limit: 20, wholeTurns: true, boundWholeTurns: true };
+    const tail = backend.fetch(scope, { direction: "tail", ...options });
+    const cursor = { epoch: tail.epoch, seq: tail.startSeq! };
+    const plain = backend.fetch(scope, { direction: "before", limit: 20, cursor });
+    const jump = backend.fetch(scope, { direction: "before", cursor, ...options });
+    // The left edge stays plain: the turn starts more than a limit before it.
+    expect(jump.startSeq).toBe(plain.startSeq);
+    expect(jump.rows.filter((row) => row.seq < cursor.seq)).toHaveLength(20);
+    // The rest of the turn after the cursor is the 20-row tail page, which fits the budget.
+    expect(jump.rows).toHaveLength(40);
+    expect(jump.endSeq).toBe(tail.endSeq);
+    // One page further back, the rest of the turn is 40 rows, so the right edge stays plain.
+    const further = backend.fetch(scope, {
+      direction: "before",
+      cursor: { epoch: tail.epoch, seq: jump.startSeq! },
+      ...options,
+    });
+    expect(further.rows).toHaveLength(20);
+    expect(further.endSeq).toBe(jump.startSeq! - 1);
+  });
+
+  it("still serves a whole turn when its expansion fits the budget", () => {
+    const backend = history(3, 24);
+    const page = backend.fetch(scope, {
+      direction: "tail",
+      limit: 20,
+      wholeTurns: true,
+      boundWholeTurns: true,
+    });
+    expect(page.rows).toHaveLength(25);
+    expect(page.rows[0].item).toMatchObject({ type: "user_message", text: "t2" });
+  });
+});
 
 describe("SQLite timeline durability", () => {
   it("keeps rows, turns, metrics, provider ids, rewinds, and children across a restart", async () => {

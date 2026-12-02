@@ -700,6 +700,80 @@ async function waitForCapturedLog(
     120000,
   );
 
+  test("a relay client receives progress before its large timeline page completes", async () => {
+    await startRelay({ useLocalRelay: true });
+    const daemon = await createTestPaseoDaemon({
+      relayEnabled: true,
+      relayEndpoint: `127.0.0.1:${relayPort}`,
+      relayUseTls: false,
+      relayPublicUseTls: false,
+    });
+    let client: HostClient | null = null;
+    const receivedMessageSizes: number[] = [];
+    try {
+      const offerUrl = await getPairingOfferUrl({
+        paseoHome: daemon.paseoHome,
+        relayEnabled: true,
+        relayEndpoint: daemon.config.relayEndpoint,
+      });
+      const { serverId, daemonPublicKeyB64 } = decodeOfferFromFragmentUrl(offerUrl);
+      client = new HostClient({
+        clientId: "relay-timeline-wire-progress",
+        webSocketFactory: (url: string) => {
+          const ws = new WebSocket(url);
+          ws.addEventListener("message", (event) => {
+            receivedMessageSizes.push(
+              typeof event.data === "string"
+                ? Buffer.byteLength(event.data)
+                : (event.data as Buffer | ArrayBuffer).byteLength,
+            );
+          });
+          return ws;
+        },
+        url: buildRelayWebSocketUrl({
+          endpoint: `127.0.0.1:${relayPort}`,
+          useTls: false,
+          serverId,
+          role: "client",
+        }),
+        e2ee: { enabled: true, daemonPublicKeyB64 },
+        reconnect: { baseDelayMs: 100, maxDelayMs: 100 },
+      });
+      await client.connect();
+      const statuses: string[] = [];
+      client.subscribeConnectionStatus((state) => statuses.push(state.status));
+      const agent = await client.createAgent({ provider: "claude", cwd: daemon.staticDir });
+      // Respect the per-item content budget while the page exceeds 1 MiB.
+      const text = "x".repeat(128 * 1024);
+      for (let row = 0; row < 8; row++)
+        await daemon.daemon.agentManager.appendTimelineItem(agent.id, {
+          type: "user_message",
+          text,
+        });
+
+      receivedMessageSizes.length = 0;
+      const timeline = await client.fetchAgentTimeline(agent.id, {
+        direction: "tail",
+        limit: 40,
+        wholeTurns: true,
+      });
+      const delivered = timeline.entries.filter(
+        (row) => row.item.type === "user_message" && row.item.text === text,
+      );
+      expect(delivered).toHaveLength(8);
+      expect(delivered.length * Buffer.byteLength(text)).toBeGreaterThanOrEqual(1024 * 1024);
+      // The client observes liveness only when a whole WebSocket message arrives.
+      // A 512 KiB plaintext chunk stays under 1 MiB after encryption and base64.
+      expect(Math.max(...receivedMessageSizes)).toBeLessThanOrEqual(1024 * 1024);
+      await client.ping();
+      expect(statuses).toEqual(["connected"]);
+    } finally {
+      await client?.close();
+      await daemon.close();
+      await stopRelay();
+    }
+  }, 60000);
+
   test("multi-photo >24 MiB batch crosses encrypted relay via file.upload.request with supportsDrain=false", async () => {
     await startRelay({ useLocalRelay: true });
     const daemon = await createTestPaseoDaemon({

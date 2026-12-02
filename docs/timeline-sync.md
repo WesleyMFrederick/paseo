@@ -108,9 +108,16 @@ Initialization timeouts guard lack of catch-up progress, not the full multi-page
 
 Opening or resuming an agent fetches the latest available turns with a soft target of 40
 projected items. Backward pages and prompt-jump windows also include whole turns, including
-all currently available rows of an active run. There is no per-turn cap: a large run can
-exceed the target. Local history mounting uses the same boundaries so revealing older rows
-does not change the collapse state of a turn already displayed.
+all currently available rows of an active run. For client fetches, completing a turn may add
+at most one page limit of rows at each page edge. A turn that needs more is cut at the plain
+page edge, and the rest arrives with older pages. Without this cap, one long run made a 40-item
+tail page 364 rows and 1.5 MB, and that single frame blocked every later reply on a phone's
+relay socket. An older-history page ends at its cursor and grows only left: the app accepts an
+older page only when it ends right before the oldest row it holds, and a cut tail starts
+mid-turn. Only a prompt jump's page grows right to finish its turn. Daemon-internal readers,
+such as the provider-switch handoff, still read whole turns. Local history mounting uses the
+same boundaries so revealing older rows does not change the collapse state of a turn already
+displayed.
 
 `wholeTurns` is a preference negotiated once at the client fetch boundary. Hosts advertising
 `features.wholeTurnTimeline` receive it; other hosts receive the existing item-based request.
