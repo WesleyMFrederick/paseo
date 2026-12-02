@@ -1,7 +1,8 @@
+import type { ProviderSubagentStatus } from "../../../provider-subagents/store.js";
+import { mapTaskStatus } from "./task-status.js";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import type { AgentMetadata } from "../../../agent-sdk-types.js";
-import type { ProviderSubagentStatus } from "../../../provider-subagents/store.js";
 import { resolveObservedClaudeModelId } from "../models.js";
 import type { SubagentObservation } from "./observation.js";
 import {
@@ -16,13 +17,16 @@ import {
  *
  * Verified on the wire (Claude Code 2.1.220, Paseo's own query options):
  *
- *   task_started       task_id, tool_use_id, description, subagent_type, task_type
+ *   task_started       task_id, tool_use_id, description, subagent_type, task_type,
+ *                      is_backgrounded
  *   task_updated       task_id, patch.status, patch.is_backgrounded
  *   task_notification  task_id, tool_use_id, status
  *
  * Only `task_started` carries `tool_use_id`, so the mapping from task id to the canonical
- * subagent id has to be remembered. The source also accumulates Claude's presentation facts so
- * the shared descriptor receives one complete provider-owned subtitle rather than Claude fields.
+ * subagent id has to be remembered. Claude may re-announce a session task with a new tool id when
+ * resuming it; later ids are aliases for the first id. The source also accumulates Claude's
+ * presentation facts so the shared descriptor receives one complete provider-owned subtitle
+ * rather than Claude fields.
  * Neither is a lifecycle state machine: status comes directly from task announcements.
  *
  * The table is session-scoped, because task ids are. It survives a turn ending — the one thing a
@@ -37,12 +41,17 @@ interface TaskStartedMessage {
   task_type?: string;
   prompt?: string;
   skip_transcript?: boolean;
+  /**
+   * Set at spawn: true for a task registered in the background. A resumed subagent is always
+   * registered in the background.
+   */
+  is_backgrounded?: boolean;
 }
 
 /** Task-tool subagents. Backgrounded shell commands announce as `local_bash`. */
-const CLAUDE_SUBAGENT_TASK_TYPE = "local_agent";
+export const CLAUDE_SUBAGENT_TASK_TYPE = "local_agent";
 /** Workflow executions use the same announced task lifecycle as Task-tool subagents. */
-const CLAUDE_WORKFLOW_TASK_TYPE = "local_workflow";
+export const CLAUDE_WORKFLOW_TASK_TYPE = "local_workflow";
 
 /**
  * Not every announced task belongs in the subagents track. Verified on the wire:
@@ -69,8 +78,8 @@ interface TaskUpdatedMessage {
   task_id: string;
   /**
    * `is_backgrounded` is declared on `SDKTaskUpdatedMessage["patch"]`: it flips when a foreground
-   * task is backgrounded, which is the only signal that separates a child that dies with its turn
-   * from one that was explicitly told to outlive it.
+   * task is moved to the background after `task_started`. Together with `task_started`'s own
+   * flag it separates a child that dies with its turn from one told to outlive it.
    */
   patch?: { status?: string; is_backgrounded?: boolean };
 }
@@ -113,25 +122,13 @@ function readString(value: unknown): string | undefined {
 }
 
 /**
- * The descriptor has no paused or pending state, and neither is terminal, so both read as
- * running. `killed` is a cancellation, not a failure — the child was stopped, it did not error.
+ * A subagent a reopened session rebuilt from its transcript. Its `taskId` (the transcript's
+ * agentId) is the task id Claude announces again when SendMessage resumes the child.
  */
-function mapTaskStatus(status: string | undefined): ProviderSubagentStatus | undefined {
-  switch (status) {
-    case "pending":
-    case "running":
-    case "paused":
-      return "running";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "killed":
-    case "stopped":
-      return "canceled";
-    default:
-      return undefined;
-  }
+export interface ClaudeRestoredSubagent {
+  taskId: string;
+  id: string;
+  presentation: ClaudeSubagentPresentationFacts;
 }
 
 export interface ClaudeTaskProtocolSourceInput {
@@ -150,6 +147,12 @@ export interface ClaudeTaskProtocolSourceInput {
 export class ClaudeTaskProtocolSource {
   /** task_id -> canonical subagent id (the Task tool_use id). Populated by task_started. */
   private readonly subagentIdByTaskId = new Map<string, string>();
+  /** Every announced tool id -> the first tool id that publicly identifies the child. */
+  private readonly canonicalIdByToolUseId = new Map<string, string>();
+  /** Tool calls made inside a sidechain, keyed to the direct child that emitted them. */
+  private readonly ownerSubagentIdByToolUseId = new Map<string, string>();
+  /** Announced tasks inherit the owner recorded for their tool call, including local_bash. */
+  private readonly ownerSubagentIdByTaskId = new Map<string, string>();
   /**
    * Every subagent id this source declared. It is the source's whole vocabulary: an id that is
    * not in here was either filtered at declaration or never announced, and this source has
@@ -163,12 +166,20 @@ export class ClaudeTaskProtocolSource {
   /** Workflow invocations already own a real Workflow card in the parent timeline. */
   private readonly idsWithExistingParentToolCard = new Set<string>();
   /**
-   * Declared subagents that were moved to the background. They outlive the turn that spawned
-   * them, so a turn ending is not evidence that they stopped.
+   * Declared subagents running in the background, whether spawned there or moved there later.
+   * They outlive the turn that spawned them, so a turn ending is not evidence that they stopped.
    */
   private readonly backgroundedIds = new Set<string>();
   /** Last status emitted per subagent, so a redundant announcement is not re-broadcast. */
   private readonly lastStatusById = new Map<string, ProviderSubagentStatus>();
+  /**
+   * Children a reopened session restored from its transcript, by task id. Claude resumes one under
+   * its old task id with a new tool id, while its frames keep the original Task call as parent.
+   * Without this the resume reads as a new task: a second row, and every frame dropped as
+   * undeclared. Held apart from the declared table so a restored child is left alone until
+   * Claude announces it again.
+   */
+  private readonly restoredByTaskId = new Map<string, ClaudeRestoredSubagent>();
   /** Claude facts stay inside the provider boundary; clients receive one compact subtitle. */
   private readonly presentationById = new Map<string, ClaudeSubagentPresentationFacts>();
   private readonly lastSubtitleById = new Map<string, string>();
@@ -213,10 +224,24 @@ export class ClaudeTaskProtocolSource {
     return this.declaredIds.has(subagentId);
   }
 
+  /** Resolve a Claude tool id to the provider descriptor id that owns its state and timeline. */
+  resolveSubagentId(toolUseId: string): string | undefined {
+    const canonicalId = this.canonicalIdByToolUseId.get(toolUseId);
+    return canonicalId && this.declaredIds.has(canonicalId) ? canonicalId : undefined;
+  }
+
   /** Whether Claude's task protocol declared this task as a provider subagent. */
   isDeclaredTask(taskId: string): boolean {
     const subagentId = this.subagentIdByTaskId.get(taskId);
     return subagentId !== undefined && this.declaredIds.has(subagentId);
+  }
+
+  /** Resolve a non-subagent task (for example local_bash) to its emitting sidechain. */
+  resolveTaskOwner(taskId: string, toolUseId?: string): string | undefined {
+    return (
+      this.ownerSubagentIdByTaskId.get(taskId) ??
+      (toolUseId ? this.ownerSubagentIdByToolUseId.get(toolUseId) : undefined)
+    );
   }
 
   needsSyntheticParentToolCard(subagentId: string): boolean {
@@ -239,6 +264,14 @@ export class ClaudeTaskProtocolSource {
     }
   }
 
+  /** Remember the children a reopened session restored, for Claude to resume by task id. */
+  restore(subagents: Iterable<ClaudeRestoredSubagent>): void {
+    for (const subagent of subagents) {
+      if (this.subagentIdByTaskId.has(subagent.taskId)) continue;
+      this.restoredByTaskId.set(subagent.taskId, subagent);
+    }
+  }
+
   /**
    * Forget the session.
    *
@@ -248,7 +281,11 @@ export class ClaudeTaskProtocolSource {
    */
   reset(): void {
     this.subagentIdByTaskId.clear();
+    this.canonicalIdByToolUseId.clear();
+    this.ownerSubagentIdByToolUseId.clear();
+    this.ownerSubagentIdByTaskId.clear();
     this.declaredIds.clear();
+    this.restoredByTaskId.clear();
     this.workflowTaskIds.clear();
     this.lastWorkflowResultByTaskId.clear();
     this.idsWithExistingParentToolCard.clear();
@@ -282,6 +319,13 @@ export class ClaudeTaskProtocolSource {
     return observations;
   }
 
+  hasRunningTasks(): boolean {
+    for (const id of this.declaredIds) {
+      if (this.lastStatusById.get(id) === "running") return true;
+    }
+    return false;
+  }
+
   /** A lost Claude process terminates every task it owned, including backgrounded workflows. */
   failRunningTasks(): SubagentObservation[] {
     const observations: SubagentObservation[] = [];
@@ -299,19 +343,78 @@ export class ClaudeTaskProtocolSource {
     this.sawAnyTask = true;
 
     const id = readString(message.tool_use_id);
+    const parentSubagentId = id ? this.ownerSubagentIdByToolUseId.get(id) : undefined;
+    if (parentSubagentId) this.ownerSubagentIdByTaskId.set(message.task_id, parentSubagentId);
     // skip_transcript marks ambient housekeeping the transcript should not show.
     if (!id || message.skip_transcript === true || !isProviderSubagentTask(message)) return [];
 
     this.sawTaskStarted = true;
+    const existingId =
+      this.subagentIdByTaskId.get(message.task_id) ?? this.adoptRestored(message.task_id);
+    this.recordBackgrounded(existingId ?? id, message.is_backgrounded);
+    if (existingId) {
+      return this.observeExistingTaskStart(message, id, existingId);
+    }
+
+    return this.observeNewTaskStart(message, id, parentSubagentId);
+  }
+
+  /** Declare a restored child under the id its transcript gave it, with what it already showed. */
+  private adoptRestored(taskId: string): string | undefined {
+    const restored = this.restoredByTaskId.get(taskId);
+    if (!restored) return undefined;
+    this.restoredByTaskId.delete(taskId);
+    this.subagentIdByTaskId.set(taskId, restored.id);
+    this.canonicalIdByToolUseId.set(restored.id, restored.id);
+    this.declaredIds.add(restored.id);
+    this.presentationById.set(restored.id, restored.presentation);
+    const subtitle = buildClaudeSubagentSubtitle(restored.presentation);
+    if (subtitle) this.lastSubtitleById.set(restored.id, subtitle);
+    return restored.id;
+  }
+
+  private observeExistingTaskStart(
+    message: TaskStartedMessage,
+    toolUseId: string,
+    existingId: string,
+  ): SubagentObservation[] {
+    this.canonicalIdByToolUseId.set(toolUseId, existingId);
+    const observations: SubagentObservation[] = [];
+    if (this.lastStatusById.get(existingId) !== "running") {
+      this.lastStatusById.set(existingId, "running");
+      observations.push({ kind: "status", id: existingId, status: "running" });
+    }
+    const prompt =
+      message.task_type === CLAUDE_WORKFLOW_TASK_TYPE
+        ? readString(message.description)
+        : readString(message.prompt);
+    if (prompt) {
+      observations.push({
+        kind: "timeline",
+        id: existingId,
+        item: { type: "user_message", text: prompt },
+      });
+    }
+    return observations;
+  }
+
+  private observeNewTaskStart(
+    message: TaskStartedMessage,
+    id: string,
+    parentSubagentId: string | undefined,
+  ): SubagentObservation[] {
     this.subagentIdByTaskId.set(message.task_id, id);
+    this.canonicalIdByToolUseId.set(id, id);
     this.declaredIds.add(id);
     this.lastStatusById.set(id, "running");
 
     // An explicit `name` on the Task call wins over the agent type, matching how replay titles the
     // same subagent. Without it a fan-out of five Explores reads as five identical rows.
     const isWorkflow = message.task_type === CLAUDE_WORKFLOW_TASK_TYPE;
-    if (isWorkflow) {
+    if (isWorkflow || parentSubagentId) {
       this.idsWithExistingParentToolCard.add(id);
+    }
+    if (isWorkflow) {
       this.workflowTaskIds.add(message.task_id);
     }
     const title = isWorkflow
@@ -325,6 +428,7 @@ export class ClaudeTaskProtocolSource {
         toolCallId: id,
         ...(title ? { title } : {}),
         ...(description ? { description } : {}),
+        ...(parentSubagentId ? { parentSubagentId } : {}),
       },
     ];
     const initialPresentation = title ? { title } : {};
@@ -345,12 +449,13 @@ export class ClaudeTaskProtocolSource {
 
   private observeTaskUpdated(message: TaskUpdatedMessage): SubagentObservation[] {
     const id = this.subagentIdByTaskId.get(message.task_id);
-    const backgrounded = message.patch?.is_backgrounded;
-    if (id && typeof backgrounded === "boolean") {
-      if (backgrounded) this.backgroundedIds.add(id);
-      else this.backgroundedIds.delete(id);
-    }
+    if (id) this.recordBackgrounded(id, message.patch?.is_backgrounded);
     return this.observeStatus(message.task_id, message.patch?.status);
+  }
+
+  private recordBackgrounded(id: string, backgrounded: boolean | undefined): void {
+    if (backgrounded === true) this.backgroundedIds.add(id);
+    else if (backgrounded === false) this.backgroundedIds.delete(id);
   }
 
   private observeTaskNotification(message: TaskNotificationMessage): SubagentObservation[] {
@@ -413,13 +518,23 @@ export class ClaudeTaskProtocolSource {
    * The model the child is actually running, read off its own assistant frames.
    *
    * Routed through the declaration for the same reason status is: a frame carrying the tool_use
-   * id of a task this source filtered out — ambient housekeeping, a workflow child, a nested
-   * grandchild announced in someone else's session — would otherwise fold to an upsert with no
+   * id of a task this source filtered out — ambient housekeeping or a workflow child — would
+   * otherwise fold to an upsert with no
    * identity and a defaulted "running" status. That is the nameless, never-finishing row the
    * declaration filter exists to prevent, arriving by a different door.
    */
   observeSidechainFrame(message: SDKMessage, subagentId: string): SubagentObservation[] {
     if (message.type !== "assistant" || !this.declaredIds.has(subagentId)) return [];
+    const content = message.message?.content;
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== "object") continue;
+        const record = block as { type?: unknown; id?: unknown };
+        if (record.type === "tool_use" && typeof record.id === "string") {
+          this.ownerSubagentIdByToolUseId.set(record.id, subagentId);
+        }
+      }
+    }
     const model = resolveObservedClaudeModelId(
       typeof message.message?.model === "string" ? message.message.model : undefined,
     );
@@ -441,18 +556,16 @@ export class ClaudeTaskProtocolSource {
   }
 
   /**
-   * Status is routed only through a task this source declared.
-   *
-   * `task_notification` also fires for the tasks deliberately filtered above, and it carries a
-   * `tool_use_id`. Falling back to that id would readmit exactly what the filter rejected — as a
-   * descriptor holding a status and no identity, which the track renders as a nameless row.
-   * A status without a declaration describes nothing, so it is dropped.
+   * Match status by task id. Claude can report that a restored child stopped before it
+   * announces any tasks in the new runtime. Route terminal status to that child's existing
+   * row and keep the restore entry available for a later task_started.
    */
   private observeStatus(taskId: string, rawStatus: string | undefined): SubagentObservation[] {
-    const id = this.subagentIdByTaskId.get(taskId);
-    if (!id) return [];
     const status = mapTaskStatus(rawStatus);
-    if (!status || this.lastStatusById.get(id) === status) return [];
+    if (!status) return [];
+    const restored = status === "running" ? undefined : this.restoredByTaskId.get(taskId);
+    const id = this.subagentIdByTaskId.get(taskId) ?? restored?.id;
+    if (!id || this.lastStatusById.get(id) === status) return [];
     this.lastStatusById.set(id, status);
     return [{ kind: "status", id, status }];
   }

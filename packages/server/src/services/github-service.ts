@@ -1,20 +1,36 @@
+import type { ChangeRequestSource } from "./change-request-source.js";
+import {
+  GITHUB_POLL_CHECK_CONTEXT_FIELDS,
+  describeGitHubChangeRequest,
+  githubChangeRequestHost,
+  readGitHubChangeRequests,
+  resolveGitHubChangeRequest,
+} from "./github-change-requests.js";
 import { z } from "zod";
 import {
   isGitHubHost,
+  parseGitHubRemoteIdentity,
   parseGitHubRemoteUrl,
   parseGitRemoteLocation,
 } from "@getpaseo/protocol/git-remote";
 import { findExecutable } from "../executable-resolution/executable-resolution.js";
 import { runGitCommand } from "../utils/run-git-command.js";
+import {
+  buildForkLocalBranchName,
+  buildPullHeadCheckoutRefs,
+} from "../utils/change-request-checkout.js";
 import { execCommand } from "../utils/spawn.js";
 import { resolveSshHostname } from "../utils/ssh-hostname.js";
 import {
+  type CachedCliPathResolver,
   CLI_AUTH_PROBE_TIMEOUT_MS,
+  createCachedCliPathResolver,
   createForgeCliRunner,
   ForgeAuthenticationError,
   ForgeCliMissingError,
   parseCliJsonOutput,
   probeHostViaCliAuthStatus,
+  runWithResolvedCliPath,
   ForgeCommandError,
   type ForgeCommandFailureParams,
 } from "./forge-cli-command.js";
@@ -22,6 +38,7 @@ import {
   computeChecksStatus,
   compareTimelineItems,
   createUnavailableSearchResult,
+  isOnDefaultBranch,
   normalizeForgeSearchKinds,
   parseOptionalTime,
 } from "./forge-service.js";
@@ -29,6 +46,7 @@ import type {
   CheckAnnotation,
   CheckDetails,
   CheckFailedJob,
+  CurrentPullRequestLookup,
   CurrentPullRequestStatus,
   DisablePullRequestAutoMergeOptions,
   EnablePullRequestAutoMergeOptions,
@@ -107,6 +125,22 @@ const FAILED_CHECK_JOB_LIMIT = 5;
 export const GITHUB_POLL_FAST_INTERVAL_MS = 20_000;
 export const GITHUB_POLL_SLOW_INTERVAL_MS = 120_000;
 export const GITHUB_POLL_ERROR_BACKOFF_CAP_MS = 300_000;
+// The PR status poller batches every due target into aliased GraphQL queries
+// instead of one `gh pr view` + facts query per workspace. Cost scales with the
+// GraphQL point budget (5,000/hour), so the batch size and the shared poll time
+// grid below exist to keep a many-workspace daemon from exhausting the quota
+// machine-wide (issues #3587 / #2470).
+export const GITHUB_POLL_BATCH_MAX = 25;
+export const GITHUB_POLL_ALIGNMENT_MS = 5_000;
+const GITHUB_GRAPHQL_RESERVE_RATIO = 0.4;
+const GITHUB_GRAPHQL_RESET_GRACE_MS = 1_000;
+const BATCH_PR_CANDIDATE_LIMIT = 10;
+// How many of a fork branch's own pull requests are read in full. One is the
+// normal case; the rest are earlier attempts on the same branch, and the one
+// carrying the checkout's head commit is read whichever attempt it belongs to.
+const FORK_PR_VIEW_LIMIT = 3;
+const FORK_PR_PAGE_SIZE = 100;
+const FROZEN_PR_CHECKS_CACHE_MAX_ENTRIES = 512;
 const GITHUB_ENV = {
   GIT_TERMINAL_PROMPT: "0",
 } as const;
@@ -326,6 +360,7 @@ const CurrentPullRequestStatusSchema = z.object({
   baseRefName: z.string().catch(""),
   headRefName: z.string().catch(""),
   headRefOid: z.string().optional(),
+  updatedAt: z.string().optional(),
   mergedAt: z.string().nullable().optional(),
   statusCheckRollup: z.unknown().optional(),
   reviewDecision: z.unknown().optional(),
@@ -424,7 +459,11 @@ const PullRequestTimelineGraphqlSchema = z.object({
     .optional(),
 });
 
-const GitHubRepoViewSchema = z.object({
+const GitHubDefaultBranchSchema = z.object({
+  defaultBranchRef: z.object({ name: z.string() }).nullish(),
+});
+
+const GitHubRepoViewSchema = GitHubDefaultBranchSchema.extend({
   owner: z
     .object({
       login: z.string().optional(),
@@ -445,6 +484,16 @@ const GitHubRepoViewSchema = z.object({
     .nullable()
     .optional(),
 });
+
+const ForkPullRequestRefsSchema = z.array(
+  z.object({
+    number: z.number(),
+    head: z
+      .object({ sha: z.string().catch("") })
+      .nullable()
+      .optional(),
+  }),
+);
 
 const PullRequestCheckoutTargetSchema = z.object({
   data: z.object({
@@ -494,7 +543,7 @@ query PullRequestCheckoutTarget($owner: String!, $name: String!, $number: Int!) 
 }`;
 
 const CURRENT_PR_STATUS_BASE_FIELDS =
-  "number,url,title,state,isDraft,baseRefName,headRefName,headRefOid,mergedAt,reviewDecision,mergeable,headRepositoryOwner";
+  "number,url,title,state,isDraft,baseRefName,headRefName,headRefOid,updatedAt,mergedAt,reviewDecision,mergeable,headRepositoryOwner";
 const CURRENT_PR_STATUS_FIELDS = `${CURRENT_PR_STATUS_BASE_FIELDS},statusCheckRollup`;
 
 const PULL_REQUEST_STATUS_FACTS_QUERY = `
@@ -601,6 +650,317 @@ query PullRequestTimeline($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
+const BatchPollPrNodeSchema = z.object({
+  number: z.number(),
+  url: z.string().catch(""),
+  title: z.string().catch(""),
+  state: z.string().catch(""),
+  isDraft: z.boolean().optional().catch(false),
+  baseRefName: z.string().catch(""),
+  headRefName: z.string().catch(""),
+  headRefOid: z.string().catch(""),
+  updatedAt: z.string().optional(),
+  mergedAt: z.string().nullable().optional(),
+  mergeable: PullRequestMergeableSchema.optional().default("UNKNOWN"),
+  reviewDecision: z.unknown().optional(),
+  headRepositoryOwner: HeadRepositoryOwnerSchema,
+  mergeStateStatus: z.string().nullable().optional().catch(null),
+  autoMergeRequest: GitHubAutoMergeRequestSchema,
+  viewerCanEnableAutoMerge: z.boolean().optional().catch(false),
+  viewerCanDisableAutoMerge: z.boolean().optional().catch(false),
+  viewerCanMergeAsAdmin: z.boolean().optional().catch(false),
+  viewerCanUpdateBranch: z.boolean().optional().catch(false),
+  isMergeQueueEnabled: z.boolean().optional().catch(false),
+  isInMergeQueue: z.boolean().optional().catch(false),
+});
+
+const BatchPollRepositorySchema = GitHubDefaultBranchSchema.extend({
+  owner: z.object({ login: z.string().optional() }).nullable().optional().catch(null),
+  isFork: z.boolean().optional().catch(false),
+  parent: z
+    .object({ owner: z.object({ login: z.string() }), name: z.string() })
+    .nullable()
+    .optional()
+    .catch(null),
+  autoMergeAllowed: z.boolean().optional().catch(false),
+  mergeCommitAllowed: z.boolean().optional().catch(false),
+  squashMergeAllowed: z.boolean().optional().catch(false),
+  rebaseMergeAllowed: z.boolean().optional().catch(false),
+  viewerDefaultMergeMethod: z.string().nullable().optional().catch(null),
+  pullRequests: z.object({ nodes: z.array(BatchPollPrNodeSchema) }),
+});
+
+const GitHubGraphqlRateLimitSchema = z.object({
+  limit: z.number(),
+  remaining: z.number(),
+  resetAt: z.string(),
+});
+
+const GitHubRateLimitResponseSchema = z.object({
+  resources: z.object({
+    graphql: z.object({
+      remaining: z.number(),
+      reset: z.number(),
+    }),
+  }),
+});
+
+const BatchChecksCommitSchema = z.object({
+  commit: z.object({
+    statusCheckRollup: z
+      .object({
+        contexts: z.object({ nodes: z.array(z.unknown()) }),
+      })
+      .nullable()
+      .optional(),
+  }),
+});
+
+const BatchChecksRepositorySchema = z.object({
+  pullRequest: z
+    .object({
+      commits: z.object({ nodes: z.array(BatchChecksCommitSchema) }),
+    })
+    .nullable(),
+});
+
+// GraphQL CheckRun nodes carry the workflow name behind
+// checkSuite.workflowRun.workflow.name; the gh CLI flattens it to workflowName.
+// Batch results are remapped to the CLI shape so parseStatusCheckRollup stays
+// the single rollup parser for both paths.
+const BatchCheckRunContextSchema = z.object({
+  __typename: z.literal("CheckRun"),
+  databaseId: z.number().nullable().optional(),
+  name: z.string(),
+  status: z.string().nullable().optional(),
+  conclusion: z.string().nullable().optional(),
+  detailsUrl: z.string().nullable().optional(),
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+  checkSuite: z
+    .object({
+      workflowRun: z
+        .object({
+          databaseId: z.number().nullable().optional(),
+          workflow: z.object({ name: z.string().nullable().optional() }).nullable().optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
+type BatchPollPrNode = z.infer<typeof BatchPollPrNodeSchema>;
+type BatchPollRepository = z.infer<typeof BatchPollRepositorySchema>;
+
+const BATCH_PR_STATUS_FRAGMENT = `
+fragment PaseoPollPullRequest on PullRequest {
+  number
+  url
+  title
+  state
+  isDraft
+  baseRefName
+  headRefName
+  headRefOid
+  updatedAt
+  mergedAt
+  mergeable
+  reviewDecision
+  headRepositoryOwner {
+    login
+  }
+  mergeStateStatus
+  autoMergeRequest {
+    enabledAt
+    mergeMethod
+    enabledBy {
+      login
+    }
+  }
+  viewerCanEnableAutoMerge
+  viewerCanDisableAutoMerge
+  viewerCanMergeAsAdmin
+  viewerCanUpdateBranch
+  isMergeQueueEnabled
+  isInMergeQueue
+}`;
+
+function batchAlias(index: number): string {
+  return `t${index}`;
+}
+
+// GraphQL string literals share JSON's escaping rules.
+function graphqlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+function buildBatchPullRequestStatusSelections(entries: GitHubBatchPollEntry[]): string[] {
+  const aliases = entries.map(
+    (entry, index) => `  ${batchAlias(index)}: repository(owner: ${graphqlString(
+      entry.owner,
+    )}, name: ${graphqlString(entry.name)}) {
+    owner {
+      login
+    }
+    defaultBranchRef {
+      name
+    }
+    isFork
+    parent {
+      owner {
+        login
+      }
+      name
+    }
+    autoMergeAllowed
+    mergeCommitAllowed
+    squashMergeAllowed
+    rebaseMergeAllowed
+    viewerDefaultMergeMethod
+    pullRequests(headRefName: ${graphqlString(
+      entry.target.headRef,
+    )}, first: ${BATCH_PR_CANDIDATE_LIMIT}, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes {
+        ...PaseoPollPullRequest
+      }
+    }
+  }`,
+  );
+  const originAliases = entries.flatMap((entry, index) =>
+    entry.owner === entry.originOwner && entry.name === entry.originName
+      ? []
+      : [
+          `  origin${index}: repository(owner: ${graphqlString(
+            entry.originOwner,
+          )}, name: ${graphqlString(entry.originName)}) {
+    defaultBranchRef {
+      name
+    }
+  }`,
+        ],
+  );
+  return [...aliases, ...originAliases];
+}
+
+interface GitHubPollQuery {
+  name: string;
+  cwd: string;
+  targetCount: number;
+  selections(): string[];
+  fragments?: string;
+}
+
+interface GitHubPollResponse {
+  aliases: Record<string, unknown>;
+  stdout: string;
+  rateLimit: z.infer<typeof GitHubGraphqlRateLimitSchema> | null;
+  paused: boolean;
+}
+
+type GitHubPollReader = (query: GitHubPollQuery) => Promise<GitHubPollResponse>;
+
+function renderGitHubPollQuery(name: string, selections: string[], fragments = ""): string {
+  return `query ${name} {
+  rateLimit { limit remaining resetAt }
+${selections.join("\n")}
+}
+${fragments}`;
+}
+
+function buildBatchPullRequestChecksQuery(
+  entries: Array<{ owner: string; name: string; number: number }>,
+): string {
+  const aliases = entries.map(
+    (entry, index) => `  ${batchAlias(index)}: repository(owner: ${graphqlString(
+      entry.owner,
+    )}, name: ${graphqlString(entry.name)}) {
+    pullRequest(number: ${entry.number}) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100) {
+                nodes { ${GITHUB_POLL_CHECK_CONTEXT_FIELDS} }
+              }
+            }
+          }
+        }
+      }
+    }
+  }`,
+  );
+  return `query PaseoBatchPullRequestChecks {
+  rateLimit {
+    limit
+    remaining
+    resetAt
+  }
+${aliases.join("\n")}
+}`;
+}
+
+function toBatchStatusCheckRollupNode(node: unknown): unknown {
+  const parsed = BatchCheckRunContextSchema.safeParse(node);
+  if (!parsed.success) {
+    // StatusContext nodes already match the CLI rollup shape.
+    return node;
+  }
+  const { checkSuite, ...rest } = parsed.data;
+  return {
+    ...rest,
+    workflowName: checkSuite?.workflowRun?.workflow?.name ?? null,
+    checkSuite: { workflowRun: { databaseId: checkSuite?.workflowRun?.databaseId ?? null } },
+  };
+}
+
+function extractGraphqlBatchAliases(body: unknown): Record<string, unknown> | null {
+  if (!body || typeof body !== "object") {
+    return null;
+  }
+  const data = (body as Record<string, unknown>).data;
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+  return data as Record<string, unknown>;
+}
+
+function parseGraphqlBatchAliases(stdout: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout || "{}");
+  } catch {
+    return {};
+  }
+  return extractGraphqlBatchAliases(parsed) ?? {};
+}
+
+// gh exits non-zero when any aliased sub-query errors but still prints the
+// response body, so the healthy aliases in a batch are recoverable.
+function extractGraphqlBatchAliasesFromError(error: unknown): Record<string, unknown> | null {
+  if (!(error instanceof GitHubCommandError) || !error.stdout) {
+    return null;
+  }
+  try {
+    return extractGraphqlBatchAliases(JSON.parse(error.stdout));
+  } catch {
+    return null;
+  }
+}
+
+function parseGraphqlBatchRateLimit(
+  stdout: string,
+): z.infer<typeof GitHubGraphqlRateLimitSchema> | null {
+  try {
+    const aliases = extractGraphqlBatchAliases(JSON.parse(stdout));
+    const parsed = GitHubGraphqlRateLimitSchema.safeParse(aliases?.rateLimit);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 interface CacheEntry {
   value: unknown;
   expiresAt: number;
@@ -609,7 +969,7 @@ interface CacheEntry {
 
 interface GitHubServiceDependencies {
   runner: GitHubCommandRunner;
-  resolveGhPath: () => Promise<string | null>;
+  resolveGhPath: CachedCliPathResolver;
   now: () => number;
   /**
    * GitHub Enterprise host for a workspace, or null for github.com (where `gh`
@@ -617,11 +977,24 @@ interface GitHubServiceDependencies {
    * call routes to the workspace's instance instead of github.com.
    */
   resolveRepoHost: (cwd: string) => Promise<string | null>;
+  /**
+   * owner/name slug for a workspace, resolved offline from the origin remote.
+   * Batched PR status polls need the repository identity up front (GraphQL
+   * repository(owner:, name:) aliases), unlike `gh pr view` which resolves it
+   * per invocation.
+   */
+  resolveRepoSlug: (cwd: string) => Promise<string | null>;
+  /**
+   * owner/name of the origin remote on any host: an SSH alias or Enterprise
+   * host included, which `resolveRepoSlug` leaves to `gh`.
+   */
+  resolveOriginRepository: (cwd: string) => Promise<string | null>;
 }
 
 export interface GitHubCommandRunnerOptions {
   cwd: string;
   envOverlay?: Record<string, string>;
+  executablePath?: string;
 }
 
 export interface GitHubCommandResult {
@@ -653,6 +1026,7 @@ export interface SearchGitHubRepositoriesOptions {
 }
 
 export interface GitHubService extends ForgeService {
+  changeRequests: ChangeRequestSource;
   searchRepositories(options: SearchGitHubRepositoriesOptions): Promise<GitHubRepositorySummary[]>;
 }
 
@@ -677,6 +1051,18 @@ export class GitHubCommandError extends ForgeCommandError {
   }
 }
 
+class GitHubGraphqlPollPausedError extends Error {
+  readonly remaining: number;
+  readonly resetAt: string;
+
+  constructor(params: { remaining: number; resetAt: string }) {
+    super(`GitHub GraphQL polling paused until ${params.resetAt}`);
+    this.name = "GitHubGraphqlPollPausedError";
+    this.remaining = params.remaining;
+    this.resetAt = params.resetAt;
+  }
+}
+
 export class GitHubEnterpriseHostProbeError extends Error {
   readonly host: string;
   override readonly cause: Error;
@@ -695,6 +1081,8 @@ interface CreateGitHubServiceOptions {
   resolveGhPath?: () => Promise<string | null>;
   now?: () => number;
   resolveRepoHost?: (cwd: string) => Promise<string | null>;
+  resolveRepoSlug?: (cwd: string) => Promise<string | null>;
+  resolveOriginRepository?: (cwd: string) => Promise<string | null>;
 }
 
 type PullRequestCheckRunNode = z.infer<typeof PullRequestCheckRunNodeSchema>;
@@ -714,44 +1102,124 @@ interface InFlightCacheEntry {
   force: boolean;
 }
 
-interface GitHubPollTarget {
-  cwd: string;
-  headRef: string;
-  headSha?: string;
-  headRepositoryOwner?: string;
+interface GitHubPollTarget extends CurrentPullRequestLookup {
   retainCount: number;
-  timer: NodeJS.Timeout | null;
+  /** Absolute due time on the shared poll grid; null while a poll is in flight. */
+  nextDueAt: number | null;
+  /**
+   * When the in-flight poll cycle became due. The next cycle is anchored here
+   * rather than at completion time so slow requests don't drift the poll grid.
+   */
+  pollCycleStartedAt: number | null;
   latestStatus: CurrentPullRequestStatus | null;
   consecutiveErrors: number;
   callbacks: Set<(status: CurrentPullRequestStatus | null) => void>;
   errorCallbacks: Set<(error: unknown) => void>;
 }
 
+interface GitHubBatchPollEntry {
+  target: GitHubPollTarget;
+  host: string;
+  originOwner: string;
+  originName: string;
+  owner: string;
+  name: string;
+  headRepositoryOwner?: string;
+}
+
+interface PendingBatchPullRequestChecks {
+  entry: GitHubBatchPollEntry;
+  node: BatchPollPrNode;
+  repository: BatchPollRepository;
+  /** Frozen-checks cache key for non-open PRs, or null when checks may still change. */
+  cacheKey: string | null;
+}
+
+interface GitHubBatchDistribution {
+  pendingChecks: PendingBatchPullRequestChecks[];
+  legacyFallback: GitHubPollTarget[];
+  redirected: GitHubBatchPollEntry[];
+}
+
 interface ResolvedPullRequestCandidate {
   status: CurrentPullRequestStatus;
   headSha?: string;
   headRepositoryOwner?: string;
+  updatedAt?: string;
 }
 
 export function createGitHubService(options: CreateGitHubServiceOptions = {}): GitHubService {
   const ttlMs = options.ttlMs ?? DEFAULT_GITHUB_CACHE_TTL_MS;
   const deps: GitHubServiceDependencies = {
     runner: options.runner ?? runGhCommand,
-    resolveGhPath: options.resolveGhPath ?? resolveGhPath,
+    resolveGhPath: createCachedCliPathResolver(options.resolveGhPath ?? resolveGhPath),
     now: options.now ?? Date.now,
     resolveRepoHost: options.resolveRepoHost ?? resolveGitHubEnterpriseHost,
+    resolveRepoSlug: options.resolveRepoSlug ?? resolveGitHubSlugFromOrigin,
+    resolveOriginRepository: options.resolveOriginRepository ?? resolveOriginRepositoryPath,
   };
   // A resolved enterprise host is cached permanently; a null resolution (no
   // host, or the auth probe said no) expires so `gh auth login --hostname`
-  // run after the first probe is picked up without a daemon restart.
+  // run after the first probe is picked up without a daemon restart. The
+  // `resolved` marker survives a TTL refresh so poll batching can keep using
+  // the last known host synchronously while the refresh is in flight.
   const repoHostByCwd = new Map<
     string,
-    { promise: Promise<string | null>; expiresAt: number | null }
+    {
+      promise: Promise<string | null>;
+      expiresAt: number | null;
+      resolved?: { value: string | null };
+    }
+  >();
+  // owner/name from the origin remote, cached until invalidate() (which fires
+  // on remote changes) so batched polls can group targets synchronously. Null
+  // resolutions expire like the host cache's so transient git failures don't
+  // permanently degrade a cwd to per-target polling.
+  const repoSlugByCwd = new Map<
+    string,
+    {
+      promise: Promise<string | null>;
+      expiresAt: number | null;
+      resolved?: { value: string | null };
+    }
   >();
   const cache = new Map<string, CacheEntry>();
   const inFlight = new Map<string, InFlightCacheEntry>();
   const pollTargets = new Map<string, GitHubPollTarget>();
   const checkLogTailCache = new Map<string, { logTail: string; logTruncated: boolean }>();
+  // Rollup nodes for merged/closed PRs keyed by repo#number@headOid: their
+  // checks can no longer change, so each is fetched at most once per daemon run.
+  const frozenPullRequestChecksCache = new Map<string, unknown[]>();
+  const pollRepositoryRedirects = new Map<
+    string,
+    { owner: string; name: string; headRepositoryOwner: string }
+  >();
+  const pollPausedUntilByHost = new Map<string, number>();
+  const hostQueries = new Map<string, Promise<unknown>>();
+  const authenticatedWatchHosts = new Set<string>();
+  interface WatchedChecks {
+    headSha: string;
+    contexts: unknown[];
+  }
+  interface WatchedRequest {
+    host: string;
+    callbacks: Parameters<ChangeRequestSource["observe"]>[1];
+    nextDueAt: number;
+    checks?: {
+      startedAt: number;
+      result: Promise<WatchedChecks | undefined>;
+    };
+  }
+  const watchedRequests = new Map<string, WatchedRequest>();
+  const watchAuthProbeEnv = {
+    GH_TOKEN: "",
+    GITHUB_TOKEN: "",
+    GH_ENTERPRISE_TOKEN: "",
+    GITHUB_ENTERPRISE_TOKEN: "",
+  };
+  const watchPollMs = 15_000;
+  const rateLimitResetLoads = new Map<string, Promise<number | null>>();
+  let githubPollTimer: NodeJS.Timeout | null = null;
   let api!: GitHubService;
 
   async function cached<T>(params: {
@@ -815,8 +1283,11 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
       .resolveRepoHost(cwd)
       .then((host) => {
         const current = repoHostByCwd.get(cwd);
-        if (host === null && current?.promise === pending) {
-          current.expiresAt = deps.now() + REPO_HOST_NULL_TTL_MS;
+        if (current?.promise === pending) {
+          current.resolved = { value: host };
+          if (host === null) {
+            current.expiresAt = deps.now() + REPO_HOST_NULL_TTL_MS;
+          }
         }
         return host;
       })
@@ -826,25 +1297,98 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
         }
         throw error;
       });
-    repoHostByCwd.set(cwd, { promise: pending, expiresAt: null });
+    repoHostByCwd.set(cwd, {
+      promise: pending,
+      expiresAt: null,
+      ...(cachedHost?.resolved ? { resolved: cachedHost.resolved } : {}),
+    });
     return pending;
   }
 
-  async function run(args: string[], runOptions: GitHubCommandRunnerOptions): Promise<string> {
-    const ghPath = await deps.resolveGhPath();
-    if (!ghPath) {
+  function peekRepoHost(cwd: string): { settled: boolean; value: string | null } {
+    const entry = repoHostByCwd.get(cwd);
+    if (!entry) {
+      void resolveRepoHostCached(cwd).catch(() => {});
+      return { settled: false, value: null };
+    }
+    return entry.resolved
+      ? { settled: true, value: entry.resolved.value }
+      : { settled: false, value: null };
+  }
+
+  function resolveRepoSlugCached(cwd: string): Promise<string | null> {
+    const cachedSlug = repoSlugByCwd.get(cwd);
+    if (cachedSlug && (cachedSlug.expiresAt === null || deps.now() < cachedSlug.expiresAt)) {
+      return cachedSlug.promise;
+    }
+    // A null slug expires: resolveRepoSlug also returns null for transient git
+    // failures (lock contention, timeout), and a permanent null would silently
+    // pin this cwd to the legacy per-target poll path. The `resolved` marker
+    // survives the refresh so batching keeps the last known slug meanwhile.
+    const entry: {
+      promise: Promise<string | null>;
+      expiresAt: number | null;
+      resolved?: { value: string | null };
+    } = {
+      promise: deps
+        .resolveRepoSlug(cwd)
+        .then((slug) => {
+          if (repoSlugByCwd.get(cwd) === entry) {
+            entry.resolved = { value: slug };
+            if (slug === null) {
+              entry.expiresAt = deps.now() + REPO_HOST_NULL_TTL_MS;
+            }
+          }
+          return slug;
+        })
+        .catch(() => {
+          if (repoSlugByCwd.get(cwd) === entry) {
+            entry.resolved = { value: null };
+            entry.expiresAt = deps.now() + REPO_HOST_NULL_TTL_MS;
+          }
+          return null;
+        }),
+      expiresAt: null,
+      ...(cachedSlug?.resolved ? { resolved: cachedSlug.resolved } : {}),
+    };
+    repoSlugByCwd.set(cwd, entry);
+    return entry.promise;
+  }
+
+  function peekRepoSlug(cwd: string): { settled: boolean; value: string | null } {
+    const entry = repoSlugByCwd.get(cwd);
+    if (!entry) {
+      void resolveRepoSlugCached(cwd);
+      return { settled: false, value: null };
+    }
+    return entry.resolved
+      ? { settled: true, value: entry.resolved.value }
+      : { settled: false, value: null };
+  }
+
+  async function run(
+    args: string[],
+    runOptions: GitHubCommandRunnerOptions,
+    explicitHost?: string,
+  ): Promise<string> {
+    const initialGhPath = await deps.resolveGhPath();
+    if (!initialGhPath) {
       throw new GitHubCliMissingError();
     }
     // Route every gh invocation to the workspace's host. `gh api`/`graphql`
     // otherwise default to github.com regardless of the resolved repository,
     // which silently queries the wrong server on GitHub Enterprise. GH_HOST is
     // safe even for auto-routing subcommands because it matches the repo's host.
-    const host = await resolveRepoHostCached(runOptions.cwd);
-    const effectiveOptions: GitHubCommandRunnerOptions = host
+    const host = explicitHost ?? (await resolveRepoHostCached(runOptions.cwd));
+    const baseOptions: GitHubCommandRunnerOptions = host
       ? { ...runOptions, envOverlay: { ...runOptions.envOverlay, GH_HOST: host } }
       : runOptions;
     try {
-      const result = await deps.runner(args, effectiveOptions);
+      const result = await runWithResolvedCliPath({
+        resolvePath: deps.resolveGhPath,
+        createMissingError: () => new GitHubCliMissingError(),
+        run: (ghPath) => deps.runner(args, { ...baseOptions, executablePath: ghPath }),
+      });
       return result.stdout.trim();
     } catch (error) {
       throw githubCliRunner.normalizeError(error, {
@@ -868,12 +1412,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
     });
   }
 
-  function getPollTargetKey(target: {
-    cwd: string;
-    headRef: string;
-    headSha?: string;
-    headRepositoryOwner?: string;
-  }): string {
+  function getPollTargetKey(target: CurrentPullRequestLookup): string {
     return buildCacheKey({
       cwd: target.cwd,
       method: "getCurrentPullRequestStatus",
@@ -881,18 +1420,17 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
         headRef: target.headRef,
         headSha: target.headSha,
         headRepositoryOwner: target.headRepositoryOwner,
+        currentBranch: target.currentBranch,
       },
     });
   }
 
-  function updatePollTargetAfterSuccess(update: {
-    cwd: string;
-    headRef: string;
-    headSha?: string;
-    headRepositoryOwner?: string;
-    status: CurrentPullRequestStatus | null;
-    notify: boolean;
-  }): void {
+  function updatePollTargetAfterSuccess(
+    update: CurrentPullRequestLookup & {
+      status: CurrentPullRequestStatus | null;
+      notify: boolean;
+    },
+  ): void {
     const target = pollTargets.get(getPollTargetKey(update));
     if (!target) {
       return;
@@ -923,39 +1461,849 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
     if (target.retainCount <= 0) {
       return;
     }
-    if (target.timer) {
-      clearTimeout(target.timer);
+    const now = deps.now();
+    const baseline = target.pollCycleStartedAt ?? now;
+    target.pollCycleStartedAt = null;
+    const pauseUntil = getPollPauseUntil(target.cwd);
+    if (delayMs <= 0) {
+      target.nextDueAt = Math.max(now, pauseUntil);
+      armGitHubPollTimer();
+      return;
+    }
+    // Non-immediate polls snap to a shared time grid so targets converge on the
+    // same tick and one batched GraphQL request covers all of them. The next
+    // cycle anchors at the previous cycle's due time so slow requests don't
+    // drift the grid — but when the cycle overran its slot entirely, re-anchor
+    // at completion: scheduling in the past would poll back-to-back precisely
+    // when GitHub is slow or erroring.
+    const dueAt = alignGitHubPollTime(baseline + delayMs);
+    const nextDueAt = dueAt >= now ? dueAt : alignGitHubPollTime(now + delayMs);
+    target.nextDueAt = Math.max(nextDueAt, pauseUntil);
+    armGitHubPollTimer();
+  }
+
+  function getPollPauseUntil(cwd: string): number {
+    const host = peekRepoHost(cwd);
+    if (!host.settled) {
+      return 0;
+    }
+    const key = host.value ?? "github.com";
+    const pauseUntil = pollPausedUntilByHost.get(key) ?? 0;
+    if (pauseUntil <= deps.now()) {
+      pollPausedUntilByHost.delete(key);
+      return 0;
+    }
+    return pauseUntil;
+  }
+
+  function alignGitHubPollTime(dueAt: number): number {
+    return Math.ceil(dueAt / GITHUB_POLL_ALIGNMENT_MS) * GITHUB_POLL_ALIGNMENT_MS;
+  }
+
+  function armGitHubPollTimer(): void {
+    let earliest: number | null = null;
+    for (const target of pollTargets.values()) {
+      if (target.retainCount <= 0 || target.nextDueAt === null) {
+        continue;
+      }
+      if (earliest === null || target.nextDueAt < earliest) {
+        earliest = target.nextDueAt;
+      }
+    }
+    for (const watch of watchedRequests.values()) {
+      const dueAt = Math.max(watch.nextDueAt, pollPausedUntilByHost.get(watch.host) ?? 0);
+      if (Number.isFinite(dueAt) && (earliest === null || dueAt < earliest)) earliest = dueAt;
+    }
+    if (githubPollTimer) {
+      clearTimeout(githubPollTimer);
+      githubPollTimer = null;
+    }
+    if (earliest === null) {
+      return;
+    }
+    githubPollTimer = setTimeout(
+      () => {
+        githubPollTimer = null;
+        void flushDueGitHubPolls();
+      },
+      Math.max(0, earliest - deps.now()),
+    );
+  }
+
+  async function flushDueGitHubPolls(): Promise<void> {
+    const now = deps.now();
+    const due: GitHubPollTarget[] = [];
+    for (const target of pollTargets.values()) {
+      if (target.retainCount > 0 && target.nextDueAt !== null && target.nextDueAt <= now) {
+        target.nextDueAt = null;
+        target.pollCycleStartedAt = now;
+        due.push(target);
+      }
+    }
+    const exactGroups = new Map<string, string[]>();
+    for (const [url, watch] of watchedRequests) {
+      if (Math.max(watch.nextDueAt, pollPausedUntilByHost.get(watch.host) ?? 0) > now) continue;
+      watch.nextDueAt = Infinity;
+      const group = exactGroups.get(watch.host) ?? [];
+      group.push(url);
+      exactGroups.set(watch.host, group);
+    }
+    armGitHubPollTimer();
+
+    const legacyTargets: GitHubPollTarget[] = [];
+    const batchGroups = new Map<string, GitHubBatchPollEntry[]>();
+    for (const target of due) {
+      if (target.retainCount <= 0) {
+        continue;
+      }
+      const host = peekRepoHost(target.cwd);
+      const slug = peekRepoSlug(target.cwd);
+      if (!host.settled || !slug.settled) {
+        target.pollCycleStartedAt = null;
+        void Promise.all([
+          resolveRepoHostCached(target.cwd).catch(() => null),
+          resolveRepoSlugCached(target.cwd),
+        ]).then(() => {
+          if (target.retainCount > 0 && target.nextDueAt === null) {
+            // A non-zero delay rejoins the shared polling grid.
+            scheduleGitHubPollAfter(target, 1);
+          }
+          return undefined;
+        });
+        continue;
+      }
+      const [owner, name, extra] = slug.value?.split("/") ?? [];
+      // A cwd with no origin slug polls through the legacy per-target path;
+      // batch grouping needs a complete owner/name identity.
+      if (!owner || !name || extra !== undefined) {
+        legacyTargets.push(target);
+        continue;
+      }
+      const key = host.value ?? "github.com";
+      const group = batchGroups.get(key) ?? [];
+      group.push({
+        target,
+        host: key,
+        originOwner: owner,
+        originName: name,
+        owner,
+        name,
+      });
+      batchGroups.set(key, group);
     }
 
-    target.timer = setTimeout(() => {
-      target.timer = null;
-      void runGitHubPoll(target);
-    }, delayMs);
+    const hosts = new Set([...batchGroups.keys(), ...exactGroups.keys()]);
+    await Promise.all([
+      ...legacyTargets.map((target) => runGitHubPoll(target)),
+      ...[...hosts].map((host) =>
+        runGitHubPollWave(host, batchGroups.get(host) ?? [], exactGroups.get(host) ?? [], now),
+      ),
+    ]);
+  }
+
+  async function runGitHubPollWave(
+    host: string,
+    entries: GitHubBatchPollEntry[],
+    urls: string[],
+    startedAt: number,
+  ): Promise<void> {
+    const read = createCoDueGitHubPollReader(host);
+    if (urls.length && host !== "github.com" && !authenticatedWatchHosts.has(host)) {
+      const authenticating = urls.map((url) => [url, watchedRequests.get(url)] as const);
+      try {
+        await run(
+          ["auth", "status", "--hostname", host],
+          { cwd: process.cwd(), envOverlay: watchAuthProbeEnv },
+          host,
+        );
+        authenticatedWatchHosts.add(host);
+        urls = authenticating.flatMap(([url, watch]) =>
+          watch && watchedRequests.get(url) === watch ? [url] : [],
+        );
+      } catch (error) {
+        for (const [url, watch] of authenticating) {
+          if (!watch || watchedRequests.get(url) !== watch) continue;
+          watch.callbacks.error(error);
+          watch.nextDueAt = alignGitHubPollTime(deps.now() + watchPollMs);
+        }
+        armGitHubPollTimer();
+        urls = [];
+      }
+    }
+    const workspaceSlots = Math.min(
+      entries.length,
+      GITHUB_POLL_BATCH_MAX - Math.min(urls.length, Math.floor(GITHUB_POLL_BATCH_MAX / 2)),
+    );
+    const exactSlots = GITHUB_POLL_BATCH_MAX - workspaceSlots;
+    await Promise.all([
+      runGitHubPollGroup(entries, startedAt, read, workspaceSlots),
+      runWatchedChangeRequests(host, urls, startedAt, read, exactSlots),
+    ]);
+  }
+
+  function createCoDueGitHubPollReader(host: string): GitHubPollReader {
+    interface PendingQuery {
+      query: GitHubPollQuery;
+      resolve(response: GitHubPollResponse): void;
+      reject(error: unknown): void;
+    }
+    let pending: PendingQuery[] = [];
+
+    async function issue(batch: PendingQuery[]): Promise<void> {
+      const cwd = batch.length === 1 ? batch[0]!.query.cwd : process.cwd();
+      try {
+        const response = await runPollGraphql(
+          host,
+          () => {
+            const current = batch.flatMap(({ query }) => {
+              const selections = query.selections();
+              return selections.length ? [{ query, selections }] : [];
+            });
+            if (!current.length) throw new Error("GitHub poll targets were released.");
+            const name =
+              current.length === 1 ? current[0]!.query.name : "PaseoMixedPullRequestPoll";
+            const selections = current.flatMap((item) => item.selections);
+            const fragments = current.flatMap(({ query }) => query.fragments ?? []).join("\n");
+            const graphql = renderGitHubPollQuery(name, selections, fragments);
+            return run(["api", "graphql", "-f", `query=${graphql}`], { cwd }, host);
+          },
+          () => run(["api", "rate_limit"], { cwd }, host),
+        );
+        for (const task of batch) task.resolve(response);
+      } catch (error) {
+        for (const task of batch) task.reject(error);
+      }
+    }
+
+    return (query) =>
+      new Promise((resolve, reject) => {
+        if (!pending.length) {
+          queueMicrotask(() => {
+            const due = pending;
+            pending = [];
+            const targetCount = due.reduce((count, task) => count + task.query.targetCount, 0);
+            if (targetCount <= GITHUB_POLL_BATCH_MAX) issue(due);
+            else for (const task of due) issue([task]);
+          });
+        }
+        pending.push({ query, resolve, reject });
+      });
+  }
+
+  async function runWatchedChangeRequests(
+    host: string,
+    urls: string[],
+    startedAt: number,
+    read: GitHubPollReader,
+    firstBatchSize: number,
+  ): Promise<void> {
+    if (!urls.length) return;
+    const checks = new Map<string, (result?: WatchedChecks) => void>();
+    const watching = new Map(
+      urls.flatMap((url) => {
+        const watch = watchedRequests.get(url);
+        if (!watch) return [];
+        const result = new Promise<WatchedChecks | undefined>((resolve) =>
+          checks.set(url, resolve),
+        );
+        watch.checks = { startedAt, result };
+        return [[url, watch] as const];
+      }),
+    );
+    const isObserved = (url: string) =>
+      watching.has(url) && watchedRequests.get(url) === watching.get(url);
+    const cwd = process.cwd();
+    try {
+      const results = await readGitHubChangeRequests(urls, {
+        async read(selections) {
+          const response = await read({
+            name: "PaseoWatchedChangeRequests",
+            cwd,
+            targetCount: selections.length,
+            selections: () =>
+              selections.filter(({ url }) => isObserved(url)).map(({ graphql }) => graphql),
+          });
+          if (!response.rateLimit)
+            throw new Error("GitHub returned no rate limit for the polling request.");
+          const data = { ...response.aliases };
+          const errors = z
+            .array(z.object({ path: z.array(z.union([z.string(), z.number()])).optional() }))
+            .optional()
+            .parse(JSON.parse(response.stdout).errors);
+          for (const error of errors ?? []) {
+            const alias = error.path?.[0];
+            if (typeof alias !== "string")
+              throw new Error("GitHub could not complete the polling request.");
+            delete data[alias];
+          }
+          return data;
+        },
+        batchSize: GITHUB_POLL_BATCH_MAX,
+        onChecks: (url, headSha, contexts) => checks.get(url)!({ headSha, contexts }),
+        knownActivity: (url) => watching.get(url)?.callbacks.knownActivity?.(),
+        firstBatchSize,
+        isObserved,
+      });
+      for (const complete of checks.values()) complete();
+      await Promise.all(
+        [...watching].map(async ([url, watch]) => {
+          if (!isObserved(url)) return;
+          const result = results.get(url)!;
+          if (result instanceof Error) watch.callbacks.error(result);
+          else await watch.callbacks.snapshot(result);
+        }),
+      );
+    } catch (error) {
+      if (error instanceof GitHubAuthenticationError) authenticatedWatchHosts.delete(host);
+      for (const [url, watch] of watching) {
+        if (isObserved(url)) watch.callbacks.error(error);
+      }
+    } finally {
+      for (const complete of checks.values()) complete();
+      for (const watch of watching.values())
+        watch.nextDueAt = alignGitHubPollTime(deps.now() + watchPollMs);
+      armGitHubPollTimer();
+    }
+  }
+
+  async function runGitHubPollGroup(
+    entries: GitHubBatchPollEntry[],
+    startedAt: number,
+    read: GitHubPollReader,
+    firstBatchSize: number,
+  ): Promise<void> {
+    let start = 0;
+    let size = firstBatchSize;
+    while (start < entries.length) {
+      const chunk = entries.slice(start, start + size);
+      start += size;
+      size = GITHUB_POLL_BATCH_MAX;
+      if ((pollPausedUntilByHost.get(chunk[0]?.host ?? "") ?? 0) > deps.now()) {
+        return;
+      }
+      await runGitHubPollBatch(chunk, startedAt, read);
+    }
+  }
+
+  function pauseGitHubPollsAtReserve(
+    host: string,
+    rateLimit: z.infer<typeof GitHubGraphqlRateLimitSchema>,
+  ): boolean {
+    if (rateLimit.remaining > rateLimit.limit * GITHUB_GRAPHQL_RESERVE_RATIO) {
+      return false;
+    }
+    const resetAt = Date.parse(rateLimit.resetAt);
+    if (!Number.isFinite(resetAt)) {
+      return false;
+    }
+    pauseGitHubPollHostUntil(host, resetAt + GITHUB_GRAPHQL_RESET_GRACE_MS);
+    return true;
+  }
+
+  function pauseGitHubPollHostUntil(host: string, pauseUntil: number): void {
+    if (pauseUntil <= deps.now()) {
+      return;
+    }
+    const currentPause = pollPausedUntilByHost.get(host) ?? 0;
+    pollPausedUntilByHost.set(host, Math.max(currentPause, pauseUntil));
+    for (const target of pollTargets.values()) {
+      const targetHost = peekRepoHost(target.cwd);
+      if (!targetHost.settled || (targetHost.value ?? "github.com") !== host) {
+        continue;
+      }
+      target.pollCycleStartedAt = null;
+      target.nextDueAt = Math.max(target.nextDueAt ?? 0, pauseUntil);
+    }
+    armGitHubPollTimer();
+  }
+
+  function loadGitHubGraphqlResetAt(
+    host: string,
+    read: () => Promise<string>,
+  ): Promise<number | null> {
+    const existing = rateLimitResetLoads.get(host);
+    if (existing) return existing;
+    const pending = read()
+      .then(
+        (stdout) =>
+          GitHubRateLimitResponseSchema.parse(JSON.parse(stdout)).resources.graphql.reset * 1_000,
+      )
+      .catch(() => null)
+      .finally(() => {
+        if (rateLimitResetLoads.get(host) === pending) rateLimitResetLoads.delete(host);
+      });
+    rateLimitResetLoads.set(host, pending);
+    return pending;
+  }
+
+  function queueHostPoll<T>(host: string, poll: () => Promise<T>): Promise<T> {
+    const request = (hostQueries.get(host) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => {
+        const pauseUntil = pollPausedUntilByHost.get(host) ?? 0;
+        if (pauseUntil > deps.now()) {
+          throw new GitHubGraphqlPollPausedError({
+            remaining: 0,
+            resetAt: new Date(pauseUntil).toISOString(),
+          });
+        }
+        return poll();
+      });
+    hostQueries.set(host, request);
+    void request
+      .finally(() => {
+        if (hostQueries.get(host) === request) hostQueries.delete(host);
+      })
+      .catch(() => undefined);
+    return request;
+  }
+
+  function runPollGraphql(
+    host: string,
+    query: () => Promise<string>,
+    readReset: () => Promise<string>,
+  ) {
+    return queueHostPoll(host, async () => {
+      let stdout: string;
+      let aliases: Record<string, unknown>;
+      try {
+        stdout = await query();
+        aliases = parseGraphqlBatchAliases(stdout);
+      } catch (error) {
+        if (isGitHubRateLimitError(error)) {
+          await pauseGitHubPollAfterLimitError(host, readReset);
+          throw error;
+        }
+        const partial = extractGraphqlBatchAliasesFromError(error);
+        if (!partial) throw error;
+        stdout = error instanceof GitHubCommandError ? (error.stdout ?? "") : "";
+        aliases = partial;
+      }
+      const rateLimit = parseGraphqlBatchRateLimit(stdout);
+      const paused = rateLimit ? pauseGitHubPollsAtReserve(host, rateLimit) : false;
+      return { stdout, aliases, rateLimit, paused };
+    });
+  }
+
+  async function pauseGitHubPollAfterLimitError(host: string, readReset: () => Promise<string>) {
+    const resetAt = await loadGitHubGraphqlResetAt(host, readReset);
+    if (resetAt !== null) pauseGitHubPollHostUntil(host, resetAt + GITHUB_GRAPHQL_RESET_GRACE_MS);
+  }
+
+  function runWorkspacePollGraphql(entry: GitHubBatchPollEntry, args: string[]) {
+    const cwd = entry.target.cwd;
+    return runPollGraphql(
+      entry.host,
+      () => run(args, { cwd }, entry.host),
+      () => run(["api", "rate_limit"], { cwd }, entry.host),
+    );
+  }
+
+  async function runGitHubPollBatch(
+    entries: GitHubBatchPollEntry[],
+    startedAt: number,
+    read: GitHubPollReader,
+  ): Promise<void> {
+    const addressedEntries = entries.map(addressGitHubBatchEntry);
+    const firstEntry = addressedEntries[0];
+    if (!firstEntry) {
+      return;
+    }
+    const selections = buildBatchPullRequestStatusSelections(addressedEntries);
+    const document = {
+      name: "PaseoBatchPullRequestStatus",
+      cwd: firstEntry.target.cwd,
+      targetCount: addressedEntries.length,
+      selections: () => selections,
+      fragments: BATCH_PR_STATUS_FRAGMENT,
+    };
+    const args = [
+      "api",
+      "graphql",
+      "-f",
+      `query=${renderGitHubPollQuery(document.name, selections, document.fragments)}`,
+    ];
+    const response = await read(document).catch((error) => {
+      reportGitHubBatchError(addressedEntries, error);
+      return undefined;
+    });
+    if (!response) return;
+    if (response.paused && response.rateLimit) {
+      reportGitHubBatchError(
+        addressedEntries,
+        new GitHubGraphqlPollPausedError(response.rateLimit),
+      );
+      return;
+    }
+
+    const distribution = distributeGitHubPollBatch({
+      entries: addressedEntries,
+      aliases: response.aliases,
+      args,
+      startedAt,
+    });
+    if (distribution.pendingChecks.length > 0) {
+      await loadBatchPullRequestChecks(distribution.pendingChecks, startedAt);
+    }
+    await Promise.all(distribution.legacyFallback.map((target) => runGitHubPoll(target)));
+    if (distribution.redirected.length > 0) {
+      await runGitHubPollBatch(distribution.redirected, startedAt, read);
+    }
+  }
+
+  function reportGitHubBatchError(entries: GitHubBatchPollEntry[], error: unknown): void {
+    for (const entry of entries) {
+      updatePollTargetAfterError(entry.target, error);
+    }
+  }
+
+  function distributeGitHubPollBatch(input: {
+    entries: GitHubBatchPollEntry[];
+    aliases: Record<string, unknown>;
+    args: string[];
+    startedAt: number;
+  }): GitHubBatchDistribution {
+    const distribution: GitHubBatchDistribution = {
+      pendingChecks: [],
+      legacyFallback: [],
+      redirected: [],
+    };
+    for (const [index, entry] of input.entries.entries()) {
+      const aliasValue = input.aliases[batchAlias(index)];
+      const repository = aliasValue ? BatchPollRepositorySchema.safeParse(aliasValue) : null;
+      if (!repository?.success) {
+        updatePollTargetAfterError(
+          entry.target,
+          new GitHubCommandError({
+            args: input.args,
+            cwd: entry.target.cwd,
+            exitCode: null,
+            stderr: `GitHub batch PR status response is missing repository ${entry.owner}/${entry.name}`,
+          }),
+        );
+        continue;
+      }
+      if (repository.data.isFork && repository.data.parent) {
+        const forkOwner = repository.data.owner?.login ?? entry.owner;
+        pollRepositoryRedirects.set(batchRepositoryRedirectKey(entry), {
+          owner: repository.data.parent.owner.login,
+          name: repository.data.parent.name,
+          headRepositoryOwner: forkOwner,
+        });
+        distribution.redirected.push(entry);
+        continue;
+      }
+      const node = selectBatchPollNode(entry, repository.data);
+      if (!node) {
+        // Legacy fallback covers the two ways "no match" can be wrong: a fork
+        // whose PR lives in the parent repository, and a full candidate page —
+        // ten newer same-named fork PRs can crowd the checkout's own PR out of
+        // the first:N window, so absence is only conclusive on a partial page.
+        if (
+          repository.data.isFork ||
+          repository.data.pullRequests.nodes.length >= BATCH_PR_CANDIDATE_LIMIT
+        ) {
+          distribution.legacyFallback.push(entry.target);
+        } else {
+          finalizeBatchPollTarget({
+            entry,
+            node: null,
+            repository: repository.data,
+            rollup: null,
+            startedAt: input.startedAt,
+          });
+        }
+        continue;
+      }
+      if (
+        isTerminalOnDefaultBranch(entry, node, repository.data, input.aliases[`origin${index}`])
+      ) {
+        finalizeBatchPollTarget({
+          entry,
+          node: null,
+          repository: repository.data,
+          rollup: null,
+          startedAt: input.startedAt,
+        });
+        continue;
+      }
+      const frozenKey =
+        node.state !== "OPEN" && node.headRefOid.length > 0
+          ? `${entry.owner}/${entry.name}#${node.number}@${node.headRefOid}`
+          : null;
+      const cachedRollup = frozenKey ? frozenPullRequestChecksCache.get(frozenKey) : undefined;
+      if (frozenKey && cachedRollup) {
+        rememberFrozenPullRequestChecks(frozenKey, cachedRollup);
+        finalizeBatchPollTarget({
+          entry,
+          node,
+          repository: repository.data,
+          rollup: cachedRollup,
+          startedAt: input.startedAt,
+        });
+      } else {
+        distribution.pendingChecks.push({
+          entry,
+          node,
+          repository: repository.data,
+          cacheKey: frozenKey,
+        });
+      }
+    }
+    return distribution;
+  }
+
+  function isTerminalOnDefaultBranch(
+    entry: GitHubBatchPollEntry,
+    node: BatchPollPrNode,
+    repository: BatchPollRepository,
+    originAlias: unknown,
+  ): boolean {
+    if (node.state === "OPEN") {
+      return false;
+    }
+    const origin =
+      entry.owner === entry.originOwner && entry.name === entry.originName
+        ? repository
+        : GitHubDefaultBranchSchema.safeParse(originAlias).data;
+    return isOnDefaultBranch(entry.target, origin?.defaultBranchRef?.name);
+  }
+
+  function addressGitHubBatchEntry(entry: GitHubBatchPollEntry): GitHubBatchPollEntry {
+    const redirect = pollRepositoryRedirects.get(batchRepositoryRedirectKey(entry));
+    return redirect
+      ? {
+          ...entry,
+          owner: redirect.owner,
+          name: redirect.name,
+          headRepositoryOwner: redirect.headRepositoryOwner,
+        }
+      : entry;
+  }
+
+  function batchRepositoryRedirectKey(entry: GitHubBatchPollEntry): string {
+    return `${entry.host}\n${entry.originOwner}/${entry.originName}`;
+  }
+
+  function selectBatchPollNode(
+    entry: GitHubBatchPollEntry,
+    repository: BatchPollRepository,
+  ): BatchPollPrNode | null {
+    // Prefer the canonical owner from the response: the origin slug can carry
+    // stale casing or a pre-transfer owner that repository() redirects from.
+    const selfOwner = (repository.owner?.login ?? entry.owner).toLowerCase();
+    const headRepositoryOwner = entry.target.headRepositoryOwner ?? entry.headRepositoryOwner;
+    const nodeByCandidate = new Map<ResolvedPullRequestCandidate, BatchPollPrNode>();
+    const candidates: ResolvedPullRequestCandidate[] = [];
+    for (const node of repository.pullRequests.nodes) {
+      const candidate = toCurrentPullRequestCandidate(
+        toBatchCurrentPullRequestItem(node, undefined),
+        entry.target.headRef,
+      );
+      if (!candidate) {
+        continue;
+      }
+      // pullRequests(headRefName:) also matches forks whose branch shares the
+      // name. Without a fork-owner hint the workspace branch lives in this
+      // repository, so only self-owned heads are real candidates (mirrors
+      // `gh pr view` resolving the current branch's own PR).
+      if (!headRepositoryOwner && candidate.headRepositoryOwner?.toLowerCase() !== selfOwner) {
+        continue;
+      }
+      nodeByCandidate.set(candidate, node);
+      candidates.push(candidate);
+    }
+    const match = pickPullRequestCandidate({
+      candidates,
+      headRef: entry.target.headRef,
+      headSha: entry.target.headSha,
+      headRepositoryOwner,
+    });
+    return match ? (nodeByCandidate.get(match) ?? null) : null;
+  }
+
+  async function loadBatchPullRequestChecks(
+    pending: PendingBatchPullRequestChecks[],
+    startedAt: number,
+  ): Promise<void> {
+    const resolved = await Promise.all(
+      pending.map(async (item) => {
+        const { host, owner, name } = item.entry;
+        const url = `https://${host}/${owner.toLowerCase()}/${name.toLowerCase()}/pull/${item.node.number}`;
+        const watch = watchedRequests.get(url)?.checks;
+        if (!watch || watch.startedAt < startedAt) return item;
+        const checks = await watch.result;
+        if (!checks || checks.headSha !== item.node.headRefOid) return item;
+        finalizeBatchPullRequestChecks(item, checks.contexts, startedAt);
+        return null;
+      }),
+    );
+    pending = resolved.filter((item) => item !== null);
+    const firstItem = pending[0];
+    if (!firstItem) return;
+    const query = buildBatchPullRequestChecksQuery(
+      pending.map((item) => ({
+        owner: item.entry.owner,
+        name: item.entry.name,
+        number: item.node.number,
+      })),
+    );
+    const args = ["api", "graphql", "-f", `query=${query}`];
+    const response = await runWorkspacePollGraphql(firstItem.entry, args).catch((error) => {
+      for (const item of pending) updatePollTargetAfterError(item.entry.target, error);
+      return undefined;
+    });
+    if (!response) return;
+    const aliasData = response.aliases;
+
+    for (const [index, item] of pending.entries()) {
+      const aliasValue = aliasData[batchAlias(index)];
+      const parsed = aliasValue ? BatchChecksRepositorySchema.safeParse(aliasValue) : null;
+      if (!parsed?.success || !parsed.data.pullRequest) {
+        updatePollTargetAfterError(
+          item.entry.target,
+          new GitHubCommandError({
+            args,
+            cwd: item.entry.target.cwd,
+            exitCode: null,
+            stderr: `GitHub batch PR checks response is missing ${item.entry.owner}/${item.entry.name}#${item.node.number}`,
+          }),
+        );
+        continue;
+      }
+      const contexts =
+        parsed.data.pullRequest.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? [];
+      finalizeBatchPullRequestChecks(item, contexts, startedAt);
+    }
+  }
+
+  function finalizeBatchPullRequestChecks(
+    item: PendingBatchPullRequestChecks,
+    contexts: unknown[],
+    startedAt: number,
+  ): void {
+    const rollup = contexts.map(toBatchStatusCheckRollupNode);
+    // Freeze only fully terminal rollups so pending checks can still settle.
+    const hasPendingChecks = parseStatusCheckRollup(rollup).some(
+      (check) => check.status === "pending",
+    );
+    if (item.cacheKey && !hasPendingChecks) {
+      rememberFrozenPullRequestChecks(item.cacheKey, rollup);
+    }
+    finalizeBatchPollTarget({
+      entry: item.entry,
+      node: item.node,
+      repository: item.repository,
+      rollup,
+      startedAt,
+    });
+  }
+
+  function rememberFrozenPullRequestChecks(key: string, rollup: unknown[]): void {
+    frozenPullRequestChecksCache.delete(key);
+    frozenPullRequestChecksCache.set(key, rollup);
+    while (frozenPullRequestChecksCache.size > FROZEN_PR_CHECKS_CACHE_MAX_ENTRIES) {
+      const oldestKey = frozenPullRequestChecksCache.keys().next().value;
+      if (!oldestKey) {
+        break;
+      }
+      frozenPullRequestChecksCache.delete(oldestKey);
+    }
+  }
+
+  function finalizeBatchPollTarget(input: {
+    entry: GitHubBatchPollEntry;
+    node: BatchPollPrNode | null;
+    repository: BatchPollRepository;
+    rollup: unknown[] | null;
+    /** When this poll cycle became due; cache writes newer than this win. */
+    startedAt: number;
+  }): void {
+    const { entry, node, repository } = input;
+    let status: CurrentPullRequestStatus | null = null;
+    if (node) {
+      const facts: GitHubPullRequestStatusFacts = {
+        mergeStateStatus: node.mergeStateStatus ?? null,
+        autoMergeRequest: toGitHubAutoMergeRequest(node.autoMergeRequest),
+        viewerCanEnableAutoMerge: node.viewerCanEnableAutoMerge ?? false,
+        viewerCanDisableAutoMerge: node.viewerCanDisableAutoMerge ?? false,
+        viewerCanMergeAsAdmin: node.viewerCanMergeAsAdmin ?? false,
+        viewerCanUpdateBranch: node.viewerCanUpdateBranch ?? false,
+        repository: toGitHubRepositoryMergePolicy(repository),
+        isMergeQueueEnabled: node.isMergeQueueEnabled ?? false,
+        isInMergeQueue: node.isInMergeQueue ?? false,
+      };
+      const built = toCurrentPullRequestStatus(
+        toBatchCurrentPullRequestItem(node, input.rollup ?? undefined),
+        entry.target.headRef,
+      );
+      status = built ? { ...built, forgeSpecific: { forge: "github", ...facts } } : null;
+    }
+    const cacheKey = getPollTargetKey(entry.target);
+    // A direct or forced read can finish between this batch becoming due and
+    // its checks query returning. Its cache write is newer than this cycle, so
+    // converge on it instead of overwriting fresher data with the batch's.
+    const existing = cache.get(cacheKey);
+    if (existing && existing.expiresAt - ttlMs > input.startedAt) {
+      updatePollTargetAfterSuccess({
+        ...entry.target,
+        status: existing.value as CurrentPullRequestStatus | null,
+        notify: true,
+      });
+      return;
+    }
+    // Mirror the cached() write of getCurrentPullRequestStatus so direct reads
+    // between polls reuse the batch result instead of spawning gh again.
+    cache.set(cacheKey, { value: status, cwd: entry.target.cwd, expiresAt: deps.now() + ttlMs });
+    updatePollTargetAfterSuccess({
+      ...entry.target,
+      status,
+      notify: true,
+    });
   }
 
   async function runGitHubPoll(target: GitHubPollTarget): Promise<void> {
+    const cwd = target.cwd;
+    const host = peekRepoHost(cwd).value ?? "github.com";
     try {
-      await api.getCurrentPullRequestStatus({
-        cwd: target.cwd,
-        headRef: target.headRef,
-        headSha: target.headSha,
-        headRepositoryOwner: target.headRepositoryOwner,
-        reason: "self-heal-github",
+      await queueHostPoll(host, async () => {
+        try {
+          await api.getCurrentPullRequestStatus({
+            cwd,
+            headRef: target.headRef,
+            headSha: target.headSha,
+            headRepositoryOwner: target.headRepositoryOwner,
+            currentBranch: target.currentBranch,
+            reason: "self-heal-github",
+          });
+        } catch (error) {
+          if (isGitHubRateLimitError(error)) {
+            await pauseGitHubPollAfterLimitError(host, () =>
+              run(["api", "rate_limit"], { cwd }, host),
+            );
+          }
+          throw error;
+        }
       });
     } catch (error) {
-      target.consecutiveErrors += 1;
-      for (const callback of target.errorCallbacks) {
-        callback(error);
-      }
-      scheduleGitHubPoll(target);
+      updatePollTargetAfterError(target, error);
     }
   }
 
-  function closeGitHubPollTarget(target: GitHubPollTarget): void {
-    if (target.timer) {
-      clearTimeout(target.timer);
-      target.timer = null;
+  function updatePollTargetAfterError(target: GitHubPollTarget, error: unknown): void {
+    if (target.retainCount <= 0) {
+      return;
     }
+    target.consecutiveErrors += 1;
+    for (const callback of target.errorCallbacks) {
+      callback(error);
+    }
+    scheduleGitHubPoll(target);
+  }
+
+  function closeGitHubPollTarget(target: GitHubPollTarget): void {
+    target.nextDueAt = null;
+    target.pollCycleStartedAt = null;
     target.retainCount = 0;
     target.callbacks.clear();
     target.errorCallbacks.clear();
@@ -1048,14 +2396,11 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
     },
 
     defaultCheckoutRefs({ changeRequestNumber }) {
-      return [{ remoteName: "origin", remoteRef: `refs/pull/${changeRequestNumber}/head` }];
+      return buildPullHeadCheckoutRefs(changeRequestNumber);
     },
 
     buildPrLocalBranchName({ headRef, checkoutTarget }) {
-      const owner = checkoutTarget.isCrossRepository
-        ? normalizeGitHubOwnerForBranch(checkoutTarget.headOwnerLogin)
-        : null;
-      return owner ? `${owner}/${headRef}` : headRef;
+      return buildForkLocalBranchName({ headRef, ...checkoutTarget });
     },
 
     supportsCrossRepoCheckoutWithoutRefs: true,
@@ -1091,7 +2436,8 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
             PullRequestCheckoutTargetSchema,
             "{}",
           );
-          return toPullRequestCheckoutTarget(parsed);
+          const remoteNames = await listRemotesForRepository(input.cwd, `${owner}/${name}`);
+          return toPullRequestCheckoutTarget(parsed, remoteNames);
         },
       });
     },
@@ -1104,14 +2450,17 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
           headRef: input.headRef,
           headSha: input.headSha,
           headRepositoryOwner: input.headRepositoryOwner,
+          currentBranch: input.currentBranch,
         },
         readOptions: input,
         load: async () => {
-          const status = await resolveCurrentPullRequestView({
+          const status = await loadCurrentPullRequestView({
             cwd: input.cwd,
             headRef: input.headRef,
             headSha: input.headSha,
             headRepositoryOwner: input.headRepositoryOwner,
+            currentBranch: input.currentBranch,
+            resolveOriginRepo: () => resolveRepoSlugCached(input.cwd),
             run,
           });
           return addCurrentPullRequestGithubFacts({ cwd: input.cwd, status, run });
@@ -1122,6 +2471,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
           headRef: input.headRef,
           headSha: input.headSha,
           headRepositoryOwner: input.headRepositoryOwner,
+          currentBranch: input.currentBranch,
           status,
           notify: input.reason === "self-heal-github",
         });
@@ -1205,9 +2555,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
             await runGhJson(
               [
                 "api",
-                `${repoPath}/check-runs/${checkRunId}/annotations`,
-                "-f",
-                `per_page=${CHECK_ANNOTATION_PAGE_MAX}`,
+                `${repoPath}/check-runs/${checkRunId}/annotations?per_page=${CHECK_ANNOTATION_PAGE_MAX}`,
               ],
               {
                 cwd: input.cwd,
@@ -1225,9 +2573,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
               await runGhJson(
                 [
                   "api",
-                  `${repoPath}/actions/runs/${workflowRunId}/jobs`,
-                  "-f",
-                  `per_page=${ACTIONS_JOB_PAGE_MAX}`,
+                  `${repoPath}/actions/runs/${workflowRunId}/jobs?per_page=${ACTIONS_JOB_PAGE_MAX}`,
                 ],
                 {
                   cwd: input.cwd,
@@ -1247,15 +2593,14 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
                 run,
                 cache: checkLogTailCache,
               });
-              truncated ||= log.logTruncated;
+              truncated ||= log?.logTruncated ?? false;
               failedJobs.push({
                 jobId: job.jobId,
                 name: job.name,
                 status: job.status,
                 conclusion: job.conclusion,
                 url: job.url,
-                logTail: log.logTail,
-                logTruncated: log.logTruncated,
+                ...log,
               });
             }
           }
@@ -1298,26 +2643,34 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
         return parseRepositoryList(stdout, cloneProtocol);
       }
 
-      const [stdout, cloneProtocol] = await Promise.all([
-        run(
-          [
-            "search",
-            "repos",
-            query,
-            "--json",
-            "id,name,fullName,description,isPrivate,updatedAt,url",
-            "--sort",
-            "updated",
-            "--order",
-            "desc",
-            "--limit",
-            String(limit),
-          ],
-          { cwd: input.cwd },
-        ),
+      const searchArgs = [
+        "search",
+        "repos",
+        query,
+        "--json",
+        "id,name,fullName,description,isPrivate,updatedAt,url",
+        "--limit",
+        String(limit),
+      ];
+      const hasVisibilityFilter = /(?:^|\s)-?is:(?:public|private|internal)(?=\s|$)/i.test(query);
+      // The general search can hit its limit before returning a single private match.
+      const [stdout, privateStdout, cloneProtocol] = await Promise.all([
+        run([...searchArgs, "--sort", "updated", "--order", "desc"], { cwd: input.cwd }),
+        hasVisibilityFilter
+          ? "[]"
+          : run([...searchArgs, "--visibility=private"], { cwd: input.cwd }),
         resolveConfiguredCloneProtocol(input.cwd, run),
       ]);
-      return parseRepositorySearch(stdout, cloneProtocol);
+      const repositories = parseRepositorySearch(stdout, cloneProtocol);
+      const privateMatches = parseRepositorySearch(privateStdout, cloneProtocol);
+      const ranked = new Map(
+        [
+          ...privateMatches,
+          ...repositories.filter((repository) => repository.visibility === "private"),
+          ...repositories,
+        ].map((repository) => [repository.id, repository]),
+      );
+      return [...ranked.values()].slice(0, limit);
     },
 
     async searchIssuesAndPrs(input) {
@@ -1447,12 +2800,12 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
         args,
         { cwd: input.cwd },
         z.object({
-          url: z.string(),
+          html_url: z.string(),
           number: z.number(),
         }),
         "{}",
       );
-      return parsed;
+      return { url: parsed.html_url, number: parsed.number };
     },
 
     async mergePullRequest(input) {
@@ -1480,6 +2833,26 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
         envOverlay: { GH_PROMPT_DISABLED: "1" },
       });
       return { success: true };
+    },
+
+    getReferenceRepository(input) {
+      return cached({
+        cwd: input.cwd,
+        method: "getReferenceRepository",
+        args: {},
+        readOptions: input,
+        load: async () => {
+          const repo = await deps.resolveOriginRepository(input.cwd);
+          if (!repo) {
+            return null;
+          }
+          // A failed lookup must reject: "no parent" is cached as a final answer.
+          const view = await readGitHubRepoView({ cwd: input.cwd, repo, run });
+          const parentOwner = view.parent?.owner?.login;
+          const parentName = view.parent?.name;
+          return parentOwner && parentName ? `${parentOwner}/${parentName}` : null;
+        },
+      });
     },
 
     isAuthenticated(input) {
@@ -1514,14 +2887,20 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
           headRef: input.headRef,
           headSha: input.headSha,
           headRepositoryOwner: input.headRepositoryOwner,
+          currentBranch: input.currentBranch,
           retainCount: 0,
-          timer: null,
+          nextDueAt: null,
+          pollCycleStartedAt: null,
           latestStatus: null,
           consecutiveErrors: 0,
           callbacks: new Set(),
           errorCallbacks: new Set(),
         };
         pollTargets.set(key, target);
+        // Warm the host and slug caches so the first poll flush can already
+        // batch this target instead of taking the legacy per-target path.
+        void resolveRepoHostCached(input.cwd).catch(() => {});
+        void resolveRepoSlugCached(input.cwd);
       }
 
       const isNewlyRetained = target.retainCount === 0;
@@ -1557,6 +2936,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
           }
           closeGitHubPollTarget(target);
           pollTargets.delete(key);
+          armGitHubPollTimer();
         },
       };
     },
@@ -1574,25 +2954,56 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
           inFlight.delete(key);
         }
       }
-      // Drop the cached host so a changed remote re-resolves GH_HOST instead of
-      // routing later gh calls to the previous instance.
+      // Drop the cached host and slug so a changed remote re-resolves GH_HOST
+      // and the batch-poll repository identity instead of reusing stale ones.
       repoHostByCwd.delete(input.cwd);
+      repoSlugByCwd.delete(input.cwd);
+    },
+
+    changeRequests: {
+      resolve: resolveGitHubChangeRequest,
+      describe: describeGitHubChangeRequest,
+      observe(url, callbacks) {
+        const host = githubChangeRequestHost(url);
+        const watch = { host, callbacks, nextDueAt: deps.now() + 25 };
+        const resetAt = pollPausedUntilByHost.get(host) ?? 0;
+        if (resetAt > deps.now())
+          queueMicrotask(() => {
+            if (watchedRequests.get(url) === watch) {
+              callbacks.error(
+                new GitHubGraphqlPollPausedError({
+                  remaining: 0,
+                  resetAt: new Date(resetAt).toISOString(),
+                }),
+              );
+            }
+          });
+        watchedRequests.set(url, watch);
+        armGitHubPollTimer();
+        return () => {
+          if (watchedRequests.get(url) === watch) watchedRequests.delete(url);
+          armGitHubPollTimer();
+        };
+      },
     },
 
     dispose() {
+      if (githubPollTimer) {
+        clearTimeout(githubPollTimer);
+        githubPollTimer = null;
+      }
       for (const target of pollTargets.values()) {
         closeGitHubPollTarget(target);
       }
       pollTargets.clear();
+      watchedRequests.clear();
+      pollRepositoryRedirects.clear();
+      pollPausedUntilByHost.clear();
+      rateLimitResetLoads.clear();
     },
   };
 
   return api;
-}
-
-function normalizeGitHubOwnerForBranch(owner: string | null): string | null {
-  const normalized = owner?.trim().toLowerCase() ?? "";
-  return /^[a-z0-9-]+$/.test(normalized) ? normalized : null;
 }
 
 function getGithubStatusFacts(
@@ -1762,7 +3173,8 @@ const githubCliRunner = createForgeCliRunner({
   timeoutMs: GITHUB_COMMAND_TIMEOUT_MS,
   isAuthFailureText,
   errorClasses: {
-    isAlreadyClassified: (candidate) => candidate instanceof GitHubAuthenticationError,
+    isAlreadyClassified: (candidate) =>
+      candidate instanceof GitHubAuthenticationError || candidate instanceof GitHubCliMissingError,
     isCommandError: (candidate): candidate is GitHubCommandError =>
       candidate instanceof GitHubCommandError,
     createAuthError: (stderr) => new GitHubAuthenticationError({ stderr }),
@@ -1877,13 +3289,44 @@ function isStatusCheckRollupPermissionError(error: unknown): boolean {
   return error.stderr.toLowerCase().includes("statuscheckrollup");
 }
 
-async function resolveCurrentPullRequestView(options: {
-  cwd: string;
-  headRef: string;
-  headSha?: string;
-  headRepositoryOwner?: string;
-  run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
-}): Promise<CurrentPullRequestStatus | null> {
+function isGitHubRateLimitError(error: unknown): boolean {
+  return (
+    error instanceof GitHubCommandError &&
+    /(?:rate limit|rate_limit).*(?:exceed|exhaust)|(?:exceed|exhaust).*rate limit/i.test(
+      error.stderr,
+    )
+  );
+}
+
+async function loadCurrentPullRequestView(
+  options: CurrentPullRequestLookup & {
+    resolveOriginRepo(): Promise<string | null>;
+    run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
+  },
+): Promise<CurrentPullRequestStatus | null> {
+  let repoRead: ReturnType<typeof getGitHubRepoView> | undefined;
+  const readRepo = () => (repoRead ??= getGitHubRepoView(options));
+  const status = await resolveCurrentPullRequestView({ ...options, readRepo });
+  if (!status || status.state === "open") {
+    return status;
+  }
+
+  const originRepo = await options.resolveOriginRepo();
+  const repo = await repoRead;
+  const repoName = repo?.owner?.login && repo.name ? `${repo.owner.login}/${repo.name}` : null;
+  const origin =
+    originRepo && originRepo.toLowerCase() !== repoName?.toLowerCase()
+      ? await getGitHubRepoView({ ...options, repo: originRepo })
+      : await readRepo();
+  return isOnDefaultBranch(options, origin?.defaultBranchRef?.name) ? null : status;
+}
+
+async function resolveCurrentPullRequestView(
+  options: CurrentPullRequestLookup & {
+    readRepo(): Promise<z.infer<typeof GitHubRepoViewSchema> | null>;
+    run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
+  },
+): Promise<CurrentPullRequestStatus | null> {
   const viewCandidate = await tryCurrentPullRequestView(options);
   const viewMatch = viewCandidate
     ? pickPullRequestCandidate({
@@ -1893,42 +3336,118 @@ async function resolveCurrentPullRequestView(options: {
         headRepositoryOwner: options.headRepositoryOwner,
       })
     : null;
-  if (viewMatch) {
+  if (viewMatch?.status.state === "open") {
     return viewMatch.status;
   }
 
-  let listHeadRef = options.headRef;
-  let listRepo: string | undefined;
   let headRepositoryOwner = options.headRepositoryOwner;
 
   if (!headRepositoryOwner) {
-    const repo = await getGitHubRepoView(options);
+    const repo = await options.readRepo();
     const forkOwner = repo?.owner?.login;
     const parentOwner = repo?.parent?.owner?.login;
     const parentName = repo?.parent?.name;
     if (!forkOwner) {
-      return null;
+      return viewMatch?.status ?? null;
     }
     if (parentOwner && parentName) {
-      listHeadRef = `${forkOwner}:${options.headRef}`;
-      listRepo = `${parentOwner}/${parentName}`;
+      return resolveForkPullRequestView({
+        ...options,
+        forkOwner,
+        viewMatch,
+        repo: `${parentOwner}/${parentName}`,
+      });
     }
     headRepositoryOwner = forkOwner;
   }
 
   const candidates = await listCurrentPullRequestCandidates({
     cwd: options.cwd,
-    headRef: listHeadRef,
+    headRef: options.headRef,
     run: options.run,
-    repo: listRepo,
   });
   const match = pickPullRequestCandidate({
-    candidates,
+    candidates: viewMatch ? [...candidates, viewMatch] : candidates,
     headRef: options.headRef,
     headSha: options.headSha,
     headRepositoryOwner,
   });
   return match?.status ?? null;
+}
+
+// A fork checkout's pull request lives in the parent repository, where only
+// its head repository tells it apart from every other fork's pull request on
+// the same branch name. `gh pr list --head` cannot ask that question: it
+// forwards the whole value as a head branch name, so "owner:branch" matches
+// nothing (cli/cli#10945), and the bare branch name loses a common name like
+// `main` among the other forks crowding the candidate page. The REST pulls
+// endpoint is the only lookup that takes a head repository, so it names the
+// pull requests and the ordinary view path reads each one's status.
+async function resolveForkPullRequestView(options: {
+  cwd: string;
+  headRef: string;
+  headSha?: string;
+  forkOwner: string;
+  viewMatch: ResolvedPullRequestCandidate | null;
+  repo: string;
+  run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
+}): Promise<CurrentPullRequestStatus | null> {
+  const numbers = await listForkPullRequestNumbers(options);
+  const candidates = await Promise.all(
+    numbers.map((number) =>
+      tryCurrentPullRequestView({
+        cwd: options.cwd,
+        headRef: options.headRef,
+        run: options.run,
+        args: ["pr", "view", String(number), "--repo", options.repo],
+      }),
+    ),
+  );
+  const match = pickPullRequestCandidate({
+    candidates: [
+      ...candidates.filter(
+        (candidate): candidate is ResolvedPullRequestCandidate =>
+          candidate !== null && candidate.headRepositoryOwner === options.forkOwner,
+      ),
+      ...(options.viewMatch ? [options.viewMatch] : []),
+    ],
+    headRef: options.headRef,
+    headSha: options.headSha,
+  });
+  return match?.status ?? null;
+}
+
+// The endpoint answers with the fork branch's pull requests, newest first, so
+// a branch reused for several attempts can carry the checkout's head commit on
+// an older one. Those are read first, and the rest of the window is filled
+// newest-first, so the full read stays bounded without dropping the attempt the
+// checkout is actually sitting on.
+async function listForkPullRequestNumbers(options: {
+  cwd: string;
+  headRef: string;
+  headSha?: string;
+  forkOwner: string;
+  repo: string;
+  run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
+}): Promise<number[]> {
+  const query = new URLSearchParams({
+    state: "all",
+    per_page: String(FORK_PR_PAGE_SIZE),
+    head: `${options.forkOwner}:${options.headRef}`,
+  });
+  const args = ["api", `repos/${options.repo}/pulls?${query.toString()}`];
+  const stdout = await options.run(args, { cwd: options.cwd });
+  const refs = parseGitHubJsonOutput(stdout, ForkPullRequestRefsSchema, {
+    args,
+    cwd: options.cwd,
+    emptyFallback: "[]",
+  });
+  function carriesHeadSha(ref: (typeof refs)[number]): boolean {
+    return options.headSha !== undefined && ref.head?.sha === options.headSha;
+  }
+  return [...refs.filter(carriesHeadSha), ...refs.filter((ref) => !carriesHeadSha(ref))]
+    .slice(0, FORK_PR_VIEW_LIMIT)
+    .map((ref) => ref.number);
 }
 
 async function addCurrentPullRequestGithubFacts(options: {
@@ -1990,16 +3509,18 @@ async function loadPullRequestGithubFacts(options: {
 async function tryCurrentPullRequestView(options: {
   cwd: string;
   headRef: string;
+  args?: string[];
   run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
 }): Promise<ResolvedPullRequestCandidate | null> {
+  const args = options.args ?? ["pr", "view"];
   try {
     const stdout = await runCurrentPullRequestStatusCommand({
       cwd: options.cwd,
       run: options.run,
-      args: ["pr", "view"],
+      args,
     });
     return parseCurrentPullRequestCandidate(stdout, options.headRef, {
-      args: ["pr", "view", "--json", CURRENT_PR_STATUS_FIELDS],
+      args: [...args, "--json", CURRENT_PR_STATUS_FIELDS],
       cwd: options.cwd,
     });
   } catch (error) {
@@ -2014,13 +3535,8 @@ async function listCurrentPullRequestCandidates(options: {
   cwd: string;
   headRef: string;
   run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
-  repo?: string;
 }): Promise<ResolvedPullRequestCandidate[]> {
-  const args = ["pr", "list"];
-  if (options.repo) {
-    args.push("--repo", options.repo);
-  }
-  args.push("--state", "all", "--head", options.headRef, "--limit", "10");
+  const args = ["pr", "list", "--state", "all", "--head", options.headRef, "--limit", "10"];
   try {
     const stdout = await runCurrentPullRequestStatusCommand({
       cwd: options.cwd,
@@ -2072,20 +3588,79 @@ async function resolveGitHubSlugFromOrigin(cwd: string): Promise<string | null> 
   return parseGitHubRemoteUrl(stdout.trim())?.repo ?? null;
 }
 
-async function getGitHubRepoView(options: {
-  cwd: string;
-  run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
-}): Promise<z.infer<typeof GitHubRepoViewSchema> | null> {
-  const args = ["repo", "view", "--json", "owner,name,parent"];
+async function resolveOriginRepositoryPath(cwd: string): Promise<string | null> {
+  let stdout: string;
   try {
-    const stdout = await options.run(args, {
-      cwd: options.cwd,
-    });
-    return parseGitHubJsonOutput(stdout, GitHubRepoViewSchema, {
-      args,
-      cwd: options.cwd,
-      emptyFallback: "{}",
-    });
+    ({ stdout } = await runGitCommand(["config", "--get", "remote.origin.url"], {
+      cwd,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      timeout: GIT_ORIGIN_URL_READ_TIMEOUT_MS,
+    }));
+  } catch {
+    return null;
+  }
+  const location = parseGitRemoteLocation(stdout.trim());
+  return location ? (parseGitHubRemoteIdentity(location.path)?.repo ?? null) : null;
+}
+
+async function listRemotesForRepository(cwd: string, repo: string): Promise<string[]> {
+  let stdout: string;
+  try {
+    ({ stdout } = await runGitCommand(["config", "--get-regexp", "^remote\\..+\\.url$"], {
+      cwd,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      timeout: GIT_ORIGIN_URL_READ_TIMEOUT_MS,
+      acceptExitCodes: [0, 1],
+    }));
+  } catch {
+    return [];
+  }
+  const wanted = repo.toLowerCase();
+  const remoteNames: string[] = [];
+  for (const line of stdout.split("\n")) {
+    const [key, url] = line.trim().split(/\s+/u);
+    if (!key || !url) continue;
+    const location = parseGitRemoteLocation(url);
+    const remoteRepo = location ? parseGitHubRemoteIdentity(location.path)?.repo : undefined;
+    if (remoteRepo?.toLowerCase() === wanted) {
+      remoteNames.push(key.slice("remote.".length, -".url".length));
+    }
+  }
+  return remoteNames;
+}
+
+interface GitHubRepoViewOptions {
+  cwd: string;
+  /** owner/name to ask about; `gh` picks the default repository for the directory when absent. */
+  repo?: string;
+  run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
+}
+
+async function readGitHubRepoView(
+  options: GitHubRepoViewOptions,
+): Promise<z.infer<typeof GitHubRepoViewSchema>> {
+  const args = [
+    "repo",
+    "view",
+    ...(options.repo ? [options.repo] : []),
+    "--json",
+    "owner,name,parent,defaultBranchRef",
+  ];
+  const stdout = await options.run(args, {
+    cwd: options.cwd,
+  });
+  return parseGitHubJsonOutput(stdout, GitHubRepoViewSchema, {
+    args,
+    cwd: options.cwd,
+    emptyFallback: "{}",
+  });
+}
+
+async function getGitHubRepoView(
+  options: GitHubRepoViewOptions,
+): Promise<z.infer<typeof GitHubRepoViewSchema> | null> {
+  try {
+    return await readGitHubRepoView(options);
   } catch (error) {
     // A missing CLI or an auth failure must surface as its typed class so the
     // caller reports the real problem; only a genuine "not a resolvable repo"
@@ -2179,6 +3754,30 @@ function toGitHubRepositoryMergePolicy(
   };
 }
 
+// Reshape a batched GraphQL PR node into the gh CLI JSON shape so candidate
+// picking and status construction stay shared with the per-target path.
+function toBatchCurrentPullRequestItem(
+  node: BatchPollPrNode,
+  statusCheckRollup: unknown[] | undefined,
+): CurrentPullRequestStatusItem {
+  return {
+    number: node.number,
+    url: node.url,
+    title: node.title,
+    state: node.state,
+    isDraft: node.isDraft ?? false,
+    baseRefName: node.baseRefName,
+    headRefName: node.headRefName,
+    ...(node.headRefOid ? { headRefOid: node.headRefOid } : {}),
+    updatedAt: node.updatedAt,
+    mergedAt: node.mergedAt ?? null,
+    ...(statusCheckRollup ? { statusCheckRollup } : {}),
+    reviewDecision: node.reviewDecision,
+    mergeable: node.mergeable,
+    headRepositoryOwner: node.headRepositoryOwner,
+  };
+}
+
 function toCurrentPullRequestCandidate(
   item: CurrentPullRequestStatusItem,
   fallbackHeadRefName: string,
@@ -2191,6 +3790,7 @@ function toCurrentPullRequestCandidate(
   const headSha = item.headRefOid;
   return {
     status,
+    updatedAt: item.updatedAt,
     ...(headSha ? { headSha } : {}),
     ...(headRepositoryOwner ? { headRepositoryOwner } : {}),
   };
@@ -2212,12 +3812,6 @@ function pickPullRequestCandidate(options: {
 }): ResolvedPullRequestCandidate | null {
   const matching = options.candidates.filter((candidate) => {
     if (!isCandidateForHeadRef(candidate, options.headRef)) {
-      return false;
-    }
-    if (
-      candidate.status.state !== "open" &&
-      (!options.headSha || candidate.headSha !== options.headSha)
-    ) {
       return false;
     }
     if (!options.headRepositoryOwner) {
@@ -2245,17 +3839,17 @@ function comparePullRequestCandidatePreference(
   if (leftExact !== rightExact) {
     return leftExact ? -1 : 1;
   }
-  return 0;
+  return (
+    (right.updatedAt ?? "").localeCompare(left.updatedAt ?? "") ||
+    (right.status.number ?? 0) - (left.status.number ?? 0)
+  );
 }
 
 function getPullRequestStateRank(status: CurrentPullRequestStatus): number {
-  if (status.state === "open" || status.isDraft) {
+  if (status.state === "open") {
     return 0;
   }
-  if (status.state === "merged") {
-    return 1;
-  }
-  return 2;
+  return 1;
 }
 
 type GitHubCloneProtocol = "https" | "ssh";
@@ -2337,22 +3931,32 @@ function normalizeRepositorySummary(repository: {
   };
 }
 
+// A fork has its own pull request numbers, so the pull request ref is fetched only from the
+// remotes that point at the repository it was looked up in. Without such a remote, origin
+// and then upstream are tried.
 function toPullRequestCheckoutTarget(
   parsed: z.infer<typeof PullRequestCheckoutTargetSchema>,
+  repositoryRemoteNames: string[],
 ): PullRequestCheckoutTarget {
   const pullRequest = parsed.data.repository.pullRequest;
   if (!pullRequest) {
     throw new Error("Pull request not found");
   }
+  const remoteNames =
+    repositoryRemoteNames.length > 0 ? repositoryRemoteNames : ["origin", "upstream"];
   return {
     number: pullRequest.number,
     baseRefName: pullRequest.baseRefName,
     headRefName: pullRequest.headRefName,
-    checkoutRefs: [{ remoteName: "origin", remoteRef: `refs/pull/${pullRequest.number}/head` }],
+    checkoutRefs: remoteNames.map((remoteName) => ({
+      remoteName,
+      remoteRef: `refs/pull/${pullRequest.number}/head`,
+    })),
     headOwnerLogin: pullRequest.headRepositoryOwner?.login || null,
     headRepositorySshUrl: pullRequest.headRepository?.sshUrl || null,
     headRepositoryUrl: pullRequest.headRepository?.url || null,
     isCrossRepository: pullRequest.isCrossRepository,
+    headRefKind: "branch",
   };
 }
 
@@ -2658,7 +4262,7 @@ async function getCachedCheckLogTail(input: {
   job: CheckFailedJob & { completedAt?: string };
   run: (args: string[], options: GitHubCommandRunnerOptions) => Promise<string>;
   cache: Map<string, { logTail: string; logTruncated: boolean }>;
-}): Promise<{ logTail: string; logTruncated: boolean }> {
+}): Promise<{ logTail: string; logTruncated: boolean } | undefined> {
   const key = `${input.job.jobId}:${input.job.completedAt ?? ""}`;
   const cached = input.cache.get(key);
   if (cached) {
@@ -2667,11 +4271,13 @@ async function getCachedCheckLogTail(input: {
     return cached;
   }
 
-  const capped = capCheckLogTail(
-    await input.run(["api", `${input.repoPath}/actions/jobs/${input.job.jobId}/logs`], {
-      cwd: input.cwd,
-    }),
-  );
+  const log = await input
+    .run(["api", `${input.repoPath}/actions/jobs/${input.job.jobId}/logs`], { cwd: input.cwd })
+    .catch(() => undefined);
+  if (log === undefined) {
+    return undefined;
+  }
+  const capped = capCheckLogTail(log);
   input.cache.set(key, capped);
   while (input.cache.size > CHECK_LOG_TAIL_CACHE_MAX_ENTRIES) {
     const oldestKey = input.cache.keys().next().value;
@@ -2799,6 +4405,7 @@ function toCurrentPullRequestStatus(
     state,
     baseRefName: item.baseRefName,
     headRefName: item.headRefName || fallbackHeadRefName,
+    ...(item.headRefOid ? { headSha: item.headRefOid } : {}),
     isMerged: mergedAt !== null,
     isDraft: item.isDraft ?? false,
     mergeable: item.mergeable,
@@ -2862,14 +4469,14 @@ function parseGitHubPullRequestRepo(url: string): { owner: string; name: string 
   }
 }
 
-export function parseStatusCheckRollup(value: unknown): PullRequestCheck[] {
+export function parseStatusCheckRollup(value: unknown, nowMs = Date.now()): PullRequestCheck[] {
   const directContexts = PullRequestStatusCheckRollupArraySchema.safeParse(value);
   if (!directContexts.success) {
     const legacyContexts = LegacyPullRequestStatusCheckRollupSchema.safeParse(value);
     if (!legacyContexts.success) {
       return [];
     }
-    return parseStatusCheckRollup(legacyContexts.data.contexts);
+    return parseStatusCheckRollup(legacyContexts.data.contexts, nowMs);
   }
 
   const dedupedChecks = new Map<string, PullRequestCheck & { recency: number }>();
@@ -2878,7 +4485,7 @@ export function parseStatusCheckRollup(value: unknown): PullRequestCheck[] {
     if (!parsed.success) {
       continue;
     }
-    const check = buildPullRequestCheck(parsed.data);
+    const check = buildPullRequestCheck(parsed.data, nowMs);
     if (!check) {
       continue;
     }
@@ -2893,6 +4500,7 @@ export function parseStatusCheckRollup(value: unknown): PullRequestCheck[] {
 
 function buildPullRequestCheck(
   context: z.infer<typeof PullRequestStatusCheckRollupNodeSchema>,
+  nowMs: number,
 ): (PullRequestCheck & { recency: number }) | null {
   if (context.__typename === "CheckRun") {
     return {
@@ -2906,7 +4514,7 @@ function buildPullRequestCheck(
       ...(typeof context.checkSuite?.workflowRun?.databaseId === "number"
         ? { workflowRunId: context.checkSuite.workflowRun.databaseId }
         : {}),
-      ...formatCheckRunDuration(context),
+      ...formatCheckRunDuration(context, nowMs),
       recency: getCheckRunRecency(context),
     };
   }
@@ -2965,13 +4573,26 @@ function getCheckRunRecency(context: PullRequestCheckRunNode): number {
   return parseOptionalTime(context.completedAt ?? context.startedAt ?? null);
 }
 
-function formatCheckRunDuration(context: PullRequestCheckRunNode): { duration?: string } {
+/**
+ * How long the check ran for. A finished run measures to its completion; a run still
+ * going measures to now, so a client can say how long it has been waiting instead of
+ * showing nothing. Raw timestamps never reach the client, so this is where the choice
+ * between the two has to be made.
+ */
+function formatCheckRunDuration(
+  context: PullRequestCheckRunNode,
+  nowMs: number,
+): { duration?: string } {
   const startedAt = parseOptionalTime(context.startedAt ?? null);
-  const completedAt = parseOptionalTime(context.completedAt ?? null);
-  if (startedAt <= 0 || completedAt <= 0 || completedAt < startedAt) {
+  if (startedAt <= 0) {
     return {};
   }
-  const durationSeconds = Math.floor((completedAt - startedAt) / 1_000);
+  const completedAt = parseOptionalTime(context.completedAt ?? null);
+  const endedAt = completedAt > 0 ? completedAt : nowMs;
+  if (endedAt < startedAt) {
+    return {};
+  }
+  const durationSeconds = Math.floor((endedAt - startedAt) / 1_000);
   return { duration: formatDurationSeconds(durationSeconds) };
 }
 

@@ -61,12 +61,19 @@ export function buildCheckoutStatusPayloadFromSnapshot({
       currentBranch: snapshot.git.currentBranch ?? null,
       isDirty: snapshot.git.isDirty,
       baseRef: snapshot.git.baseRef,
+      baseRefExact: snapshot.git.baseRefExact,
+      comparisonBaseRef: snapshot.git.comparisonBaseRef,
       aheadBehind: snapshot.git.aheadBehind ?? null,
       upstreamRef: snapshot.git.upstreamRef ?? null,
       aheadOfOrigin: snapshot.git.aheadOfOrigin ?? null,
       behindOfOrigin: snapshot.git.behindOfOrigin ?? null,
+      upstreamState: snapshot.git.upstreamState,
       hasRemote: snapshot.git.hasRemote,
+      pullRemote: snapshot.git.pullRemote,
+      pushRemote: snapshot.git.pushRemote,
+      firstPushRemote: snapshot.git.firstPushRemote,
       remoteUrl: snapshot.git.remoteUrl,
+      ...(snapshot.forgeWeb ? { forgeWeb: snapshot.forgeWeb } : {}),
       isPaseoOwnedWorktree: true,
       error: null,
       requestId,
@@ -81,12 +88,19 @@ export function buildCheckoutStatusPayloadFromSnapshot({
     currentBranch: snapshot.git.currentBranch ?? null,
     isDirty: snapshot.git.isDirty,
     baseRef: snapshot.git.baseRef ?? null,
+    baseRefExact: snapshot.git.baseRefExact,
+    comparisonBaseRef: snapshot.git.comparisonBaseRef,
     aheadBehind: snapshot.git.aheadBehind ?? null,
     upstreamRef: snapshot.git.upstreamRef ?? null,
     aheadOfOrigin: snapshot.git.aheadOfOrigin ?? null,
     behindOfOrigin: snapshot.git.behindOfOrigin ?? null,
+    upstreamState: snapshot.git.upstreamState,
     hasRemote: snapshot.git.hasRemote,
+    pullRemote: snapshot.git.pullRemote,
+    pushRemote: snapshot.git.pushRemote,
+    firstPushRemote: snapshot.git.firstPushRemote,
     remoteUrl: snapshot.git.remoteUrl,
+    ...(snapshot.forgeWeb ? { forgeWeb: snapshot.forgeWeb } : {}),
     isPaseoOwnedWorktree: false,
     error: null,
     requestId,
@@ -153,9 +167,10 @@ export function normalizeCheckoutPrStatusPayload(
   }
   if (status.forgeSpecific) {
     payload.forgeSpecific = status.forgeSpecific;
-    // COMPAT(forgeSpecific): added in v0.1.106, remove after 2026-12-27. Keep
-    // mirroring GitHub facts onto `github` for clients that predate forgeSpecific;
-    // drop once the daemon floor >= v0.1.106.
+    // COMPAT(forgeSpecific): forgeSpecific shipped in v0.2.0-beta.1. Keep
+    // mirroring GitHub facts onto `github` for clients that predate it. Stop
+    // emitting the mirror after 2027-01-17 once the supported client floor
+    // is >= v0.2.0.
     if (isGitHubPullRequestStatusFacts(status.forgeSpecific)) {
       const { forge: _forge, ...githubFacts } = status.forgeSpecific;
       payload.github = githubFacts;

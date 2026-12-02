@@ -1,3 +1,6 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { PullRequestCommandStatus, PullRequestTimelineItem } from "./forge-service.js";
@@ -5,11 +8,13 @@ import {
   type CreateGiteaServiceOptions,
   createGiteaService,
   detectGiteaFamilySoftware,
+  probeGiteaHost,
   TeaAuthenticationError,
   TeaCommandError,
   type TeaCommandResult,
   type TeaCommandRunner,
 } from "./gitea-service.js";
+import { isPlatform } from "../test-utils/platform.js";
 
 type Responder = (args: string[]) => TeaCommandResult | Promise<TeaCommandResult>;
 
@@ -429,6 +434,41 @@ function giteaMergeStatus(
   };
 }
 
+describe("createGiteaService getReferenceRepository", () => {
+  it("names the repository a fork was forked from, asking about the origin repository explicitly", async () => {
+    const { service, calls } = makeService(() =>
+      ok(
+        JSON.stringify({
+          full_name: "example-user/sample-repo",
+          fork: true,
+          parent: { full_name: "upstream-org/sample-repo" },
+        }),
+      ),
+    );
+
+    await expect(service.getReferenceRepository?.({ cwd: "/repo" })).resolves.toBe(
+      "upstream-org/sample-repo",
+    );
+    expect(calls).toEqual([["api", "repos/example-user/sample-repo"]]);
+  });
+
+  it("rejects when tea api answers with an error body, since tea exits 0 on HTTP errors", async () => {
+    const { service } = makeService(() =>
+      ok(JSON.stringify({ message: "user does not exist [uid: 0, name: ]" })),
+    );
+
+    await expect(service.getReferenceRepository?.({ cwd: "/repo" })).rejects.toThrow();
+  });
+
+  it("is null for a repository that is not a fork", async () => {
+    const { service } = makeService(() =>
+      ok(JSON.stringify({ full_name: "example-user/sample-repo", fork: false, parent: null })),
+    );
+
+    await expect(service.getReferenceRepository?.({ cwd: "/repo" })).resolves.toBeNull();
+  });
+});
+
 describe("createGiteaService", () => {
   it("maps a tea pr list item to the neutral current PR status by head branch", async () => {
     const { service, calls } = makeService((args) => {
@@ -556,7 +596,7 @@ describe("createGiteaService", () => {
     ]);
   });
 
-  it("keeps only the latest Gitea Actions rerun for the same workflow", async () => {
+  it("keeps the latest Gitea Actions run without collapsing same-name jobs", async () => {
     const headSha = STATUS_PR_VIEW.headSha;
     const { service } = makeService((args) => {
       if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
@@ -579,6 +619,16 @@ describe("createGiteaService", () => {
                 created_at: "2026-06-28T18:00:00+02:00",
               },
               {
+                id: 40,
+                name: "verify",
+                head_sha: headSha,
+                run_number: 5,
+                status: "failure",
+                workflow_id: "ci.yml",
+                url: "https://example.invalid/actions/runs/5",
+                created_at: "2026-06-28T18:10:00+02:00",
+              },
+              {
                 id: 42,
                 name: "verify",
                 head_sha: headSha,
@@ -588,8 +638,18 @@ describe("createGiteaService", () => {
                 url: "https://example.invalid/actions/runs/5",
                 created_at: "2026-06-28T18:10:00+02:00",
               },
+              {
+                id: 43,
+                name: "lint",
+                head_sha: headSha,
+                run_number: 5,
+                status: "success",
+                workflow_id: "ci.yml",
+                url: "https://example.invalid/actions/runs/5",
+                created_at: "2026-06-28T18:10:01+02:00",
+              },
             ],
-            total_count: 2,
+            total_count: 4,
           }),
         );
       }
@@ -601,15 +661,63 @@ describe("createGiteaService", () => {
       headRef: "feat/sample-change",
     });
 
-    expect(status?.checksStatus).toBe("success");
+    expect(status?.checksStatus).toBe("failure");
     expect(status?.checks).toEqual([
+      {
+        name: "verify",
+        status: "failure",
+        url: "https://example.invalid/actions/runs/5",
+        workflowRunId: 40,
+      },
       {
         name: "verify",
         status: "success",
         url: "https://example.invalid/actions/runs/5",
         workflowRunId: 42,
       },
+      {
+        name: "lint",
+        status: "success",
+        url: "https://example.invalid/actions/runs/5",
+        workflowRunId: 43,
+      },
     ]);
+  });
+
+  it("keeps sibling tasks when a nonmatching SHA separates their pages", async () => {
+    const headSha = STATUS_PR_VIEW.headSha;
+    const task = (id: number, name: string, sha = headSha) => ({
+      id,
+      name,
+      head_sha: sha,
+      run_number: 6,
+      status: "success",
+      workflow_id: "ci.yml",
+      url: "https://example.invalid/actions/runs/6",
+    });
+    const pages = [[task(61, "first")], [task(50, "other", "other-sha")], [task(62, "second")]];
+    const { service, calls } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(JSON.stringify({ state: "", statuses: [], total_count: 0 }));
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        const page = Number(new URL(`https://gitea.invalid/${args[1]}`).searchParams.get("page"));
+        return ok(JSON.stringify({ workflow_runs: pages[page - 1] ?? [], total_count: 3 }));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(status?.checks.map((check) => check.name)).toEqual(["first", "second"]);
+    expect(
+      calls.filter((args) => args[0] === "api" && args[1].includes("/actions/tasks")),
+    ).toHaveLength(3);
   });
 
   it("reports failure when Actions fail even if the commit-status aggregate is success", async () => {
@@ -719,13 +827,25 @@ describe("createGiteaService", () => {
     ]);
   });
 
-  it("maps Gitea Actions run status values", async () => {
+  it("maps Gitea Actions task statuses and approval requirements", async () => {
     const headSha = STATUS_PR_VIEW.headSha;
-    const { service } = makeService((args) => {
+    const { service, calls } = makeService((args) => {
       if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
       if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
       if (args[0] === "api" && args[1].includes("/commits/")) {
         return ok(JSON.stringify({ state: "", statuses: [], total_count: 0 }));
+      }
+      if (args[0] === "api" && args[1].includes("/actions/runs?")) {
+        const page = Number(new URL(`https://gitea.invalid/${args[1]}`).searchParams.get("page"));
+        return ok(
+          JSON.stringify({
+            workflow_runs:
+              page === 1
+                ? [{ index_in_repo: 18, commit_sha: headSha, need_approval: false }]
+                : [{ index_in_repo: 17, commit_sha: headSha, need_approval: true }],
+            total_count: 2,
+          }),
+        );
       }
       if (args[0] === "api" && args[1].includes("/actions/tasks")) {
         return ok(
@@ -779,8 +899,26 @@ describe("createGiteaService", () => {
                 workflow_id: "skipped.yml",
                 url: "https://example.invalid/actions/runs/16",
               },
+              {
+                id: 17,
+                name: "approval-required",
+                head_sha: headSha,
+                run_number: 17,
+                status: "blocked",
+                workflow_id: "approval.yml",
+                url: "https://example.invalid/actions/runs/17",
+              },
+              {
+                id: 18,
+                name: "dependency-blocked",
+                head_sha: headSha,
+                run_number: 18,
+                status: "blocked",
+                workflow_id: "dependency.yml",
+                url: "https://example.invalid/actions/runs/18",
+              },
             ],
-            total_count: 6,
+            total_count: 8,
           }),
         );
       }
@@ -800,7 +938,22 @@ describe("createGiteaService", () => {
       "pending",
       "pending",
       "skipped",
+      "pending",
+      "pending",
     ]);
+    expect(status?.checks.find((check) => check.name === "approval-required")).toMatchObject({
+      status: "pending",
+      traits: ["action_required"],
+    });
+    expect(status?.checks.find((check) => check.name === "dependency-blocked")).toMatchObject({
+      status: "pending",
+    });
+    expect(
+      status?.checks.find((check) => check.name === "dependency-blocked")?.traits,
+    ).toBeUndefined();
+    expect(
+      calls.filter((args) => args[0] === "api" && args[1].includes("/actions/runs?")),
+    ).toHaveLength(2);
   });
 
   it("combines Gitea commit statuses with matching Actions runs", async () => {
@@ -859,11 +1012,452 @@ describe("createGiteaService", () => {
     ]);
   });
 
+  it("deduplicates native Actions shadows without hiding external statuses", async () => {
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(
+          JSON.stringify({
+            state: "success",
+            statuses: [
+              {
+                id: 81,
+                status: "success",
+                context: "build / verify (push)",
+                target_url: "/example-user/sample-repo/actions/runs/3/jobs/10",
+                creator: null,
+              },
+              {
+                id: 82,
+                status: "success",
+                context: "build / verify (pull_request)",
+                target_url: "https://codeberg.org/example-user/sample-repo/actions/runs/3/jobs/11",
+                creator: STATUS_CREATOR,
+              },
+              {
+                id: 83,
+                status: "success",
+                context: "quality / verify (external)",
+                target_url: "https://ci.example.invalid/actions/runs/3/jobs/12",
+                creator: STATUS_CREATOR,
+              },
+              {
+                id: 84,
+                status: "success",
+                context: "external/quality",
+                target_url: "https://example.invalid/quality",
+                creator: STATUS_CREATOR,
+              },
+            ],
+            total_count: 4,
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 6979709,
+                name: "verify",
+                head_sha: headSha,
+                status: "success",
+                workflow_id: "ci.yml",
+                url: "https://codeberg.org/example-user/sample-repo/actions/runs/3",
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(status?.checks.map((check) => check.name)).toEqual([
+      "quality / verify (external)",
+      "external/quality",
+      "verify",
+    ]);
+  });
+
+  it("deduplicates shadows when the run id differs from the run number", async () => {
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(
+          JSON.stringify({
+            state: "success",
+            statuses: [
+              {
+                id: 95,
+                status: "success",
+                context: "build / verify (push)",
+                // target_url embeds run.ID (12345), unrelated to run_number
+                // (run.Index, 7) — upstream run.Link() uses the database id.
+                target_url:
+                  "https://codeberg.org/example-user/sample-repo/actions/runs/12345/jobs/1",
+                creator: null,
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 6979712,
+                name: "verify",
+                head_sha: headSha,
+                run_number: 7,
+                status: "success",
+                workflow_id: "ci.yml",
+                url: "https://codeberg.org/example-user/sample-repo/actions/runs/12345",
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(status?.checks.map((check) => check.name)).toEqual(["verify"]);
+  });
+
+  it("marks a fork PR awaiting Actions approval as action_required", async () => {
+    // Real gitea.com shape for a fork PR held for approval: the run is
+    // "waiting" (not "blocked"), exposes no need_approval, and produces NO
+    // tasks — only pending shadow commit statuses carrying the run id in their
+    // target_url. The cross-repo PR (head.repo.id != base.repo.id) is the
+    // approval-pending signal.
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(
+          JSON.stringify({
+            state: "pending",
+            statuses: [
+              {
+                id: 201,
+                status: "pending",
+                context: "build / db-breaking (pull_request)",
+                target_url: "https://gitea.com/example-user/sample-repo/actions/runs/715170/jobs/1",
+                creator: null,
+              },
+              {
+                id: 202,
+                status: "pending",
+                context: "build / backend-external-tests (pull_request)",
+                target_url: "https://gitea.com/example-user/sample-repo/actions/runs/715170/jobs/2",
+                creator: null,
+              },
+            ],
+            total_count: 2,
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(JSON.stringify({ workflow_runs: [], total_count: 0 }));
+      }
+      if (args[0] === "api" && args[1].includes("/actions/runs")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 715170,
+                status: "waiting",
+                head_sha: headSha,
+                run_number: 7,
+                pull_requests: [
+                  {
+                    number: 6,
+                    head: { ref: "action-required-demo", repo: { id: 2 } },
+                    base: { ref: "main", repo: { id: 1 } },
+                  },
+                ],
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(status?.checks).toEqual([
+      {
+        name: "build / db-breaking (pull_request)",
+        status: "pending",
+        traits: ["action_required"],
+        url: "https://gitea.com/example-user/sample-repo/actions/runs/715170/jobs/1",
+        checkRunId: 201,
+      },
+      {
+        name: "build / backend-external-tests (pull_request)",
+        status: "pending",
+        traits: ["action_required"],
+        url: "https://gitea.com/example-user/sample-repo/actions/runs/715170/jobs/2",
+        checkRunId: 202,
+      },
+    ]);
+    expect(status?.checksStatus).toBe("pending");
+  });
+
+  it("does not mark a same-repo waiting run as action_required", async () => {
+    // A same-repo run waiting for a runner (head.repo.id == base.repo.id) must
+    // stay plain pending — approval gating only applies to cross-repo forks.
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(
+          JSON.stringify({
+            state: "pending",
+            statuses: [
+              {
+                id: 211,
+                status: "pending",
+                context: "build / db-breaking (push)",
+                target_url: "https://gitea.com/example-user/sample-repo/actions/runs/715171/jobs/1",
+                creator: null,
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(JSON.stringify({ workflow_runs: [], total_count: 0 }));
+      }
+      if (args[0] === "api" && args[1].includes("/actions/runs")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 715171,
+                status: "waiting",
+                head_sha: headSha,
+                run_number: 8,
+                pull_requests: [
+                  { number: 7, head: { repo: { id: 1 } }, base: { repo: { id: 1 } } },
+                ],
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(status?.checks.map((c) => c.traits ?? [])).toEqual([[]]);
+    expect(status?.checks[0]?.status).toBe("pending");
+  });
+
+  it("keeps external statuses that only look like Actions shadows", async () => {
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(
+          JSON.stringify({
+            state: "failure",
+            statuses: [
+              {
+                id: 91,
+                status: "failure",
+                context: "ext / verify (push)",
+                target_url: "https://ci.example.invalid/builds/77",
+                creator: null,
+              },
+              {
+                id: 92,
+                status: "failure",
+                context: "other / verify (push)",
+                target_url: "https://codeberg.org/example-user/sample-repo/actions/runs/999/jobs/1",
+                creator: null,
+              },
+            ],
+            total_count: 2,
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 6979710,
+                name: "verify",
+                head_sha: headSha,
+                status: "success",
+                workflow_id: "ci.yml",
+                url: "https://codeberg.org/example-user/sample-repo/actions/runs/3",
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    // Neither status mirrors a fetched Actions run: 91 lives on an external CI
+    // origin, 92 points at a run number no fetched task belongs to. Both must
+    // survive alongside the real Actions task.
+    expect(status?.checks.map((check) => check.name)).toEqual([
+      "ext / verify (push)",
+      "other / verify (push)",
+      "verify",
+    ]);
+    expect(status?.checksStatus).toBe("failure");
+  });
+
+  it("keeps URL-less statuses even when their context matches a task name", async () => {
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(
+          JSON.stringify({
+            state: "success",
+            statuses: [
+              {
+                id: 93,
+                status: "success",
+                context: "build / verify (push)",
+                target_url: null,
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 6979711,
+                name: "verify",
+                head_sha: headSha,
+                status: "success",
+                workflow_id: "ci.yml",
+                url: "https://codeberg.org/example-user/sample-repo/actions/runs/3",
+              },
+            ],
+            total_count: 1,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    // Gitea always gives its own Actions shadow statuses a job target_url, so a
+    // URL-less status is external by construction and must stay visible.
+    expect(status?.checks.map((check) => check.name)).toEqual(["build / verify (push)", "verify"]);
+  });
+
+  it("collapses reruns to the latest execution when workflow_id is absent", async () => {
+    const headSha = STATUS_PR_VIEW.headSha;
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+      if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(JSON.stringify({ state: "", statuses: [], total_count: 0 }));
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 50,
+                name: "verify",
+                head_sha: headSha,
+                run_number: 8,
+                status: "failure",
+                url: "https://example.invalid/actions/runs/8",
+              },
+              {
+                id: 51,
+                name: "verify",
+                head_sha: headSha,
+                run_number: 9,
+                status: "success",
+                url: "https://example.invalid/actions/runs/9",
+              },
+            ],
+            total_count: 2,
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(status?.checks).toEqual([
+      {
+        name: "verify",
+        status: "success",
+        url: "https://example.invalid/actions/runs/9",
+        workflowRunId: 51,
+      },
+    ]);
+    expect(status?.checksStatus).toBe("success");
+  });
+
   it.each([
-    ["failure", "failure", "failure"],
-    ["error", "error", "failure"],
-    ["success", "success", "success"],
-  ] as const)("maps Gitea commit status state %s", async (aggregate, state, expected) => {
+    ["failure", "failure", "failure", "failure"],
+    ["error", "error", "failure", "failure"],
+    ["success", "success", "success", "success"],
+    ["success", "skipped", "skipped", "success"],
+  ] as const)("maps Gitea commit status state %s", async (aggregate, state, check, summary) => {
     const { service } = makeService((args) => {
       if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
       if (args[0] === "pr" && args[1] === "5") return ok(JSON.stringify(STATUS_PR_VIEW));
@@ -884,8 +1478,8 @@ describe("createGiteaService", () => {
       headRef: "feat/sample-change",
     });
 
-    expect(status?.checksStatus).toBe(expected);
-    expect(status?.checks[0]?.status).toBe(expected);
+    expect(status?.checksStatus).toBe(summary);
+    expect(status?.checks[0]?.status).toBe(check);
   });
 
   it("maps a Gitea 'warning' commit status to failure (terminal, non-passing), not stuck pending", async () => {
@@ -913,6 +1507,7 @@ describe("createGiteaService", () => {
     // merge). Our enum has no yellow bucket, so it surfaces as failure — never
     // green success, never a never-resolving pending.
     expect(status?.checks[0]?.status).toBe("failure");
+    expect(status?.checks[0]?.traits).toEqual(["warning"]);
     expect(status?.checksStatus).toBe("failure");
   });
 
@@ -1398,8 +1993,141 @@ describe("createGiteaService", () => {
       headRef: "feat/conflict",
     });
 
+    expect(status?.isDraft).toBe(false);
     expect(status?.mergeable).toBe("CONFLICTING");
     expect(status?.checksStatus).toBe("failure");
+  });
+
+  it("reports WIP-titled PRs with mergeable=false as draft and UNKNOWN rather than CONFLICTING", async () => {
+    for (const title of [
+      "WIP: Refactor sidebar layout",
+      "[WIP] Refactor sidebar layout",
+      "wip: Refactor sidebar layout",
+    ]) {
+      const wipPr = {
+        ...CONFLICTING_PR,
+        title,
+        head: "feat/wip-sidebar",
+        ci: "success",
+      };
+      const { service } = makeService(() => ok(JSON.stringify([wipPr])));
+
+      const status = await service.getCurrentPullRequestStatus({
+        cwd: "/repo",
+        headRef: "feat/wip-sidebar",
+      });
+
+      expect(status?.isDraft).toBe(true);
+      expect(status?.mergeable).toBe("UNKNOWN");
+      expect(status?.checksStatus).toBe("success");
+      expect(status?.forgeSpecific).toMatchObject({ forge: "gitea", mergeable: false });
+    }
+  });
+
+  it.each(["Draft: Follow up", "[Draft] Follow up", "wip follow-up"])(
+    "preserves real conflicts for non-default draft titles (%s)",
+    async (title) => {
+      const item = { ...CONFLICTING_PR, title };
+      const { service } = makeService(() => ok(JSON.stringify([item])));
+
+      const status = await service.getCurrentPullRequestStatus({
+        cwd: "/repo",
+        headRef: item.head,
+      });
+
+      expect(status).toMatchObject({ isDraft: false, mergeable: "CONFLICTING" });
+    },
+  );
+
+  it("keeps a mergeable WIP-prefixed PR open when the forge uses custom prefixes", async () => {
+    const item = { ...OPEN_PR, title: "WIP: Follow up" };
+    const { service } = makeService(() => ok(JSON.stringify([item])));
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: item.head,
+    });
+
+    expect(status).toMatchObject({ isDraft: false, mergeable: "MERGEABLE" });
+  });
+
+  it("respects explicit draft=true and draft=false over title prefixes", async () => {
+    const explicitDraft = {
+      ...CONFLICTING_PR,
+      title: "Refactor auth handler",
+      head: "feat/draft-flag",
+      draft: true,
+      ci: "pending",
+    };
+    const { service: draftService } = makeService(() => ok(JSON.stringify([explicitDraft])));
+    const draftStatus = await draftService.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/draft-flag",
+    });
+    expect(draftStatus?.isDraft).toBe(true);
+    expect(draftStatus?.mergeable).toBe("UNKNOWN");
+
+    const explicitReady = {
+      ...CONFLICTING_PR,
+      title: "WIP: Actually marked ready on server",
+      head: "feat/ready-flag",
+      draft: false,
+    };
+    const { service: readyService } = makeService(() => ok(JSON.stringify([explicitReady])));
+    const readyStatus = await readyService.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/ready-flag",
+    });
+    expect(readyStatus?.isDraft).toBe(false);
+    expect(readyStatus?.mergeable).toBe("CONFLICTING");
+  });
+
+  it("maps draft=true from the REST PR fallback without misreporting CONFLICTING", async () => {
+    const openDraftApi = {
+      ...currentPullRequestApi({
+        number: 12,
+        state: "open",
+        headRef: "feat/api-draft",
+        headSha: "1212121212121212121212121212121212121212",
+      }),
+      title: "Feature in progress",
+      draft: true,
+      mergeable: false,
+    };
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok("[]");
+      if (args[0] === "api" && args[1].includes("/pulls?state=all")) {
+        return ok(JSON.stringify([openDraftApi]));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/api-draft",
+    });
+
+    expect(status?.isDraft).toBe(true);
+    expect(status?.mergeable).toBe("UNKNOWN");
+    expect(status?.forgeSpecific).toMatchObject({ forge: "gitea", mergeable: false });
+  });
+
+  it("does not mark closed or merged [WIP] pull requests as draft", async () => {
+    const closedWip = {
+      ...CONFLICTING_PR,
+      state: "merged",
+      title: "[WIP] Merged pull request",
+      head: "feat/merged-wip",
+    };
+    const { service } = makeService(() => ok(JSON.stringify([closedWip])));
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/merged-wip",
+    });
+
+    expect(status?.isDraft).toBe(false);
+    expect(status?.isMerged).toBe(true);
   });
 
   it("finds the open current-branch PR even when its remote head SHA differs", async () => {
@@ -1444,6 +2172,33 @@ describe("createGiteaService", () => {
       ["open", "1"],
       ["open", "2"],
     ]);
+  });
+
+  it("hides a historical PR on the repository's default branch", async () => {
+    const historical = currentPullRequestApi({
+      number: 8,
+      state: "closed",
+      headRef: "trunk",
+      headSha: "8888888888888888888888888888888888888888",
+    });
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok("[]");
+      if (args[0] === "api" && args[1].includes("/pulls?state=all")) {
+        return ok(JSON.stringify([historical]));
+      }
+      if (args[0] === "api" && args[1] === "repos/example-user/sample-repo") {
+        return ok(
+          JSON.stringify({
+            full_name: "example-user/sample-repo",
+            default_branch: "trunk",
+          }),
+        );
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+    await expect(
+      service.getCurrentPullRequestStatus({ cwd: "/repo", headRef: "trunk" }),
+    ).resolves.toBeNull();
   });
 
   it("falls back to the recent all-state PR window for a recently closed current branch PR", async () => {
@@ -1509,7 +2264,7 @@ describe("createGiteaService", () => {
     ]);
   });
 
-  it("does not attach a stale Gitea-family PR after a same-name branch advances", async () => {
+  it("keeps a merged PR when its remote head advances beyond the checkout", async () => {
     const stale = currentPullRequestApi({
       number: 8,
       state: "closed",
@@ -1531,7 +2286,7 @@ describe("createGiteaService", () => {
         headRef: "dev",
         headSha: "2222222222222222222222222222222222222222",
       }),
-    ).resolves.toBeNull();
+    ).resolves.toMatchObject({ number: 8, state: "merged" });
   });
 
   it("returns null when no PR matches the current branch", async () => {
@@ -1553,6 +2308,95 @@ describe("createGiteaService", () => {
       "api",
       "repos/example-user/sample-repo/pulls?state=all&sort=recentupdate&page=1&limit=50",
     ]);
+  });
+
+  it("resolves an open cross-fork PR by head sha despite the owner gate", async () => {
+    // The PR lives in the base repo but its head is on a fork
+    // (contributor:feat/fork-change), so the checkout-owner gate excludes it.
+    // The head sha uniquely identifies it, so resolution must accept it — this
+    // mirrors GitLab, which resolves fork MRs from the base checkout.
+    const forkHeadSha = "c4ce035f493f2c50f656e3e5bdba29b321a74042";
+    const forkPr = {
+      number: 6,
+      html_url: "https://gitea.com/example-user/sample-repo/pulls/6",
+      title: "Fork contribution",
+      body: "",
+      state: "open",
+      merged: false,
+      mergeable: true,
+      updated_at: "2026-07-22T10:00:00Z",
+      labels: [],
+      head: {
+        ref: "feat/fork-change",
+        sha: forkHeadSha,
+        repo: { id: 2, owner: { login: "contributor" } },
+      },
+      base: {
+        ref: "main",
+        repo: { id: 1, owner: { login: "example-user" } },
+      },
+    };
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok("[]");
+      if (args[0] === "api" && args[1].includes("/pulls?state=all")) {
+        return ok(JSON.stringify([forkPr]));
+      }
+      if (args[0] === "pr" && args[1] === "6") {
+        return ok(JSON.stringify({ ...STATUS_PR_VIEW, index: 6, headSha: forkHeadSha }));
+      }
+      if (args[0] === "api" && args[1].includes("/commits/")) {
+        return ok(JSON.stringify({ state: "", statuses: [], total_count: 0 }));
+      }
+      if (args[0] === "api" && args[1].includes("/actions/tasks")) {
+        return ok(JSON.stringify({ workflow_runs: [], total_count: 0 }));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/fork-change",
+      headSha: forkHeadSha,
+    });
+
+    expect(status?.number).toBe(6);
+  });
+
+  it("does not resolve a cross-fork PR when the head sha does not match", async () => {
+    // Without a sha match the owner gate still protects against blindly picking
+    // a colliding cross-fork branch name.
+    const forkPr = {
+      number: 6,
+      html_url: "https://gitea.com/example-user/sample-repo/pulls/6",
+      title: "Fork contribution",
+      body: "",
+      state: "open",
+      merged: false,
+      mergeable: true,
+      updated_at: "2026-07-22T10:00:00Z",
+      labels: [],
+      head: {
+        ref: "feat/fork-change",
+        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        repo: { id: 2, owner: { login: "contributor" } },
+      },
+      base: { ref: "main", repo: { id: 1, owner: { login: "example-user" } } },
+    };
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "list") return ok("[]");
+      if (args[0] === "api" && args[1].includes("/pulls?state=all")) {
+        return ok(JSON.stringify([forkPr]));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    await expect(
+      service.getCurrentPullRequestStatus({
+        cwd: "/repo",
+        headRef: "feat/fork-change",
+        headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      }),
+    ).resolves.toBeNull();
   });
 
   it("lists open pull requests", async () => {
@@ -1653,11 +2497,13 @@ describe("createGiteaService", () => {
       checkoutRefs: [
         { remoteName: "origin", remoteRef: "refs/pull/5/head" },
         { remoteName: "origin", remoteRef: "refs/heads/feat/sample-change" },
+        { remoteName: "upstream", remoteRef: "refs/pull/5/head" },
       ],
       headOwnerLogin: null,
       headRepositorySshUrl: null,
       headRepositoryUrl: null,
       isCrossRepository: false,
+      headRefKind: "branch",
     });
   });
 
@@ -1688,15 +2534,213 @@ describe("createGiteaService", () => {
       headRefName: "feat/sample-change",
       checkoutRefs: [
         { remoteName: "origin", remoteRef: "refs/pull/5/head" },
-        { remoteName: "origin", remoteRef: "refs/heads/feat/sample-change" },
+        { remoteName: "upstream", remoteRef: "refs/pull/5/head" },
       ],
       headOwnerLogin: "contributor",
       headRepositorySshUrl: "git@gitea.com:contributor/sample-repo.git",
       headRepositoryUrl: "https://gitea.com/contributor/sample-repo",
       isCrossRepository: true,
+      headRefKind: "branch",
     });
 
     expect(calls).toContainEqual(["api", "repos/example-user/sample-repo/pulls/5"]);
+  });
+
+  it("skips the origin branch fallback and tracking for an AGit pull request", async () => {
+    const { service } = makeService((args) =>
+      args[0] === "api"
+        ? ok(
+            JSON.stringify({
+              flow: 1,
+              head: { ref: "refs/pull/5/head", repo: { id: 1 } },
+              base: { repo: { id: 1 } },
+            }),
+          )
+        : ok(JSON.stringify(STATUS_PR_VIEW)),
+    );
+
+    const target = await service.getPullRequestCheckoutTarget({ cwd: "/repo", number: 5 });
+
+    expect(target).toMatchObject({
+      checkoutRefs: [
+        { remoteName: "origin", remoteRef: "refs/pull/5/head" },
+        { remoteName: "upstream", remoteRef: "refs/pull/5/head" },
+      ],
+      isCrossRepository: false,
+      headRefKind: "pull-ref",
+    });
+  });
+
+  it("names the local branch pr-<number> end to end for an agit pull request", async () => {
+    // the tea CLI reports head as the raw pull ref too when there's no real
+    // branch, same as the Forgejo API's head.ref
+    const { service } = makeService((args) =>
+      args[0] === "api"
+        ? ok(
+            JSON.stringify({
+              flow: 1,
+              head: { ref: "refs/pull/5/head", repo: { id: 1 } },
+              base: { repo: { id: 1 } },
+            }),
+          )
+        : ok(JSON.stringify({ ...STATUS_PR_VIEW, head: "refs/pull/5/head" })),
+    );
+
+    const target = await service.getPullRequestCheckoutTarget({ cwd: "/repo", number: 5 });
+    const localBranchName = service.buildPrLocalBranchName?.({
+      headRef: target.headRefName,
+      checkoutTarget: target,
+    });
+
+    expect(localBranchName).toBe("pr-5");
+  });
+
+  it("skips the origin branch fallback when the head branch was deleted", async () => {
+    const { service } = makeService((args) =>
+      args[0] === "api"
+        ? ok(
+            JSON.stringify({
+              head: { ref: "refs/pull/5/head", repo: { id: 1 } },
+              base: { repo: { id: 1 } },
+            }),
+          )
+        : ok(JSON.stringify(STATUS_PR_VIEW)),
+    );
+
+    const target = await service.getPullRequestCheckoutTarget({ cwd: "/repo", number: 5 });
+
+    expect(target).toMatchObject({
+      checkoutRefs: [
+        { remoteName: "origin", remoteRef: "refs/pull/5/head" },
+        { remoteName: "upstream", remoteRef: "refs/pull/5/head" },
+      ],
+      isCrossRepository: false,
+      headRefKind: "pull-ref",
+    });
+  });
+
+  it("keeps a pull request from a deleted fork cross-repository", async () => {
+    const { service } = makeService((args) =>
+      args[0] === "api"
+        ? ok(JSON.stringify({ head: { repo: null }, base: { repo: { id: 1 } } }))
+        : ok(JSON.stringify(STATUS_PR_VIEW)),
+    );
+
+    const target = await service.getPullRequestCheckoutTarget({ cwd: "/repo", number: 5 });
+
+    expect(target).toMatchObject({
+      checkoutRefs: [
+        { remoteName: "origin", remoteRef: "refs/pull/5/head" },
+        { remoteName: "upstream", remoteRef: "refs/pull/5/head" },
+      ],
+      headOwnerLogin: null,
+      isCrossRepository: true,
+      headRefKind: "branch",
+    });
+  });
+
+  it("keeps the origin branch fallback when the server sends no head ref", async () => {
+    const { service } = makeService((args) =>
+      args[0] === "api"
+        ? ok(JSON.stringify({ head: { repo: { id: 1 } }, base: { repo: { id: 1 } } }))
+        : ok(JSON.stringify(STATUS_PR_VIEW)),
+    );
+
+    const target = await service.getPullRequestCheckoutTarget({ cwd: "/repo", number: 5 });
+
+    expect(target.checkoutRefs).toContainEqual({
+      remoteName: "origin",
+      remoteRef: "refs/heads/feat/sample-change",
+    });
+    expect(target.headRefKind).toBe("branch");
+  });
+
+  it("prefixes the local branch name with the fork owner for a cross-repository checkout", () => {
+    const { service } = makeService(() => ok(""));
+
+    const localBranchName = service.buildPrLocalBranchName?.({
+      headRef: "patch-1",
+      checkoutTarget: {
+        number: 5,
+        baseRefName: "main",
+        headRefName: "patch-1",
+        headOwnerLogin: "contributor",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: true,
+      },
+    });
+
+    expect(localBranchName).toBe("contributor/patch-1");
+  });
+
+  it("names the local branch pr-<number> for a same-repo pull-ref-only head", () => {
+    const { service } = makeService(() => ok(""));
+
+    const localBranchName = service.buildPrLocalBranchName?.({
+      headRef: "refs/pull/5/head",
+      checkoutTarget: {
+        number: 5,
+        baseRefName: "main",
+        headRefName: "refs/pull/5/head",
+        headOwnerLogin: null,
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: false,
+        headRefKind: "pull-ref",
+      },
+    });
+
+    expect(localBranchName).toBe("pr-5");
+  });
+
+  it("prefixes pr-<number> with the fork owner for a pull-ref-only head", () => {
+    const { service } = makeService(() => ok(""));
+
+    const localBranchName = service.buildPrLocalBranchName?.({
+      headRef: "refs/pull/5/head",
+      checkoutTarget: {
+        number: 5,
+        baseRefName: "main",
+        headRefName: "refs/pull/5/head",
+        headOwnerLogin: "contributor",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: true,
+        headRefKind: "pull-ref",
+      },
+    });
+
+    expect(localBranchName).toBe("contributor/pr-5");
+  });
+
+  it("does not double the pr number for a deleted fork's pull-ref-only head", () => {
+    const { service } = makeService(() => ok(""));
+
+    const localBranchName = service.buildPrLocalBranchName?.({
+      headRef: "refs/pull/5/head",
+      checkoutTarget: {
+        number: 5,
+        baseRefName: "main",
+        headRefName: "refs/pull/5/head",
+        headOwnerLogin: null,
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: true,
+        headRefKind: "pull-ref",
+      },
+    });
+
+    expect(localBranchName).toBe("pr-5");
+  });
+
+  it("returns the pull head ref for default checkout refs", () => {
+    const { service } = makeService(() => ok(""));
+
+    expect(service.defaultCheckoutRefs?.({ changeRequestNumber: 5, headRef: "patch-1" })).toEqual([
+      { remoteName: "origin", remoteRef: "refs/pull/5/head" },
+      { remoteName: "upstream", remoteRef: "refs/pull/5/head" },
+    ]);
   });
 
   it("creates a pull request and parses the resulting URL and index", async () => {
@@ -2397,4 +3441,96 @@ describe("detectGiteaFamilySoftware", () => {
     });
     expect(software).toBe("gitea");
   });
+});
+
+describe("Gitea CLI executable resolution", () => {
+  it("forwards the resolved tea executablePath to the command runner", async () => {
+    const seenExecutablePaths: Array<string | undefined> = [];
+    const service = createGiteaService({
+      resolveTeaPath: async () => "/opt/tea-cli/bin/tea",
+      resolveRemoteUrl: async () => "https://gitea.com/example-user/sample-repo.git",
+      runner: async (_args, options) => {
+        seenExecutablePaths.push(options.executablePath);
+        return ok("[]");
+      },
+    });
+
+    await service.searchIssuesAndPrs({ cwd: "/repo", query: "sample", kinds: ["github-pr"] });
+    expect(seenExecutablePaths).toEqual(["/opt/tea-cli/bin/tea"]);
+  });
+
+  it("re-resolves tea and retries when the previously cached executable disappears", async () => {
+    let availablePath = "/first/bin/tea";
+    const seenExecutablePaths: Array<string | undefined> = [];
+    const service = createGiteaService({
+      resolveTeaPath: async () => availablePath,
+      resolveRemoteUrl: async () => "https://gitea.com/example-user/sample-repo.git",
+      runner: async (_args, options) => {
+        seenExecutablePaths.push(options.executablePath);
+        if (options.executablePath !== availablePath) {
+          const error = new Error("spawn ENOENT") as NodeJS.ErrnoException;
+          error.code = "ENOENT";
+          throw error;
+        }
+        return ok("[]");
+      },
+    });
+
+    await service.searchIssuesAndPrs({ cwd: "/repo", query: "first", kinds: ["github-pr"] });
+    availablePath = "/second/bin/tea";
+    const secondResult = await service.searchIssuesAndPrs({
+      cwd: "/repo",
+      query: "second",
+      kinds: ["github-pr"],
+    });
+
+    expect(secondResult.featuresEnabled).toBe(true);
+    expect(seenExecutablePaths).toEqual(["/first/bin/tea", "/first/bin/tea", "/second/bin/tea"]);
+  });
+
+  it.skipIf(isPlatform("win32"))(
+    "probeGiteaHost and detectGiteaFamilySoftware invoke the resolved tea executable",
+    async () => {
+      const originalPath = process.env.PATH;
+      const tempDir = mkdtempSync(join(tmpdir(), "gitea-probe-cli-"));
+      const earlierDir = join(tempDir, "earlier-bin");
+      const workingDir = join(tempDir, "working-bin");
+      mkdirSync(earlierDir);
+      mkdirSync(workingDir);
+
+      const shadowingTea = join(earlierDir, "tea");
+      const workingTea = join(workingDir, "tea");
+      writeFileSync(
+        workingTea,
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '#!/bin/sh\\nexit 1\\n' > "${shadowingTea}"
+  chmod 755 "${shadowingTea}"
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "list" ]; then
+  printf '[{"name":"forge.acme.it","url":"https://forge.acme.it"}]'
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  printf '{"version":"1.0+gitea"}'
+  printf 'HTTP/1.1 200 OK\\n' >&2
+  exit 0
+fi
+exit 1
+`,
+      );
+      chmodSync(workingTea, 0o755);
+
+      process.env.PATH = [earlierDir, workingDir, originalPath].filter(Boolean).join(delimiter);
+      try {
+        await expect(probeGiteaHost("forge.acme.it")).resolves.toBe(true);
+        rmSync(shadowingTea, { force: true });
+        await expect(detectGiteaFamilySoftware("forge.acme.it")).resolves.toBe("forgejo");
+      } finally {
+        process.env.PATH = originalPath;
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

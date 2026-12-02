@@ -1,7 +1,25 @@
 import type { ForgeService, PullRequestCheckoutTarget } from "../services/forge-service.js";
-import type { WorktreeSource } from "../utils/worktree.js";
+import type { WorktreeCheckoutRef, WorktreeSource } from "../utils/worktree.js";
+import type { UntrustedWorkspaceSource } from "./workspace-automation-gate.js";
 
-export type WorktreeCreationIntent = WorktreeSource;
+export type WorktreeCreationIntent = Exclude<
+  WorktreeSource,
+  { kind: "restore" | "restore-from-base" | "restore-commit" }
+> & { untrustedSource?: UntrustedWorkspaceSource };
+
+export function worktreeUntrustedSource(
+  intent: WorktreeCreationIntent,
+): UntrustedWorkspaceSource | undefined {
+  if (intent.kind === "checkout-change-request" && intent.headRepository) {
+    return {
+      kind: "change_request",
+      forge: intent.forge,
+      number: intent.changeRequestNumber,
+      headRepository: intent.headRepository,
+    };
+  }
+  return intent.untrustedSource;
+}
 
 export interface ResolveWorktreeCreationIntentInput {
   worktreeSlug?: string;
@@ -15,7 +33,9 @@ export interface ResolveWorktreeCreationIntentInput {
     projectPath?: string;
   };
   /**
-   * COMPAT(githubPrNumber): added in v0.1.106, remove after 2026-12-28.
+   * COMPAT(githubPrNumber): legacy GitHub checkout input retained when
+   * checkoutSource shipped in v0.2.0-beta.1. Remove after 2027-01-17 once the
+   * supported client floor is >= v0.2.0.
    */
   githubPrNumber?: number;
 }
@@ -24,6 +44,14 @@ export interface ResolveWorktreeCreationIntentDeps {
   forge: string;
   forgeService: ForgeService;
   resolveDefaultBranch: (repoRoot: string) => Promise<string>;
+  /** Fetches the first ref a remote serves into a local ref, and returns that remote's name. */
+  fetchRef: (input: FetchRefInput) => Promise<string>;
+}
+
+export interface FetchRefInput {
+  repoRoot: string;
+  sources: WorktreeCheckoutRef[];
+  destination: string;
 }
 
 export class MissingCheckoutTargetError extends Error {
@@ -65,10 +93,19 @@ export async function resolveWorktreeCreationIntent(
   deps: ResolveWorktreeCreationIntentDeps,
 ): Promise<WorktreeCreationIntent> {
   if (input.action === "branch-off") {
+    const branchName = input.branchName ?? input.worktreeSlug ?? "worktree";
+    const changeRequest = resolveInputChangeRequest(input);
+    if (changeRequest) {
+      return {
+        kind: "branch-off",
+        ...(await fetchChangeRequestHead({ input, changeRequest, repoRoot, deps })),
+        branchName,
+      };
+    }
     return {
       kind: "branch-off",
       baseBranch: input.refName?.trim() || (await resolveDefaultBranch(repoRoot, deps)),
-      branchName: input.branchName ?? input.worktreeSlug ?? "worktree",
+      branchName,
     };
   }
 
@@ -121,6 +158,55 @@ export async function resolveWorktreeCreationIntent(
   };
 }
 
+/**
+ * Fetches a change request's head, so a new branch can start from it without checking the change
+ * request out. The head lands outside `refs/remotes`, which base branch pickers list. The remote
+ * that serves the change request is the repository it merges into, which is `upstream` in a fork
+ * clone. The base comes from that remote: a same-repository change request's own branch, so its
+ * pull request stacks on the change request, or a fork's target branch, since the fork's branch is
+ * not in this repository.
+ */
+async function fetchChangeRequestHead(params: {
+  input: ResolveWorktreeCreationIntentInput;
+  changeRequest: { number: number; forge?: string };
+  repoRoot: string;
+  deps: ResolveWorktreeCreationIntentDeps;
+}): Promise<{
+  baseBranch: string;
+  startPoint: string;
+  untrustedSource?: UntrustedWorkspaceSource;
+}> {
+  const { input, changeRequest, repoRoot, deps } = params;
+  assertCheckoutSourceMatchesResolvedForge(changeRequest, deps);
+  const checkout = await resolvePrCheckoutIntent({
+    refName: input.refName,
+    changeRequestNumber: changeRequest.number,
+    repoRoot,
+    deps,
+  });
+  const untrustedSource = worktreeUntrustedSource(checkout);
+  const startPoint = `refs/paseo/change-requests/${changeRequest.number}`;
+  const remote = await deps.fetchRef({
+    repoRoot,
+    sources: checkout.checkoutRefs,
+    destination: startPoint,
+  });
+  const baseName = checkout.trackOriginHead ? checkout.headRef : checkout.baseRefName;
+  const baseBranch = `refs/remotes/${remote}/${baseName}`;
+  try {
+    // Compared as the remote has it, not as a local branch last pulled.
+    await deps.fetchRef({
+      repoRoot,
+      sources: [{ remoteName: remote, remoteRef: `refs/heads/${baseName}` }],
+      destination: baseBranch,
+    });
+    return { baseBranch, startPoint, untrustedSource };
+  } catch {
+    // Without the remote's copy, the base resolves as any base branch name does.
+    return { baseBranch: baseName, startPoint, untrustedSource };
+  }
+}
+
 interface PrCheckoutIntentParams {
   refName?: string;
   changeRequestNumber: number;
@@ -158,9 +244,11 @@ function assertCheckoutSourceMatchesResolvedForge(
   }
 }
 
-async function resolvePrCheckoutIntent(
-  params: PrCheckoutIntentParams,
-): Promise<Extract<WorktreeCreationIntent, { kind: "checkout-change-request" }>> {
+async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
+  Extract<WorktreeCreationIntent, { kind: "checkout-change-request" }> & {
+    checkoutRefs: WorktreeCheckoutRef[];
+  }
+> {
   const { deps } = params;
   const service = deps.forgeService;
   const checkoutTarget = await resolvePrCheckoutTarget(params);
@@ -185,26 +273,49 @@ async function resolvePrCheckoutIntent(
     headRef,
   }) ?? [{ remoteName: "origin", remoteRef: `refs/heads/${headRef}` }];
   const localBranchName = service.buildPrLocalBranchName?.({ headRef, checkoutTarget });
-  const headRepositoryOwner = checkoutTarget.isCrossRepository
-    ? checkoutTarget.headOwnerLogin?.trim() || undefined
-    : undefined;
-  const pushRemoteUrl = checkoutTarget.isCrossRepository
-    ? checkoutTarget.headRepositorySshUrl || checkoutTarget.headRepositoryUrl || undefined
-    : undefined;
-  const trackOriginHead = !checkoutTarget.isCrossRepository;
+  const crossRepository = resolveCrossRepositoryFields(checkoutTarget);
+  const trackOriginHead =
+    !checkoutTarget.isCrossRepository && checkoutTarget.headRefKind !== "pull-ref";
 
   return {
     kind: "checkout-change-request",
     forge: deps.forge,
     changeRequestNumber: params.changeRequestNumber,
     headRef,
-    ...(headRepositoryOwner ? { headRepositoryOwner } : {}),
+    ...crossRepository,
     baseRefName,
     checkoutRefs: checkoutTarget.checkoutRefs ?? defaultRefs,
     ...(localBranchName && localBranchName !== headRef ? { localBranchName } : {}),
-    ...(pushRemoteUrl ? { pushRemoteUrl } : {}),
     ...(trackOriginHead ? { trackOriginHead } : {}),
   };
+}
+
+function resolveCrossRepositoryFields(target: PullRequestCheckoutTarget): {
+  headRepositoryOwner?: string;
+  headRepository?: string;
+  pushRemoteUrl?: string;
+} {
+  if (!target.isCrossRepository) return {};
+  const headRepositoryOwner = target.headOwnerLogin?.trim() || undefined;
+  const headRepository = resolveHeadRepository(target);
+  const pushRemoteUrl = target.headRepositorySshUrl || target.headRepositoryUrl || undefined;
+  return {
+    ...(headRepositoryOwner ? { headRepositoryOwner } : {}),
+    ...(headRepository ? { headRepository } : {}),
+    ...(pushRemoteUrl ? { pushRemoteUrl } : {}),
+  };
+}
+
+function resolveHeadRepository(target: PullRequestCheckoutTarget): string | undefined {
+  const url = target.headRepositoryUrl ?? target.headRepositorySshUrl;
+  if (!url) return target.headOwnerLogin?.trim() || "unknown repository";
+  const path = url
+    .replace(/\.git$/, "")
+    .split(/[/:]/)
+    .filter(Boolean);
+  const repository = path.at(-1);
+  const owner = target.headOwnerLogin?.trim() || path.at(-2);
+  return (owner && repository ? `${owner}/${repository}` : repository) ?? "unknown repository";
 }
 
 function hasCheckoutRefs(target: PullRequestCheckoutTarget): boolean {

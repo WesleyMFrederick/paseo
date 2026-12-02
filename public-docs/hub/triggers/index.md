@@ -1,102 +1,193 @@
 ---
 title: Hub triggers
-description: How Hub matches an inbound event to a trigger: events, filters, and the allowlist that gates every execution.
+description: Connect events, schedules, and webhooks to agents running on your Paseo daemons.
 nav: Triggers
-order: 66
+order: 64
 category: Hub
 ---
 
 # Triggers
 
-A trigger says which provider event can start a workflow. The [Hub workflows](/docs/hub/workflows) page covers the steps, inputs, routing, prompts, and deadlines that run after a match.
+A trigger defines what starts an agent on your daemon, who is allowed to invoke it, which agent runs, and what tools or replies it can use.
 
-`.paseo/workflows/github-mention.yml`:
+You can author triggers in the Hub dashboard under **Triggers** (in Form or YAML view), or store them in `.paseo/triggers/*.yml` and deploy with `paseo hub deploy`.
+
+`.paseo/triggers/github-issue.yml`:
 
 ```yaml
-name: mention
-on: github.issue_comment
-filters:
-  repo: acme/api
-  contains: "@paseo"
-  from_users: [alice]
-max_runtime: 2h
-steps:
-  - id: work
-    environment: dev
-    max_runtime: 90m
-    idle_timeout: 10m
-    agent: codex
-    prompt:
-      - text: Call hub.finish_execution when the step is complete.
-      - text: ${{ paseo.prompt }}
+name: triage-issue
+on:
+  github.issue_created:
+    connection: acme-github
+    filters:
+      repo: acme/api
+      from_users: [alice]
+run:
+  target:
+    daemon: devbox
+    cwd: /workspace/api
+  agent:
+    provider: codex
+    mode: full-access
+  max_runtime: 90m
+  idle_timeout: 10m
+  prompt: |
+    Triage this issue, reply with your summary using reply, then call finish_execution.
+    ${{ paseo.context }}
 ```
 
-Field-by-field detail is in the [configuration reference](/docs/hub/configuration/hub-yml).
+See the [Trigger YAML reference](/docs/hub/configuration/reference) for every supported field.
+
+## Choose the agent in Hub
+
+When you create or edit a trigger in the Hub dashboard, choose the daemon and enter its working directory first. Hub asks that daemon for its available providers, models, execution modes, and thinking options.
+
+Only daemons granted `hub.execute` appear as targets. Hub supports any provider configured on your Paseo daemon, including Claude Code, Codex, OpenCode, Pi, and custom or plugin providers. Hub automatically preapproves its own MCP tools when the provider supports preapproval.
+
+Changing the daemon or working directory reloads the available choices. If an existing trigger names a model, mode, or thinking option that the daemon no longer reports, Hub marks that value unavailable without overwriting it. You can keep the authored value, pick a current value, or edit the YAML directly.
+
+If the daemon is offline or needs a newer Paseo version, the agent selectors show an error with a retry action while the rest of the trigger remains editable.
+
+## Saving checks the agent against the daemon
+
+During daemon validation, Hub sends the provider, model, mode, thinking option, provider-native `options`, and named `choices` to the target daemon. If a value is unavailable, Hub rejects it and names the field.
+
+```text
+run.agent.mode: Mode 'default' is not available for provider 'opencode'
+```
+
+If the target and agent settings stay the same, you can save edits through the dashboard while the daemon is offline. For example, you can edit only the prompt, filters, or limits. Creating a trigger or changing its daemon, working directory, or agent settings requires a connected target daemon.
+
+Hub always validates agent settings against a connected target daemon for `paseo hub deploy` and direct API installs (`POST /api/v1/triggers/install`). This applies even if you change only the prompt. When `paseo hub init` validates a trigger, it also requires a connected target daemon.
+
+## Continue the same agent
+
+Triggers default to **Same conversation** (`continuation: { mode: conversation }`). Follow-up messages in the same Slack or Discord thread, events on the same GitHub issue or pull request, and events on the same Linear issue continue the existing agent session instead of starting a new one. Events without a conversation start a new agent.
+
+If the agent is still busy, the new prompt steers its current work. Each arrival keeps its own reply destination, output limits, and completion contract. If the reusable workspace was archived, Hub restores it before delivering the follow-up prompt.
+
+Choose **Custom key** (`{ mode: key, key: "..." }`) to group arrivals by an input expression, or **New agent** (`{ mode: new }`) to start a fresh agent every time.
+
+```yaml
+name: support
+on:
+  slack.mention:
+    connection: acme-slack
+    filters:
+      from_users: [U01234567]
+run:
+  target:
+    daemon: laptop
+    cwd: /Users/you/code/support
+  agent:
+    provider: codex
+    mode: full-access
+  continuation:
+    mode: conversation
+  max_runtime: 30m
+  idle_timeout: 5m
+  prompt: Handle this request, answer with reply, and call finish_execution when complete.
+```
+
+Hub includes an `executionId` in each prompt. On a continuing agent, pass that `executionId` when calling `reply` and `finish_execution` so Hub routes the output to the right arrival. See [Agent continuation](/docs/hub/configuration/reference#agent-continuation).
 
 ## Events
 
-| `on`                                 | Fires when                            |
-| ------------------------------------ | ------------------------------------- |
-| `github.issue_comment`               | A comment on an issue or pull request |
-| `github.issues`                      | An issue is opened or edited          |
-| `github.pull_request_review`         | A review is submitted                 |
-| `github.pull_request_review_comment` | A comment on a diff                   |
-| `slack.mention`                      | The bot is mentioned in a channel     |
-| `discord.mention`                    | The bot is mentioned in a guild       |
-| `manual.run`                         | A run started from the API            |
+| `on`                                   | Fires when                                                              |
+| -------------------------------------- | ----------------------------------------------------------------------- |
+| `github.issue_created`                 | A GitHub issue is opened.                                               |
+| `github.pull_request_created`          | A GitHub pull request is opened.                                        |
+| `github.pull_request_ready_for_review` | A draft pull request is marked ready for review.                        |
+| `github.pull_request_synchronized`     | New commits are pushed to an open pull request.                         |
+| `github.issue_comment_created`         | A comment is posted on a GitHub issue.                                  |
+| `github.pull_request_comment_created`  | A conversation comment is posted on a pull request.                     |
+| `github.issue_label_added`             | A label is added to a GitHub issue.                                     |
+| `github.pull_request_label_added`      | A label is added to a pull request.                                     |
+| `linear.comment_created`               | A comment is posted on a Linear issue.                                  |
+| `linear.issue_assigned`                | A Linear issue is assigned or reassigned.                               |
+| `linear.issue_entered_scope`           | A Linear issue is created in scope or transitions into scope.           |
+| `slack.mention`                        | The bot is mentioned in a Slack channel or thread.                      |
+| `discord.mention`                      | The bot is mentioned in a Discord channel or thread.                    |
+| `schedule.tick`                        | A recurring calendar schedule fires in your timezone.                   |
+| `webhook.received`                     | An authenticated HTTP `POST` arrives at the trigger's webhook endpoint. |
+| `manual.run`                           | A run is started with `paseo hub run` or the Hub API.                   |
 
-Each provider page documents its events and the data they expose:
+Read the guide for each trigger source:
 
 - [GitHub triggers](/docs/hub/triggers/github)
+- [Linear triggers](/docs/hub/triggers/linear)
 - [Slack triggers](/docs/hub/triggers/slack)
 - [Discord triggers](/docs/hub/triggers/discord)
+- [Scheduled triggers](/docs/hub/triggers/schedules)
+- [Inbound webhooks](/docs/hub/triggers/webhooks)
 
 ## Filters
 
-`filters` is required, and `from_users` must be present and non-empty. A trigger without it is rejected at validation.
+External provider triggers require a non-empty `from_users` allowlist. There are three exceptions:
 
-The allowlist is what keeps a stranger's comment on a public issue from starting an agent on your machine. There is no default, because a safe default differs per repository.
+- `linear.issue_entered_scope` requires `filters.project` and can omit `from_users`.
+- `schedule.tick` uses `recurrence` and accepts no `connection` or `filters`.
+- `webhook.received` authenticates callers with a Bearer secret and accepts no `connection` or `filters`.
 
-An allowlist is one layer of defense. It does not make a permitted account trustworthy after compromise or make prompt injection harmless. See [Hub security](/docs/hub/security) before choosing the daemon, working directory, provider policy, and outputs for an external trigger.
+The dashboard defaults **Audience** to **Everyone** and saves `from_users: ["*"]`. GitHub, Slack, and Discord accept this wildcard. To limit who can trigger a run, choose **Specific people** or list the allowed logins or user IDs in `from_users`.
 
-| Filter       | Applies to     | Matches                                                         |
-| ------------ | -------------- | --------------------------------------------------------------- |
-| `from_users` | all            | GitHub: login. Slack and Discord: **user id**, not display name |
-| `repo`       | GitHub         | `owner/name`                                                    |
-| `workspace`  | Slack          | Team id, `T01234567`                                            |
-| `guild`      | Discord        | Guild id                                                        |
-| `channels`   | Slack, Discord | Channel ids                                                     |
-| `contains`   | all            | GitHub substring; Slack and Discord invocation prefix           |
-| `pattern`    | all            | Invocation prefix                                               |
-| `connection` | all            | A connection slug, when the organization has several            |
+For Linear comments and assignments, **Everyone** matches no users. Choose **Specific people** and enter the allowed Linear user UUIDs in **User IDs**, or list them in `from_users` in YAML.
 
-All conditions must pass. There is no `any` mode.
+Allowlists do not sandbox the agent or sanitize untrusted text, so read [Hub security](/docs/hub/security) before granting write access or widening the audience.
 
-## Which connection an event comes from
+| Filter             | Applies to                     | Matches                                                                            |
+| ------------------ | ------------------------------ | ---------------------------------------------------------------------------------- |
+| `from_users`       | GitHub, Linear, Slack, Discord | GitHub login, or Linear, Slack, and Discord user ID                                |
+| `repo`             | GitHub                         | Repository in `owner/name` form                                                    |
+| `workspace`        | Slack                          | Workspace team ID (`T01234567`)                                                    |
+| `guild`            | Discord                        | Server guild ID (quoted string)                                                    |
+| `channels`         | Slack, Discord                 | Channel IDs                                                                        |
+| `project`          | Linear                         | Linear project UUID                                                                |
+| `states`           | Linear                         | Linear workflow state UUIDs                                                        |
+| `assignees`        | Linear                         | Linear assignee user UUIDs                                                         |
+| `contains`         | GitHub, Linear, Slack, Discord | Substring on GitHub and Linear comments, or invocation prefix on Slack and Discord |
+| `exclude_contains` | GitHub                         | Substring that disqualifies the event                                              |
+| `pattern`          | GitHub, Linear, Slack, Discord | Prefix at the start of the text or after the mention                               |
+| `label`            | GitHub label-added events      | Exact label added by this event, case-insensitively                                |
+| `labels`           | GitHub, Linear                 | Every listed label must be present (names on GitHub, UUIDs on Linear)              |
+| `exclude_labels`   | Linear                         | Any listed label UUID disqualifies the issue                                       |
 
-`repo`, `workspace`, and `guild` are resolved to immutable ids when the configuration activates, along with the connection that owns them. Naming a resource the organization has no connection for fails activation, so you find out on push rather than when someone comments.
+All conditions compose with AND. There is no `any` mode.
 
-Omit the resource filter and the trigger listens to every connection of that provider in the organization. To pin it to one:
+## Pinning a connection
+
+Set `connection` on the event object to pin a trigger to one organization integration slug. Without `connection` or a resource filter (`repo`, `workspace`, `guild`), the trigger listens across every integration of that provider in the organization.
 
 ```yaml
-filters:
-  connection: acme-github
-  from_users: [alice]
+on:
+  github.issue_comment_created:
+    connection: acme-github
+    filters:
+      from_users: [alice]
 ```
-
-See [How Hub works](/docs/hub/concepts) for what activation compiles.
 
 ## When two triggers match
 
-Both run. Triggers are not ordered and do not shadow each other, in one configuration or across projects.
+Both run. Triggers are independent, unordered, and do not shadow each other.
 
-## Replying
+## Replying and Open in Paseo links
 
-Put `allow_outputs` on the step that should reply. The reply capabilities are `slack.reply` and `discord.reply`.
+Hub grants the `reply` tool when the event has an issue, pull request, or thread to reply to.
 
-- Set `max` when a step needs more than one update.
-- Set `required: true` when the step must emit at least one reply before it can finish. A required type must be registered and available for the execution context.
+A `github.push` event has no reply destination. If you require `github.reply` for a push, Hub fails the run before it starts the agent.
 
-GitHub has no reply capability; a step with a [`github` block](/docs/hub/github) comments through `gh` instead. The [output capability reference](/docs/hub/configuration/hub-yml#output-capabilities) has the contract.
+To cap how many replies an agent can send or require at least one reply before `finish_execution` succeeds, declare `run.outputs`:
 
-The declaration grants the `hub.reply` tool; the prompt has to tell the agent to call it. See [Tell the agent which tool to call](/docs/hub/workflows#tell-the-agent-which-tool-to-call).
+```yaml
+run:
+  outputs:
+    slack.reply:
+      max: 1
+      required: true
+```
+
+Use `github.reply`, `linear.reply`, `slack.reply`, or `discord.reply` to match the trigger source. The prompt must tell the agent to call `reply` and `finish_execution` because Hub does not rewrite your prompt to add tool instructions. See [Output capabilities](/docs/hub/configuration/reference#output-capabilities).
+
+When Hub has a configured HTTPS origin and the run has a recorded daemon agent, Hub appends an **Open in Paseo** link to conversation replies so signed-in organization members can open the live session in Paseo or inspect the run in Hub.
+
+To read or post to Slack or Discord channels from any trigger (including schedules, webhooks, GitHub, and Linear), grant [Integration tools](/docs/hub/tools).

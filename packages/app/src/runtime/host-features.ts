@@ -38,6 +38,17 @@ export function useHostFeature(
   return useSessionStore((state) => selectHostFeature(state, normalizedServerId, feature));
 }
 
+export function useHostFeatureAvailability(
+  serverId: string | null | undefined,
+  feature: HostFeatureName,
+): boolean | null {
+  const normalizedServerId = serverId?.trim() ?? "";
+  return useSessionStore((state) => {
+    const serverInfo = state.sessions[normalizedServerId]?.serverInfo;
+    return serverInfo ? hostSupportsFeature(serverInfo, feature) : null;
+  });
+}
+
 export function useHostFeatureMap(
   serverIds: readonly string[],
   feature: HostFeatureName,
@@ -48,6 +59,25 @@ export function useHostFeatureMap(
 
   return useMemo(
     () => new Map(serverIds.map((serverId, index) => [serverId, flags[index] === true] as const)),
+    [flags, serverIds],
+  );
+}
+
+export function useHostFeatureAvailabilityMap(
+  serverIds: readonly string[],
+  feature: HostFeatureName,
+): ReadonlyMap<string, boolean | null> {
+  const flags = useSessionStore(
+    useShallow((state) =>
+      serverIds.map((serverId) => {
+        const serverInfo = state.sessions[serverId]?.serverInfo;
+        return serverInfo ? hostSupportsFeature(serverInfo, feature) : null;
+      }),
+    ),
+  );
+
+  return useMemo(
+    () => new Map(serverIds.map((serverId, index) => [serverId, flags[index]] as const)),
     [flags, serverIds],
   );
 }

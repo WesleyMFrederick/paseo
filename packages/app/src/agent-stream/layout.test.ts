@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TurnTiming } from "@/timeline/turn-time";
+import type { TimelineItemTransform } from "@/plugins/timeline";
+import { projectPluginTimelineItems } from "@/plugins/timeline/projection";
 import type { StreamItem } from "@/types/stream";
 import {
   orderHeadForStreamRenderStrategy,
@@ -25,22 +27,28 @@ function userMessage(id: string, seed: number): Extract<StreamItem, { kind: "use
 function assistantMessage(
   id: string,
   seed: number,
-  block?: { groupId: string; index: number },
+  _block?: { groupId: string; index: number },
+  turnId?: string,
 ): Extract<StreamItem, { kind: "assistant_message" }> {
   return {
     kind: "assistant_message",
     id,
     text: id,
     timestamp: timestamp(seed),
-    ...(block ? { blockGroupId: block.groupId, blockIndex: block.index } : {}),
+    ...(turnId ? { turnId } : {}),
   };
 }
 
-function toolCall(id: string, seed: number): Extract<StreamItem, { kind: "tool_call" }> {
+function toolCall(
+  id: string,
+  seed: number,
+  turnId?: string,
+): Extract<StreamItem, { kind: "tool_call" }> {
   return {
     kind: "tool_call",
     id,
     timestamp: timestamp(seed),
+    ...(turnId ? { turnId } : {}),
     payload: {
       source: "orchestrator",
       data: {
@@ -66,7 +74,6 @@ function thought(id: string, seed: number): Extract<StreamItem, { kind: "thought
 
 function timingFor(...ids: string[]): Map<string, TurnTiming> {
   const timing = {
-    startedAt: timestamp(1),
     completedAt: timestamp(9),
     durationMs: 8000,
   };
@@ -99,7 +106,7 @@ function layoutFor(input: {
       strategy,
       streamHead: input.head ?? [],
     }),
-    timingByAssistantId: timingFor(...(input.timingIds ?? [])),
+    timingByItemId: timingFor(...(input.timingIds ?? [])),
   });
 }
 
@@ -143,6 +150,44 @@ function findLayoutItem(layout: StreamLayout, id: string): StreamLayoutItem {
 }
 
 describe("layoutStream", () => {
+  it("keeps separate footers for an assistant turn and an adjacent tool-only turn", () => {
+    const priorAssistant = assistantMessage("prior", 1, undefined, "turn-1");
+    const nextTool = toolCall("next-tool", 2, "turn-2");
+    const layout = layoutFor({
+      platform: "web",
+      tail: [priorAssistant, nextTool],
+      timingIds: [priorAssistant.id],
+    });
+
+    expect(layout.auxiliaryTurnFooter?.itemId).toBe(nextTool.id);
+    expect(footerOwners(layout)).toEqual([priorAssistant.id, nextTool.id]);
+  });
+
+  it("recomputes cached history layout when only the live boundary turn changes", () => {
+    const priorAssistant = assistantMessage("prior", 1, undefined, "turn-1");
+    const history = [priorAssistant];
+    const liveHead: StreamItem[] = [{ ...userMessage("live-user", 2), turnId: "turn-1" }];
+    const strategy = strategyFor("web");
+    const first = layoutStream({
+      strategy,
+      isTurnActive: true,
+      history,
+      liveHead,
+      timingByItemId: timingFor(priorAssistant.id),
+    });
+
+    liveHead[0] = { ...liveHead[0]!, turnId: "turn-2" };
+    const second = layoutStream({
+      strategy,
+      isTurnActive: true,
+      history,
+      liveHead,
+      timingByItemId: timingFor(priorAssistant.id),
+    });
+
+    expect(footerOwners(first)).toEqual([]);
+    expect(footerOwners(second)).toEqual([priorAssistant.id]);
+  });
   it.each(["web", "android"] as const)(
     "marks only the active live-head assistant block as streaming on %s",
     (platform) => {
@@ -246,7 +291,19 @@ describe("layoutStream", () => {
     expect(layout.auxiliaryTurnFooter).toBeNull();
     expect(assistantRow.completedFooter?.itemId).toBe(assistant.id);
     expect(assistantRow.belowItem?.id).toBe("u2");
-    expect(assistantRow.frameOrder).toBe("footer-then-content");
+    expect(assistantRow.frameOrder).toBe("content-then-footer");
+  });
+
+  it("keeps an accepted steer inline while its canonical turn is active", () => {
+    const assistant = { ...assistantMessage("a1", 2), turnId: "turn-1" };
+    const steer = { ...userMessage("u2", 3), turnId: "turn-1" };
+    const layout = layoutFor({
+      platform: "web",
+      isTurnActive: true,
+      tail: [{ ...userMessage("u1", 1), turnId: "turn-1" }, assistant, steer],
+      timingIds: [assistant.id],
+    });
+    expect(footerOwners(layout)).toEqual([]);
   });
 
   it("keeps forward stream content before its completed footer", () => {
@@ -262,7 +319,7 @@ describe("layoutStream", () => {
     expect(assistantRow.frameOrder).toBe("content-then-footer");
   });
 
-  it("compacts assistant block spacing across the history and live-head boundary", () => {
+  it("keeps separate messages spaced across history and the live head", () => {
     const historyBlock = assistantMessage("turn:block:0", 2, { groupId: "turn", index: 0 });
     const headBlock = assistantMessage("turn:head", 3, { groupId: "turn", index: 1 });
     const layout = layoutFor({
@@ -272,8 +329,8 @@ describe("layoutStream", () => {
       timingIds: [historyBlock.id, headBlock.id],
     });
 
-    expect(findLayoutItem(layout, historyBlock.id).assistantSpacing).toBe("compactBottom");
-    expect(findLayoutItem(layout, headBlock.id).assistantSpacing).toBe("compactTop");
+    expect(findLayoutItem(layout, historyBlock.id).assistantSpacing).toBe("default");
+    expect(findLayoutItem(layout, headBlock.id).assistantSpacing).toBe("compactBottom");
   });
 
   it.each(["web", "android"] as const)(
@@ -309,6 +366,23 @@ describe("layoutStream", () => {
     },
   );
 
+  it("keeps layout item identity for rows whose layout did not change", () => {
+    const user = userMessage("u1", 1);
+    const first = toolCall("tool-1", 2);
+    const second = toolCall("tool-2", 3);
+    const before = layoutFor({ platform: "android", tail: [user, first, second] });
+
+    const third = toolCall("tool-3", 4);
+    const after = layoutFor({ platform: "android", tail: [user, first, second, third] });
+
+    // A newest-first list shifts every index, but only the rows next to the insertion change.
+    expect(findLayoutItem(after, user.id)).toBe(findLayoutItem(before, user.id));
+    expect(findLayoutItem(after, first.id)).toBe(findLayoutItem(before, first.id));
+    expect(findLayoutItem(after, second.id)).not.toBe(findLayoutItem(before, second.id));
+    expect(findLayoutItem(after, second.id).isLastInToolSequence).toBe(false);
+    expect(findLayoutItem(after, third.id).isLastInToolSequence).toBe(true);
+  });
+
   it("computes tool sequence position from strategy-aware neighbors", () => {
     const shell = toolCall("tool-1", 2);
     const thinking = thought("thought-1", 3);
@@ -319,6 +393,39 @@ describe("layoutStream", () => {
 
     expect(findLayoutItem(layout, shell.id).toolSequence).toBe("first");
     expect(findLayoutItem(layout, thinking.id).toolSequence).toBe("last");
+  });
+
+  it.each(["web", "android"] as const)(
+    "carries turn metrics from the footer's source row on %s",
+    (platform) => {
+      const metrics = [{ label: "Model", value: "opus" }];
+      const earlier = { ...assistantMessage("a1", 2), turnMetrics: metrics };
+      const latest = { ...toolCall("tool-2", 5), turnMetrics: [{ label: "Steps", value: "2" }] };
+      const layout = layoutFor({
+        platform,
+        tail: [userMessage("u1", 1), earlier, toolCall("tool-1", 3), userMessage("u2", 4), latest],
+      });
+
+      expect(findLayoutItem(layout, "tool-1").completedFooter?.turnMetrics).toBe(metrics);
+      expect(layout.auxiliaryTurnFooter?.turnMetrics).toBe(latest.turnMetrics);
+    },
+  );
+
+  it("lays out the footer again when its source row gains turn metrics", () => {
+    const assistant = assistantMessage("a1", 2);
+    const trailing = toolCall("tool-2", 4);
+    const tail = [userMessage("u1", 1), assistant, toolCall("tool-1", 3), trailing];
+    const next = userMessage("u2", 5);
+    const before = layoutFor({ platform: "android", tail: [...tail, next] });
+
+    const metrics = [{ label: "Model", value: "opus" }];
+    const stamped = [...tail];
+    stamped[1] = { ...assistant, turnMetrics: metrics };
+    const after = layoutFor({ platform: "android", tail: [...stamped, next] });
+
+    expect(findLayoutItem(before, trailing.id).completedFooter?.turnMetrics).toBeUndefined();
+    expect(findLayoutItem(after, trailing.id).completedFooter?.turnMetrics).toBe(metrics);
+    expect(findLayoutItem(after, next.id)).toBe(findLayoutItem(before, next.id));
   });
 
   it("keeps bottom and inline footer ownership mutually exclusive", () => {
@@ -471,6 +578,43 @@ describe("layoutStream", () => {
       expect(layout.auxiliaryTurnFooter).toBeNull();
       expect(findLayoutItem(layout, assistant.id).completedFooter).toBeNull();
       expect(footerOwners(layout)).toEqual([]);
+    },
+  );
+
+  it.each(["web", "android"] as const)(
+    "attaches the turn footer to the final card of a plugin-split reply on %s",
+    (platform) => {
+      const metrics = [{ label: "Model", value: "opus" }];
+      const first = { ...assistantMessage("a1", 2), turnMetrics: [{ label: "Steps", value: "1" }] };
+      const latest = { ...assistantMessage("a2", 4), turnMetrics: metrics };
+      const splitIntoCards: TimelineItemTransform = ({ item, sourceId }) =>
+        item.type !== "assistant_message"
+          ? undefined
+          : ["text", "card"].map((part) => ({
+              type: "plugin",
+              id: `${sourceId}/${part}`,
+              pluginId: "genui",
+              kind: `genui-${part}`,
+              version: 1,
+              data: {},
+            }));
+      const tail = projectPluginTimelineItems(
+        [userMessage("u1", 1), first, userMessage("u2", 3), latest],
+        splitIntoCards,
+      );
+
+      const footerCardIds = tail
+        .filter((item) => item.kind === "plugin" && item.itemKind === "genui-card")
+        .map((item) => item.id);
+      expect(footerCardIds).toHaveLength(2);
+
+      const layout = layoutFor({ platform, tail, timingIds: footerCardIds });
+
+      expect(footerOwners(layout)).toEqual(footerCardIds);
+      expect(findLayoutItem(layout, footerCardIds[0]).completedFooter?.turnMetrics).toBe(
+        first.turnMetrics,
+      );
+      expect(layout.auxiliaryTurnFooter?.turnMetrics).toBe(metrics);
     },
   );
 });

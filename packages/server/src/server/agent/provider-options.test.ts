@@ -1,10 +1,18 @@
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 
+import { AgentManager } from "./agent-manager.js";
 import { validateProviderOptions } from "./provider-options.js";
 import { applyClaudeToolPolicy, ClaudeProviderOptionsSchema } from "./providers/claude/options.js";
-import { applyCodexToolPolicy, CodexProviderOptionsSchema } from "./providers/codex/options.js";
+import {
+  applyCodexMcpToolApproval,
+  applyCodexToolPolicy,
+  CodexProviderOptionsSchema,
+} from "./providers/codex/options.js";
 import {
   buildOpenCodePermissionRules,
   OpenCodeProviderOptionsSchema,
@@ -51,6 +59,7 @@ describe("provider-owned option schemas", () => {
       ClaudeProviderOptionsSchema.parse({
         allowedTools: ["Read"],
         disallowedTools: ["Bash(rm *)"],
+        extraArgs: { chrome: null, model: "x" },
         sandbox: {
           enabled: true,
           failIfUnavailable: true,
@@ -63,7 +72,26 @@ describe("provider-owned option schemas", () => {
         },
         settings: { permissions: { ask: ["Bash(*)"], deny: ["Edit(.env)"] } },
       }),
-    ).toMatchObject({ sandbox: { enabled: true, failIfUnavailable: true } });
+    ).toMatchObject({
+      extraArgs: { chrome: null, model: "x" },
+      sandbox: { enabled: true, failIfUnavailable: true },
+    });
+  });
+
+  test.each([true, 42, ["x"]])("rejects invalid Claude extra argument values: %j", (value) => {
+    expect(() =>
+      validateProviderOptions("claude", ClaudeProviderOptionsSchema, {
+        extraArgs: { chrome: value },
+      }),
+    ).toThrow("providerOptions.extraArgs.chrome");
+  });
+
+  test("rejects a raw argument list for the SDK argument map", () => {
+    expect(() =>
+      validateProviderOptions("claude", ClaudeProviderOptionsSchema, {
+        extraArgs: ["--chrome"],
+      }),
+    ).toThrow("providerOptions.extraArgs");
   });
 
   test("reports the exact invalid Claude option path", () => {
@@ -125,27 +153,96 @@ describe("exact MCP preapproval mappings", () => {
     ).toThrow("cannot preapprove exact MCP tools for unattended execution");
   });
 
-  test("Codex enables and approves only the granted server tool", () => {
+  test("Codex enables and approves only the granted server tool without replacing mcp_servers", () => {
     expect(
       applyCodexToolPolicy(
         {
-          mcp_servers: {
-            hub: { url: "http://127.0.0.1/hub" },
-            unrelated: { url: "http://127.0.0.1/unrelated" },
-          },
+          "mcp_servers.hub": { url: "http://127.0.0.1/hub" },
+          "mcp_servers.unrelated": { url: "http://127.0.0.1/unrelated" },
         },
         hubPolicy,
       ),
     ).toEqual({
-      mcp_servers: {
-        hub: {
-          url: "http://127.0.0.1/hub",
-          enabled_tools: ["finish_execution"],
-          default_tools_approval_mode: "prompt",
-          tools: { finish_execution: { approval_mode: "approve" } },
-        },
-        unrelated: { url: "http://127.0.0.1/unrelated" },
+      "mcp_servers.hub": {
+        url: "http://127.0.0.1/hub",
+        enabled_tools: ["finish_execution"],
+        default_tools_approval_mode: "prompt",
+        tools: { finish_execution: { approval_mode: "approve" } },
       },
+      "mcp_servers.unrelated": { url: "http://127.0.0.1/unrelated" },
+    });
+  });
+
+  test("Codex preapproval for an uninjected server uses dotted field keys and empty policy is a no-op", () => {
+    expect(applyCodexToolPolicy({}, { preapproved: [] })).toEqual({});
+    expect(
+      applyCodexToolPolicy({ "mcp_servers.paseo": { url: "http://127.0.0.1/paseo" } }, hubPolicy),
+    ).toEqual({
+      "mcp_servers.paseo": { url: "http://127.0.0.1/paseo" },
+      "mcp_servers.hub.enabled_tools": ["finish_execution"],
+      "mcp_servers.hub.default_tools_approval_mode": "prompt",
+      "mcp_servers.hub.tools": { finish_execution: { approval_mode: "approve" } },
+    });
+    expect(
+      applyCodexToolPolicy(
+        { "mcp_servers.paseo": { url: "http://127.0.0.1/paseo" } },
+        { preapproved: [{ kind: "mcp", server: "my.dotted", tool: "ping" }] },
+      ),
+    ).toEqual({
+      mcp_servers: {
+        paseo: { url: "http://127.0.0.1/paseo" },
+        "my.dotted": {
+          enabled_tools: ["ping"],
+          default_tools_approval_mode: "prompt",
+          tools: { ping: { approval_mode: "approve" } },
+        },
+      },
+    });
+  });
+
+  test("Codex speak approval sets tools.speak.approval_mode without restricting enabled_tools", () => {
+    expect(
+      applyCodexMcpToolApproval(
+        {
+          "mcp_servers.paseo": { url: "http://127.0.0.1/mcp/agents?callerAgentId=a1" },
+          "mcp_servers.other": { command: "node" },
+        },
+        "paseo",
+        "speak",
+      ),
+    ).toEqual({
+      "mcp_servers.paseo": {
+        url: "http://127.0.0.1/mcp/agents?callerAgentId=a1",
+        tools: { speak: { approval_mode: "approve" } },
+      },
+      "mcp_servers.other": { command: "node" },
+    });
+
+    expect(
+      applyCodexMcpToolApproval(
+        {
+          mcp_servers: {
+            paseo: { url: "http://127.0.0.1/mcp/agents?callerAgentId=a1" },
+            "my.dotted": { url: "http://127.0.0.1/other" },
+          },
+        },
+        "paseo",
+        "speak",
+      ),
+    ).toEqual({
+      mcp_servers: {
+        paseo: {
+          url: "http://127.0.0.1/mcp/agents?callerAgentId=a1",
+          tools: { speak: { approval_mode: "approve" } },
+        },
+        "my.dotted": { url: "http://127.0.0.1/other" },
+      },
+    });
+
+    expect(
+      applyCodexMcpToolApproval({ "mcp_servers.other": { command: "node" } }, "paseo", "speak"),
+    ).toEqual({
+      "mcp_servers.other": { command: "node" },
     });
   });
 
@@ -177,5 +274,68 @@ describe("exact MCP preapproval mappings", () => {
       { permission: "hub_finish_execution", pattern: "*", action: "deny" },
       { permission: "bash", pattern: "*", action: "ask" },
     ]);
+  });
+});
+
+describe("configured provider options", () => {
+  test.each(["options", "params"] as const)(
+    "Pi imports read sessionDir from config %s",
+    async (key) => {
+      const dir = mkdtempSync(join(tmpdir(), "provider-options-import-"));
+      try {
+        const file = join(dir, "native.jsonl");
+        writeFileSync(
+          file,
+          JSON.stringify({
+            type: "session",
+            version: 3,
+            id: "native",
+            cwd: "/tmp/options-project",
+          }) + "\n",
+        );
+        const logger = createTestLogger();
+        const registry = buildProviderRegistry(logger, {
+          providerOverrides: { pi: { [key]: { sessionDir: dir } } },
+        });
+        const sessions = await registry.pi.createClient(logger).listImportableSessions!({
+          cwd: "/tmp/options-project",
+        });
+        expect(sessions.map((session) => session.providerHandleId)).toEqual([file]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("a provider without option handling ignores the record", async () => {
+    const logger = createTestLogger();
+    const registry = buildProviderRegistry(logger, {
+      isDev: true,
+      providerOverrides: { mock: { options: { arbitrary: { base: true } } } },
+    });
+    const session = await registry.mock
+      .createClient(logger)
+      .createSession({ provider: "mock", cwd: "/tmp", providerOptions: { more: [1] } });
+    expect(session.provider).toBe("mock");
+    await session.close();
+  });
+
+  test("config options reach Claude and provider validation reaches the create caller", async () => {
+    const logger = createTestLogger();
+    const registry = buildProviderRegistry(logger, {
+      providerOverrides: {
+        claude: { options: { sandbox: { network: { allowLocalBinding: "yes" } } } },
+      },
+    });
+    const manager = new AgentManager({
+      logger,
+      clients: { claude: registry.claude.createClient(logger) },
+      providerDefinitions: { claude: registry.claude },
+    });
+    await expect(
+      manager.createAgent({ provider: "claude", cwd: "/tmp", model: "sonnet" }, undefined, {
+        workspaceId: undefined,
+      }),
+    ).rejects.toThrow("providerOptions.sandbox.network.allowLocalBinding");
   });
 });

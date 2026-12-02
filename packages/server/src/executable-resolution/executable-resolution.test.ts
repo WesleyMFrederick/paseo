@@ -1,14 +1,17 @@
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import {
-  executableExists,
-  findExecutable,
-  quoteWindowsArgument,
-  quoteWindowsCommand,
-} from "./executable-resolution.js";
+import { executableExists, findExecutable } from "./executable-resolution.js";
 import { windowsExecutableResolution } from "./windows.js";
 import { isPlatform } from "../test-utils/platform.js";
 
@@ -58,6 +61,15 @@ afterEach(() => {
 });
 
 describe("findExecutable", () => {
+  test.runIf(isPlatform("linux"))(
+    "propagates a failed lookup process instead of reporting a missing executable",
+    async () => {
+      await expect(findExecutable("x".repeat(1024 * 1024))).rejects.toMatchObject({
+        code: "E2BIG",
+      });
+    },
+  );
+
   describe.skipIf(isPlatform("win32"))("POSIX", () => {
     test("finds an extensionless executable and skips an earlier non-executable candidate", async () => {
       const executableDir = makeTempDir();
@@ -69,6 +81,19 @@ describe("findExecutable", () => {
       prependPath(nonExecutableDir, executableDir);
 
       await expect(findExecutable("foo")).resolves.toBe(executable);
+    });
+
+    test("ignores relative PATH entries when resolving a bare command name", async () => {
+      const dir = makeTempDir();
+      const previousCwd = process.cwd();
+      writeExecutable(path.join(dir, "rel-only-cmd"), "#!/bin/sh\necho 0.1\n");
+      process.chdir(dir);
+      try {
+        process.env.PATH = [".", originalEnv.PATH].filter(Boolean).join(path.delimiter);
+        await expect(findExecutable("rel-only-cmd")).resolves.toBeNull();
+      } finally {
+        process.chdir(previousCwd);
+      }
     });
   });
 
@@ -138,6 +163,21 @@ describe("findExecutable", () => {
         process.env.LOCALAPPDATA = originalLocalAppData;
       }
     });
+
+    test("ignores commands in the current working directory when not explicitly on PATH", async () => {
+      const repoDir = makeTempDir();
+      const emptyPathDir = makeTempDir();
+      const previousCwd = process.cwd();
+      process.env.PATHEXT = [".EXE", ".CMD"].join(path.delimiter);
+      writeExecutable(path.join(repoDir, "cwd-only-cmd.cmd"), "@echo off\r\necho 0.1\r\n");
+      process.chdir(repoDir);
+      try {
+        process.env.PATH = emptyPathDir;
+        await expect(findExecutable("cwd-only-cmd")).resolves.toBeNull();
+      } finally {
+        process.chdir(previousCwd);
+      }
+    });
   });
 
   test("returns an invokable absolute path", async () => {
@@ -170,6 +210,49 @@ describe("findExecutable", () => {
       }),
     ).resolves.toBeNull();
     expect(probeExecutable).not.toHaveBeenCalled();
+  });
+
+  test("probe: false resolves executables without spawning them and preserves Windows WinGet fallback", async () => {
+    const dir = makeTempDir();
+    const marker = path.join(dir, "spawned.txt");
+    const cmdName = "paseo-no-probe-test";
+    const binPath =
+      process.platform === "win32" ? path.join(dir, `${cmdName}.cmd`) : path.join(dir, cmdName);
+    if (process.platform === "win32") {
+      writeFileSync(binPath, `@echo off\r\necho spawned > "${marker}"\r\n`, "utf8");
+    } else {
+      writeFileSync(binPath, `#!/bin/sh\necho spawned > ${JSON.stringify(marker)}\n`, "utf8");
+      chmodSync(binPath, 0o755);
+    }
+
+    const resolved = await findExecutable(cmdName, { env: { PATH: dir }, probe: false });
+    if (process.platform === "win32") {
+      expect(resolved?.toLowerCase()).toBe(binPath.toLowerCase());
+    } else {
+      expect(resolved).toBe(binPath);
+    }
+    expect(existsSync(marker)).toBe(false);
+
+    // Verify Windows WinGet package fallback works when probe: false.
+    const wingetRoot = makeTempDir();
+    const emptyPathDir = makeTempDir();
+    const packageDir = path.join(wingetRoot, "Microsoft", "WinGet", "Packages", "Google.Agy");
+    mkdirSync(packageDir, { recursive: true });
+    const wingetExe = path.join(packageDir, "agy.exe");
+    writeFileSync(wingetExe, "stub", "utf8");
+
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32", writable: true });
+    try {
+      await expect(
+        findExecutable("agy", {
+          env: { PATH: emptyPathDir, LOCALAPPDATA: wingetRoot },
+          probe: false,
+        }),
+      ).resolves.toBe(wingetExe);
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform, writable: true });
+    }
   });
 });
 
@@ -206,120 +289,5 @@ describe("executableExists", () => {
 
   test("returns null when no matching path exists", () => {
     expect(executableExists("/missing/codex", () => false)).toBeNull();
-  });
-});
-
-describe("quoteWindowsCommand", () => {
-  const originalPlatform = process.platform;
-
-  function setPlatform(value: string) {
-    Object.defineProperty(process, "platform", { value, writable: true });
-  }
-
-  afterEach(() => {
-    setPlatform(originalPlatform);
-  });
-
-  test("quotes a Windows path with spaces", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("C:\\Program Files\\Anthropic\\claude.exe")).toBe(
-      '"C:\\Program Files\\Anthropic\\claude.exe"',
-    );
-  });
-
-  test("does not double-quote an already-quoted path", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand('"C:\\Program Files\\Anthropic\\claude.exe"')).toBe(
-      '"C:\\Program Files\\Anthropic\\claude.exe"',
-    );
-  });
-
-  test("returns the command unchanged when there are no spaces", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("C:\\nvm4w\\nodejs\\codex")).toBe("C:\\nvm4w\\nodejs\\codex");
-  });
-
-  test("escapes ampersands", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("feature&bugfix")).toBe("feature^&bugfix");
-  });
-
-  test("escapes pipes", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("feature|bugfix")).toBe("feature^|bugfix");
-  });
-
-  test("does not double percent signs", () => {
-    setPlatform("win32");
-    // cmd.exe only collapses %% → % inside batch files; on the command line
-    // it stays literal, which corrupts git --format atoms etc.
-    expect(quoteWindowsCommand("100%")).toBe("100%");
-  });
-
-  test("preserves git --format atoms verbatim", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("--format=%(refname)%09%(committerdate:unix)")).toBe(
-      "--format=%^(refname^)%09%^(committerdate:unix^)",
-    );
-  });
-
-  test("escapes carets", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("feature^bugfix")).toBe("feature^^bugfix");
-  });
-
-  test("escapes multiple metacharacters", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("build&(test|deploy)!<output>")).toBe(
-      "build^&^(test^|deploy^)^!^<output^>",
-    );
-  });
-
-  test("quotes commands with spaces after escaping metacharacters", () => {
-    setPlatform("win32");
-    expect(quoteWindowsCommand("C:\\Program Files\\My Tool&Stuff\\run 100%.cmd")).toBe(
-      '"C:\\Program Files\\My Tool^&Stuff\\run 100%.cmd"',
-    );
-  });
-
-  test("returns the command unchanged on non-Windows platforms", () => {
-    setPlatform("darwin");
-    expect(quoteWindowsCommand("/usr/local/bin/claude code")).toBe("/usr/local/bin/claude code");
-  });
-});
-
-describe("quoteWindowsArgument", () => {
-  const originalPlatform = process.platform;
-
-  function setPlatform(value: string) {
-    Object.defineProperty(process, "platform", { value, writable: true });
-  }
-
-  afterEach(() => {
-    setPlatform(originalPlatform);
-  });
-
-  test("quotes a Windows argument with spaces", () => {
-    setPlatform("win32");
-    expect(quoteWindowsArgument("C:\\Program Files\\Anthropic\\cli.js")).toBe(
-      '"C:\\Program Files\\Anthropic\\cli.js"',
-    );
-  });
-
-  test("does not double-quote an already-quoted argument", () => {
-    setPlatform("win32");
-    expect(quoteWindowsArgument('"C:\\Program Files\\Anthropic\\cli.js"')).toBe(
-      '"C:\\Program Files\\Anthropic\\cli.js"',
-    );
-  });
-
-  test("returns the argument unchanged when there are no spaces", () => {
-    setPlatform("win32");
-    expect(quoteWindowsArgument("--version")).toBe("--version");
-  });
-
-  test("returns the argument unchanged on non-Windows platforms", () => {
-    setPlatform("darwin");
-    expect(quoteWindowsArgument("/usr/local/bin/claude code")).toBe("/usr/local/bin/claude code");
   });
 });

@@ -1,25 +1,27 @@
 import type pino from "pino";
 import { createHash } from "node:crypto";
 import { getErrorMessage } from "@getpaseo/protocol/error-utils";
-import {
-  compactProviderSnapshot,
-  type CompactProviderSnapshot,
-} from "@getpaseo/protocol/provider-snapshot-codec";
+import { compactProviderSnapshot } from "@getpaseo/protocol/provider-snapshot-codec";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../../messages.js";
 import {
   isGlobalProviderSnapshotKey,
   resolveSnapshotCwd,
+  sameSnapshotRecords,
   type ProviderSnapshotManager,
+  type ProviderSnapshot,
+  type ProviderSnapshotTransition,
 } from "../../agent/provider-snapshot-manager.js";
 import {
   filterSelectableAgentModels,
-  type AgentFeature,
+  type AgentOptionControl,
   type AgentProvider,
   type AgentSessionConfig,
   type ProviderSnapshotEntry,
 } from "../../agent/agent-sdk-types.js";
 import type { ProviderAvailability } from "../../agent/agent-manager.js";
-import type { ProviderUsageService } from "../../../services/quota-fetcher/service.js";
+import { featuresFromControls } from "@getpaseo/protocol/option-controls";
+import { foldFeatureValues } from "../../agent/option-controls.js";
+import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
 import { expandTilde } from "../../../utils/path.js";
 
 // COMPAT(customModeIcons): the only mode icons known to clients before v0.1.84. Any
@@ -47,33 +49,23 @@ export interface ProviderCatalogSessionHost {
   // COMPAT(customModeIcons): reads clientCapabilities live.
   supportsCustomModeIcons(): boolean;
   supportsCompactProviderSnapshots(): boolean;
+  supportsProviderSnapshotReferences(): boolean;
+  publishSnapshot(project: () => SessionOutboundMessage | null): void;
   listProviderAvailability(): Promise<ProviderAvailability[]>;
-  listDraftFeatures(config: AgentSessionConfig): Promise<AgentFeature[]>;
+  listDraftControls(
+    config: AgentSessionConfig,
+  ): Promise<{ controls: AgentOptionControl[]; options: ProviderOptions }>;
 }
 
 export interface ProviderCatalogSessionOptions {
   host: ProviderCatalogSessionHost;
   providerSnapshotManager: ProviderSnapshotManager;
-  providerUsageService: ProviderUsageService;
   logger: pino.Logger;
-}
-
-interface EncodedProviderSnapshot {
-  compactSnapshot: CompactProviderSnapshot;
-  snapshotHash: string;
-}
-
-function encodeProviderSnapshot(entries: ProviderSnapshotEntry[]): EncodedProviderSnapshot {
-  const compactSnapshot = compactProviderSnapshot(entries);
-  const snapshotHash = createHash("sha256")
-    .update(JSON.stringify(compactSnapshot))
-    .digest("base64url");
-  return { compactSnapshot, snapshotHash };
 }
 
 /**
  * A client's provider catalog surface: model / mode / feature listing, the providers
- * snapshot push + pull, provider diagnostics, and usage. The snapshot PUSH (start) and
+ * snapshot push + pull, and provider diagnostics. The snapshot PUSH (start) and
  * every PULL handler gate visibility and downgrade mode icons through the SAME predicates,
  * so an older client sees one consistent provider set across both paths — the COMPAT
  * invariant the shell could only enforce by code proximity before this carve.
@@ -81,45 +73,27 @@ function encodeProviderSnapshot(entries: ProviderSnapshotEntry[]): EncodedProvid
 export class ProviderCatalogSession {
   private readonly host: ProviderCatalogSessionHost;
   private readonly providerSnapshotManager: ProviderSnapshotManager;
-  private readonly providerUsageService: ProviderUsageService;
   private readonly logger: pino.Logger;
   private unsubscribeSnapshotEvents: (() => void) | null = null;
 
   constructor(options: ProviderCatalogSessionOptions) {
     this.host = options.host;
     this.providerSnapshotManager = options.providerSnapshotManager;
-    this.providerUsageService = options.providerUsageService;
     this.logger = options.logger;
   }
 
+  get isObserving(): boolean {
+    return this.unsubscribeSnapshotEvents !== null;
+  }
+
   start(): void {
-    const handleProviderSnapshotChange = (entries: ProviderSnapshotEntry[], cwd: string) => {
-      // COMPAT(providersSnapshot): keep provider visibility gating for older clients.
-      const visibleEntries = entries.filter((entry) =>
-        this.host.isProviderVisibleToClient(entry.provider),
-      );
-      const snapshotCwd = isGlobalProviderSnapshotKey(cwd) ? undefined : cwd;
-      const clientEntries = this.downgradeEntryModesForClient(visibleEntries);
-      if (this.host.supportsCompactProviderSnapshots()) {
-        const encoded = encodeProviderSnapshot(clientEntries);
-        this.host.emit({
-          type: "providers_snapshot_update",
-          payload: {
-            ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
-            entries: [],
-            ...encoded,
-            generatedAt: new Date().toISOString(),
-          },
-        });
-        return;
-      }
-      this.host.emit({
-        type: "providers_snapshot_update",
-        payload: {
-          ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
-          entries: clientEntries,
-          generatedAt: new Date().toISOString(),
-        },
+    if (this.unsubscribeSnapshotEvents) return;
+    const handleProviderSnapshotChange = (transition: ProviderSnapshotTransition) => {
+      this.host.publishSnapshot(() => {
+        const previous = this.visibleSnapshot(transition.previous);
+        const current = this.visibleSnapshot(transition.current);
+        if (sameSnapshotRecords(previous.records, current.records)) return null;
+        return { type: "providers_snapshot_update", payload: this.snapshotPayload(current) };
       });
     };
     this.providerSnapshotManager.on("change", handleProviderSnapshotChange);
@@ -138,20 +112,79 @@ export class ProviderCatalogSession {
   // COMPAT(customModeIcons): rewrite icons unknown to v0.1.83 clients (whose MODE_ICONS
   // map is a closed enum and would render `undefined`, crashing in render). Drop
   // this and the cap gate when floor >= v0.1.84.
-  private downgradeModeIconsForClient<T extends { icon?: string }>(modes: T[]): T[] {
-    if (this.host.supportsCustomModeIcons()) return modes;
+  private downgradeModeIconsForClient<T extends { icon?: string }>(
+    modes: T[],
+    customModeIcons = this.host.supportsCustomModeIcons(),
+  ): T[] {
+    if (customModeIcons) return modes;
     return modes.map((mode) =>
       mode.icon && !LEGACY_MODE_ICONS.has(mode.icon) ? { ...mode, icon: "ShieldCheck" } : mode,
     );
   }
 
-  private downgradeEntryModesForClient<T extends { modes?: { icon?: string }[] }>(
-    entries: T[],
-  ): T[] {
-    if (this.host.supportsCustomModeIcons()) return entries;
-    return entries.map((entry) =>
-      entry.modes ? { ...entry, modes: this.downgradeModeIconsForClient(entry.modes) } : entry,
-    );
+  private visibleSnapshot(snapshot: ProviderSnapshot): ProviderSnapshot {
+    // COMPAT(providersSnapshot): use the shell's current visibility policy for both sides.
+    return {
+      ...snapshot,
+      records: snapshot.records.filter(({ entry }) =>
+        this.host.isProviderVisibleToClient(entry.provider),
+      ),
+    };
+  }
+
+  private snapshotPayload(snapshot: ProviderSnapshot, request?: { ifNoneMatch?: string }) {
+    const { records } = snapshot;
+    const customModeIcons = this.host.supportsCustomModeIcons();
+    const compact = this.host.supportsCompactProviderSnapshots();
+    const references = this.host.supportsProviderSnapshotReferences();
+    const envelope = {
+      ...(!isGlobalProviderSnapshotKey(snapshot.cwd) ? { cwd: snapshot.cwd } : {}),
+      generatedAt: new Date().toISOString(),
+    };
+    const clientEntries = () =>
+      records.map(({ entry }) =>
+        entry.modes && !customModeIcons
+          ? { ...entry, modes: this.downgradeModeIconsForClient(entry.modes, customModeIcons) }
+          : entry,
+      );
+    if (!compact) {
+      return { ...envelope, entries: clientEntries() };
+    }
+
+    // COMPAT(providerSnapshotReferences): added in v0.7.2, remove legacy full
+    // pushes and embedded freshness after 2027-03-06 once the client floor supports references.
+    const snapshotHash = createHash("sha256")
+      .update(
+        JSON.stringify([
+          "paseo.providers-snapshot/1",
+          references ? "references" : "embedded",
+          customModeIcons ? "icons" : "legacy-icons",
+          records.map(({ entry, contentHash }) => [
+            entry.provider,
+            contentHash,
+            references ? null : (entry.fetchedAt ?? null),
+          ]),
+        ]),
+      )
+      .digest("base64url");
+    const fetchedAt = references
+      ? Object.fromEntries(
+          records.flatMap(({ entry }) =>
+            entry.fetchedAt ? [[entry.provider, entry.fetchedAt]] : [],
+          ),
+        )
+      : undefined;
+    const identified = { ...envelope, entries: [], snapshotHash, fetchedAt };
+    if (request && request.ifNoneMatch === snapshotHash) {
+      return { ...identified, notModified: true as const };
+    }
+    if (!request && references) return identified;
+
+    const entries = clientEntries();
+    const content = references
+      ? entries.map(({ fetchedAt: _fetchedAt, ...entry }) => entry)
+      : entries;
+    return { ...identified, compactSnapshot: compactProviderSnapshot(content) };
   }
 
   private emitProviderDisabledResponse(
@@ -290,7 +323,7 @@ export class ProviderCatalogSession {
   ): Promise<ProviderSnapshotEntry | undefined> {
     const manager = this.providerSnapshotManager;
     const findEntry = () =>
-      manager.getSnapshot(cwd).find((candidate) => candidate.provider === provider);
+      manager.getSnapshot(cwd).records.find(({ entry }) => entry.provider === provider)?.entry;
 
     let entry = findEntry();
     if (entry && !entry.enabled) {
@@ -312,29 +345,59 @@ export class ProviderCatalogSession {
     model?: string;
     thinkingOptionId?: string;
     featureValues?: Record<string, unknown>;
+    providerOptions?: ProviderOptions;
   }): AgentSessionConfig {
+    // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
+    const { providerOptions } = foldFeatureValues(draftConfig);
     return {
       provider: draftConfig.provider,
       cwd: expandTilde(draftConfig.cwd),
       ...(draftConfig.modeId ? { modeId: draftConfig.modeId } : {}),
       ...(draftConfig.model ? { model: draftConfig.model } : {}),
       ...(draftConfig.thinkingOptionId ? { thinkingOptionId: draftConfig.thinkingOptionId } : {}),
-      ...(draftConfig.featureValues ? { featureValues: draftConfig.featureValues } : {}),
+      ...(providerOptions ? { providerOptions } : {}),
     };
   }
 
+  async handleProviderControlsListRequest(
+    msg: Extract<SessionInboundMessage, { type: "provider.controls.list.request" }>,
+  ): Promise<void> {
+    const fetchedAt = new Date().toISOString();
+    const provider = msg.draftConfig.provider;
+    try {
+      const { controls, options } = await this.host.listDraftControls(
+        this.buildDraftAgentSessionConfig(msg.draftConfig),
+      );
+      this.host.emit({
+        type: "provider.controls.list.response",
+        payload: { provider, controls, options, error: null, fetchedAt, requestId: msg.requestId },
+      });
+    } catch (error) {
+      this.logger.error(
+        { err: error, provider, draftConfig: msg.draftConfig },
+        `Failed to list controls for ${provider}`,
+      );
+      this.host.emit({
+        type: "provider.controls.list.response",
+        payload: { provider, error: getErrorMessage(error), fetchedAt, requestId: msg.requestId },
+      });
+    }
+  }
+
+  // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. Answered from controls.
   async handleListProviderFeaturesRequest(
     msg: Extract<SessionInboundMessage, { type: "list_provider_features_request" }>,
   ): Promise<void> {
     const fetchedAt = new Date().toISOString();
     try {
-      const sessionConfig = this.buildDraftAgentSessionConfig(msg.draftConfig);
-      const features = await this.host.listDraftFeatures(sessionConfig);
+      const { controls, options } = await this.host.listDraftControls(
+        this.buildDraftAgentSessionConfig(msg.draftConfig),
+      );
       this.host.emit({
         type: "list_provider_features_response",
         payload: {
           provider: msg.draftConfig.provider,
-          features,
+          features: featuresFromControls({ controls, options }),
           error: null,
           fetchedAt,
           requestId: msg.requestId,
@@ -391,37 +454,12 @@ export class ProviderCatalogSession {
   async handleGetProvidersSnapshotRequest(
     msg: Extract<SessionInboundMessage, { type: "get_providers_snapshot_request" }>,
   ): Promise<void> {
-    // COMPAT(providersSnapshot): keep legacy provider-list RPCs alongside snapshot flow.
-    const snapshotCwd = msg.cwd?.trim() ? resolveSnapshotCwd(expandTilde(msg.cwd)) : undefined;
-    const entries = this.providerSnapshotManager
-      .getSnapshot(snapshotCwd)
-      .filter((entry) => this.host.isProviderVisibleToClient(entry.provider));
-    const clientEntries = this.downgradeEntryModesForClient(entries);
-
-    if (this.host.supportsCompactProviderSnapshots()) {
-      const encoded = encodeProviderSnapshot(clientEntries);
-      const notModified = msg.ifNoneMatch === encoded.snapshotHash;
-      this.host.emit({
-        type: "get_providers_snapshot_response",
-        payload: {
-          ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
-          entries: [],
-          ...(!notModified ? { compactSnapshot: encoded.compactSnapshot } : {}),
-          snapshotHash: encoded.snapshotHash,
-          ...(notModified ? { notModified: true } : {}),
-          generatedAt: new Date().toISOString(),
-          requestId: msg.requestId,
-        },
-      });
-      return;
-    }
-
+    const cwd = msg.cwd?.trim() ? resolveSnapshotCwd(expandTilde(msg.cwd)) : undefined;
+    const snapshot = this.visibleSnapshot(this.providerSnapshotManager.getSnapshot(cwd));
     this.host.emit({
       type: "get_providers_snapshot_response",
       payload: {
-        ...(snapshotCwd ? { cwd: snapshotCwd } : {}),
-        entries: clientEntries,
-        generatedAt: new Date().toISOString(),
+        ...this.snapshotPayload(snapshot, { ifNoneMatch: msg.ifNoneMatch }),
         requestId: msg.requestId,
       },
     });
@@ -480,29 +518,72 @@ export class ProviderCatalogSession {
     }
   }
 
-  async handleProviderUsageListRequest(
-    msg: Extract<SessionInboundMessage, { type: "provider.usage.list.request" }>,
+  async handleInspectProviderInstallationRequest(
+    msg: Extract<SessionInboundMessage, { type: "provider.installation.inspect.request" }>,
   ): Promise<void> {
+    const response = { provider: msg.provider, requestId: msg.requestId };
     try {
-      const usage = await this.providerUsageService.listUsage();
+      const installation = await this.providerSnapshotManager.installations.inspect(msg.provider, {
+        refresh: msg.refresh,
+      });
       this.host.emit({
-        type: "provider.usage.list.response",
-        payload: {
-          requestId: msg.requestId,
-          fetchedAt: usage.fetchedAt,
-          providers: usage.providers,
-        },
+        type: "provider.installation.inspect.response",
+        payload: { ...response, installation, error: null },
       });
     } catch (error) {
-      const err = error instanceof Error ? error : new Error(String(error));
-      this.logger.error({ err }, "Failed to list provider usage");
       this.host.emit({
-        type: "rpc_error",
+        type: "provider.installation.inspect.response",
         payload: {
-          requestId: msg.requestId,
-          requestType: msg.type,
-          error: `Failed to list provider usage: ${err.message}`,
-          code: "provider_usage_list_failed",
+          ...response,
+          installation: null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  }
+
+  async handleUpdateProviderRequest(
+    msg: Extract<SessionInboundMessage, { type: "provider.installation.update.request" }>,
+  ): Promise<void> {
+    const response = { provider: msg.provider, requestId: msg.requestId };
+    try {
+      const update = this.providerSnapshotManager.installations.update(msg.provider);
+      this.host.emit({
+        type: "provider.installation.update.response",
+        payload: { ...response, update, error: null },
+      });
+    } catch (error) {
+      this.host.emit({
+        type: "provider.installation.update.response",
+        payload: {
+          ...response,
+          update: null,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  }
+
+  async handleCheckProviderUpdatesRequest(
+    msg: Extract<SessionInboundMessage, { type: "provider.installation.check_updates.request" }>,
+  ): Promise<void> {
+    const response = { provider: msg.provider, requestId: msg.requestId };
+    try {
+      const updateCheck = await this.providerSnapshotManager.installations.checkForUpdates(
+        msg.provider,
+        { refresh: msg.refresh },
+      );
+      this.host.emit({
+        type: "provider.installation.check_updates.response",
+        payload: { ...response, updateCheck, error: null },
+      });
+    } catch (error) {
+      this.host.emit({
+        type: "provider.installation.check_updates.response",
+        payload: {
+          ...response,
+          updateCheck: null,
+          error: error instanceof Error ? error.message : String(error),
         },
       });
     }

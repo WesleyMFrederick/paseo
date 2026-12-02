@@ -50,6 +50,12 @@ describe("provider snapshot message schemas", () => {
     expect(parsed.source).toBe("custom");
   });
 
+  test("keeps launch-wrap support and leaves it absent when not reported", () => {
+    const entry = { provider: "codex", status: "loading", label: "Codex" };
+    expect(ProviderSnapshotEntrySchema.parse({ ...entry, launchWrap: true }).launchWrap).toBe(true);
+    expect(ProviderSnapshotEntrySchema.parse(entry)).not.toHaveProperty("launchWrap");
+  });
+
   test("defaults missing enabled state in providers snapshot response entries", () => {
     const parsed = GetProvidersSnapshotResponseMessageSchema.parse({
       type: "get_providers_snapshot_response",
@@ -93,4 +99,21 @@ describe("provider snapshot message schemas", () => {
 
     expect(parsed.payload.entries[0]?.enabled).toBe(true);
   });
+});
+
+test("accepts a bodyless announcement with separate discovery freshness", async () => {
+  const { validateWSOutboundMessage } = await import("./validation/ws-outbound.js");
+  const message = {
+    type: "providers_snapshot_update",
+    payload: {
+      cwd: "/project",
+      entries: [],
+      snapshotHash: "content-hash",
+      fetchedAt: { codex: "2026-09-06T12:00:00.000Z" },
+      generatedAt: "2026-09-06T13:00:00.000Z",
+    },
+  };
+  expect(ProvidersSnapshotUpdateMessageSchema.parse(message)).toEqual(message);
+  const result = validateWSOutboundMessage({ type: "session", message });
+  expect(result.success).toBe(true);
 });

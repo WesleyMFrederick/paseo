@@ -1,3 +1,5 @@
+import { Readable } from "node:stream";
+import type { VoiceSpeakHandler } from "../../voice-types.js";
 import { EventEmitter } from "node:events";
 import pino from "pino";
 import { describe, expect, test, vi } from "vitest";
@@ -7,6 +9,7 @@ import type { ManagedAgent } from "../../agent/agent-manager.js";
 import type { SessionOutboundMessage } from "../../messages.js";
 import type {
   SpeechToTextProvider,
+  TextToSpeechProvider,
   StreamingTranscriptionCommittedEvent,
   StreamingTranscriptionEvent,
   StreamingTranscriptionSession,
@@ -79,7 +82,8 @@ function createFakeHost(): FakeVoiceHost {
   };
 }
 
-function createVoiceSession() {
+function createVoiceSession(tts: TextToSpeechProvider | null = null) {
+  let speakHandler: VoiceSpeakHandler | undefined;
   const detector = new FakeVoiceTurnDetectionSession();
   const sttSession = new FakeVoiceSttSession();
   const stt: SpeechToTextProvider = {
@@ -96,11 +100,33 @@ function createVoiceSession() {
     logger: pino({ level: "silent" }),
     sessionId: "voice-session-test",
     sttLanguage: "en",
-    tts: null,
+    tts,
+    voiceBridge: {
+      registerVoiceSpeakHandler: (_id, handler) => {
+        speakHandler = handler;
+      },
+    },
     stt,
     voice: { turnDetection },
   });
-  return { voiceSession, detector, sttSession, host };
+  return {
+    voiceSession,
+    detector,
+    sttSession,
+    host,
+    speak: (args: Parameters<VoiceSpeakHandler>[0]) => {
+      if (!speakHandler) throw new Error("Voice speak handler not registered");
+      return speakHandler(args);
+    },
+  };
+}
+
+function isAudioOutput(message: SessionOutboundMessage): boolean {
+  return message.type === "audio_output";
+}
+
+async function waitForAudioOutput(host: FakeVoiceHost): Promise<void> {
+  await vi.waitFor(() => expect(host.emitted.filter(isAudioOutput)).toHaveLength(1));
 }
 
 async function settle(): Promise<void> {
@@ -110,6 +136,71 @@ async function settle(): Promise<void> {
 }
 
 describe("VoiceSession streaming transcription", () => {
+  test("interrupts playback and the agent on speech detection without partial transcripts", async () => {
+    const tts: TextToSpeechProvider = {
+      async synthesizeSpeech() {
+        return { stream: Readable.from([Buffer.from("audio")]), format: "pcm;rate=24000" };
+      },
+    };
+    const { voiceSession, detector, host, speak } = createVoiceSession(tts);
+    const interrupted: string[] = [];
+    async function recordInterruption(agentId: string) {
+      interrupted.push(agentId);
+    }
+    host.interruptAgentIfRunning = recordInterruption;
+    await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID);
+    const playback = speak({ text: "A spoken response." });
+    try {
+      await waitForAudioOutput(host);
+      detector.emit("speech_started");
+      await settle();
+      expect(host.emitted).toContainEqual({
+        type: "voice_input_state",
+        payload: { isSpeaking: true },
+      });
+      expect(interrupted).toEqual([VOICE_AGENT_ID]);
+      await playback;
+    } finally {
+      await voiceSession.cleanup();
+      await playback.catch(() => {});
+    }
+  });
+
+  test("session abort stops later audio even when the speak tool supplies its own signal", async () => {
+    const tts: TextToSpeechProvider = {
+      async synthesizeSpeech() {
+        return { stream: Readable.from([Buffer.from("audio")]), format: "pcm;rate=24000" };
+      },
+    };
+    const { voiceSession, host, speak } = createVoiceSession(tts);
+    const external = new AbortController();
+    let abortRequested = false;
+    const emit = host.emit;
+    function acknowledgeLaterAudio(message: SessionOutboundMessage) {
+      emit(message);
+      if (message.type === "audio_output" && abortRequested)
+        voiceSession.handleAudioPlayed(message.payload.id);
+    }
+    host.emit = acknowledgeLaterAudio;
+    await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID);
+    const playback = speak({
+      text: "First sentence. Second sentence. Third sentence.",
+      signal: external.signal,
+    });
+    try {
+      await waitForAudioOutput(host);
+      abortRequested = true;
+      await voiceSession.handleAbort();
+      await playback;
+      expect(host.emitted.filter(isAudioOutput)).toHaveLength(1);
+      expect(external.signal.aborted).toBe(false);
+    } finally {
+      external.abort();
+      await voiceSession.cleanup();
+      await playback.catch(() => {});
+    }
+  });
+
   test("surfaces a refused voice-mode agent interruption", async () => {
     const { voiceSession, host } = createVoiceSession();
     host.interruptAgentIfRunning = vi.fn(async () => {
@@ -233,5 +324,95 @@ describe("VoiceSession streaming transcription", () => {
     );
 
     await voiceSession.cleanup();
+  });
+
+  test("rejects set_voice_mode and cleans up voice bridge when speak capability check fails", async () => {
+    const events: string[] = [];
+    const host = createFakeHost();
+    const reloadOptions: Array<unknown> = [];
+    host.reloadAgentSession = async (_agentId, _overrides, options) => {
+      reloadOptions.push(options);
+      throw new Error(
+        "Voice mode is unavailable for provider 'pi': the session does not expose Paseo's 'speak' tool",
+      );
+    };
+    const voiceSession = new VoiceSession({
+      host,
+      logger: pino({ level: "silent" }),
+      sessionId: "voice-capability-reject-test",
+      sttLanguage: "en",
+      tts: null,
+      stt: { id: "local", createSession: vi.fn(() => new FakeVoiceSttSession()) },
+      voice: {
+        turnDetection: {
+          id: "local",
+          createSession: vi.fn(() => new FakeVoiceTurnDetectionSession()),
+        },
+      },
+      voiceBridge: {
+        registerVoiceSpeakHandler: (id) => events.push(`register-speak:${id}`),
+        unregisterVoiceSpeakHandler: (id) => events.push(`unregister-speak:${id}`),
+        registerVoiceCallerContext: (id) => events.push(`register-ctx:${id}`),
+        unregisterVoiceCallerContext: (id) => events.push(`unregister-ctx:${id}`),
+      },
+    });
+
+    await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID, "req-voice-1");
+
+    expect(reloadOptions).toEqual([{ requireVoiceSpeak: true }]);
+    expect(events).toEqual([
+      `register-speak:${VOICE_AGENT_ID}`,
+      `register-ctx:${VOICE_AGENT_ID}`,
+      `unregister-speak:${VOICE_AGENT_ID}`,
+      `unregister-ctx:${VOICE_AGENT_ID}`,
+    ]);
+    expect(voiceSession.isActiveForAgent(VOICE_AGENT_ID)).toBe(false);
+    expect(host.emitted).toContainEqual({
+      type: "set_voice_mode_response",
+      payload: {
+        requestId: "req-voice-1",
+        enabled: false,
+        agentId: null,
+        accepted: false,
+        error:
+          "Voice mode is unavailable for provider 'pi': the session does not expose Paseo's 'speak' tool",
+      },
+    });
+  });
+
+  test("unregisters voice bridge before reloading when disabling voice mode", async () => {
+    const order: string[] = [];
+    const host = createFakeHost();
+    host.reloadAgentSession = async (agentId) => {
+      order.push(`reload:${agentId}`);
+      return { id: agentId } as unknown as ManagedAgent;
+    };
+    const voiceSession = new VoiceSession({
+      host,
+      logger: pino({ level: "silent" }),
+      sessionId: "voice-disable-order-test",
+      sttLanguage: "en",
+      tts: null,
+      stt: { id: "local", createSession: vi.fn(() => new FakeVoiceSttSession()) },
+      voice: {
+        turnDetection: {
+          id: "local",
+          createSession: vi.fn(() => new FakeVoiceTurnDetectionSession()),
+        },
+      },
+      voiceBridge: {
+        registerVoiceSpeakHandler: () => order.push("register-speak"),
+        unregisterVoiceSpeakHandler: () => order.push("unregister-speak"),
+        registerVoiceCallerContext: () => order.push("register-ctx"),
+        unregisterVoiceCallerContext: () => order.push("unregister-ctx"),
+      },
+    });
+
+    await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID, "req-on");
+    order.length = 0;
+
+    await voiceSession.handleSetVoiceMode(false, VOICE_AGENT_ID, "req-off");
+
+    expect(order).toEqual(["unregister-speak", "unregister-ctx", `reload:${VOICE_AGENT_ID}`]);
   });
 });
