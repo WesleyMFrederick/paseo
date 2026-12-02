@@ -1244,7 +1244,7 @@ class StoredPageSelection {
     );
     let after = firstAfter;
     let selectedEnd = endSeq;
-    if (input.wholeTurns) {
+    if (input.wholeTurns && !input.beforePageEndsAtCursor) {
       const budget = input.wholeTurnRowBudget ?? Infinity;
       let extended = 0;
       if (after) {

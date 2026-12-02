@@ -200,12 +200,15 @@ function expectSameHistory(
   expect(sqlite.lastItem(target)).toEqual(memory.lastItem(target));
   expect(sqlite.lastAssistantMessage(target)).toEqual(memory.lastAssistantMessage(target));
   const maxSeq = memory.head(target)!.seq;
-  const wholeTurnModes = [
-    { wholeTurns: false, boundWholeTurns: false },
-    { wholeTurns: false, boundWholeTurns: true },
-    { wholeTurns: true, boundWholeTurns: false },
-    { wholeTurns: true, boundWholeTurns: true },
-  ];
+  const wholeTurnModes = [false, true].flatMap((wholeTurns) =>
+    [false, true].flatMap((boundWholeTurns) =>
+      [false, true].map((beforePageEndsAtCursor) => ({
+        wholeTurns,
+        boundWholeTurns,
+        beforePageEndsAtCursor,
+      })),
+    ),
+  );
   for (const direction of ["tail", "before", "after"] as const) {
     for (const mode of wholeTurnModes) {
       for (const limit of [0, 1, 3, 10]) {
@@ -268,27 +271,50 @@ describe.each([
     ).toHaveLength(301);
   });
 
-  it("pages back through a long turn, adding at most a limit of rows at each edge", () => {
+  it("pages back through a long turn with each older page ending at its cursor", () => {
+    const backend = history(1, 300);
+    const options = {
+      limit: 20,
+      wholeTurns: true,
+      boundWholeTurns: true,
+      beforePageEndsAtCursor: true,
+    };
+    let page = backend.fetch(scope, { direction: "tail", ...options });
+    const pages = [page.rows.map((row) => row.seq)];
+    for (let count = 0; page.hasOlder && count < 100; count++) {
+      const cursor = { epoch: page.epoch, seq: page.startSeq! };
+      page = backend.fetch(scope, { direction: "before", cursor, ...options });
+      expect(page.staleCursor).toBe(false);
+      expect(page.endSeq).toBe(cursor.seq - 1);
+      expect(page.rows.length).toBeGreaterThan(0);
+      expect(page.rows.length).toBeLessThanOrEqual(40);
+      pages.push(page.rows.map((row) => row.seq));
+    }
+    expect(page.hasOlder).toBe(false);
+    expect(pages.toReversed().flat()).toEqual(backend.readRows(scope).map((row) => row.seq));
+  });
+
+  it("grows a prompt jump's before page right to finish the turn within the budget", () => {
     const backend = history(1, 300);
     const options = { limit: 20, wholeTurns: true, boundWholeTurns: true };
     const tail = backend.fetch(scope, { direction: "tail", ...options });
     const cursor = { epoch: tail.epoch, seq: tail.startSeq! };
     const plain = backend.fetch(scope, { direction: "before", limit: 20, cursor });
-    const older = backend.fetch(scope, { direction: "before", cursor, ...options });
-    expect(older.staleCursor).toBe(false);
+    const jump = backend.fetch(scope, { direction: "before", cursor, ...options });
     // The left edge stays plain: the turn starts more than a limit before it.
-    expect(older.startSeq).toBe(plain.startSeq);
-    expect(older.rows.filter((row) => row.seq < cursor.seq)).toHaveLength(20);
+    expect(jump.startSeq).toBe(plain.startSeq);
+    expect(jump.rows.filter((row) => row.seq < cursor.seq)).toHaveLength(20);
     // The rest of the turn after the cursor is the 20-row tail page, which fits the budget.
-    expect(older.rows).toHaveLength(40);
+    expect(jump.rows).toHaveLength(40);
+    expect(jump.endSeq).toBe(tail.endSeq);
     // One page further back, the rest of the turn is 40 rows, so the right edge stays plain.
-    const oldest = backend.fetch(scope, {
+    const further = backend.fetch(scope, {
       direction: "before",
-      cursor: { epoch: tail.epoch, seq: older.startSeq! },
+      cursor: { epoch: tail.epoch, seq: jump.startSeq! },
       ...options,
     });
-    expect(oldest.rows).toHaveLength(20);
-    for (const row of oldest.rows) expect(row.seq).toBeLessThan(older.startSeq!);
+    expect(further.rows).toHaveLength(20);
+    expect(further.endSeq).toBe(jump.startSeq! - 1);
   });
 
   it("still serves a whole turn when its expansion fits the budget", () => {

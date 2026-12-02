@@ -57,6 +57,7 @@ export function fetchTimelinePage(input: {
     limit,
     wholeTurns: options.wholeTurns,
     wholeTurnRowBudget: options.boundWholeTurns && limit > 0 ? limit : undefined,
+    beforePageEndsAtCursor: options.beforePageEndsAtCursor,
   });
   return {
     epoch: history.epoch,

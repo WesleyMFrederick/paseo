@@ -349,6 +349,8 @@ export interface ProjectedTimelinePageOptions {
   wholeTurns?: boolean;
   /** Most rows whole-turn expansion may add at each page edge; omitted = no bound. */
   wholeTurnRowBudget?: number;
+  /** A before page ends at the cursor; whole turns do not grow its right edge. */
+  beforePageEndsAtCursor?: boolean;
   bounds: { minSeq: number; maxSeq: number };
   direction: TimelineLimitDirection;
   cursorSeq?: number;
@@ -797,7 +799,7 @@ export class TimelineProjection {
       // Choose the window before extending the right edge, so a prompt jump
       // cannot lose its target when the next turn is arbitrarily large.
       let selectedEnd = endSeq;
-      if (input.wholeTurns) {
+      if (input.wholeTurns && !input.beforePageEndsAtCursor) {
         let end = low;
         while (end < this.rows.length && continuesProjectedTurn(this.rows[end - 1], this.rows[end]))
           end++;

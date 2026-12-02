@@ -39,6 +39,11 @@ export interface AgentTimelineFetchOptions {
    * at the plain page edge. For client pages; daemon-internal readers leave it off.
    */
   boundWholeTurns?: boolean;
+  /**
+   * A before page ends at cursor - 1 and does not grow right to finish a turn. Client
+   * older-history pages need it: the app accepts only a page that ends at its cursor.
+   */
+  beforePageEndsAtCursor?: boolean;
   direction?: AgentTimelineFetchDirection;
   cursor?: AgentTimelineCursor;
   /**
