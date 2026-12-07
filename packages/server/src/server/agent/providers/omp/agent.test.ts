@@ -15,6 +15,7 @@ import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
 import { OmpAgentClient } from "./agent.js";
 import { FakeOmp } from "./test-utils/fake-omp.js";
+import { prepareAgentMessage } from "../../agent-messages/index.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { isolatePaseoHome } from "../../../../test-utils/isolated-paseo-home.js";
 
@@ -1250,6 +1251,29 @@ describe("OMP agent client and session", () => {
     await expect(steer).resolves.toEqual({ status: "accepted" });
     expect(runtime.steerRequests).toEqual([
       { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given a turn awaiting background jobs, When a person's command-text attachment is steered conditionally, Then it is accepted and the steer text does not start with a command", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "queued";
+    const { prompt } = prepareAgentMessage(
+      [{ type: "text", mimeType: "text/plain", text: "/status" }],
+      undefined,
+      "human",
+    );
+
+    // When
+    const steer = session.steerActiveTurn?.(prompt, {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([
+      { message: expect.not.stringMatching(/^\//), imageCount: 0, conditional: true },
     ]);
   });
 

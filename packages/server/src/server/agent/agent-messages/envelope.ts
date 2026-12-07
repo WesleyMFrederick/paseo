@@ -46,6 +46,8 @@ interface AgentMessage {
   /** Null for a person's prompt that needs a marker to keep its own row. */
   source: MarkedSource | null;
   text: string;
+  /** Write {@link ATTACHMENT_LEAD} before the text; parsing strips it and never sets this. */
+  framed?: true;
 }
 
 /** Each notification is its own tool; clients render it from the name and plain-text detail. */
@@ -59,7 +61,9 @@ const NOTIFICATION_TOOL_NAMES: Record<AgentNotificationEvent, string> = {
 /**
  * A marker follows the text it describes, so the prompt's first character stays the sender's
  * (a provider reads slash commands there) and the text needs no escaping. `length` bounds the
- * text, so marker syntax inside a body can never split it.
+ * text, so marker syntax inside a body can never split it. Exception: a person's text attachment
+ * that leads with command syntax starts with {@link ATTACHMENT_LEAD}, because the person pasted
+ * text and did not type a command.
  */
 const MARKER_START = "\n\n<paseo-message ";
 const MARKER_PATTERN = /^<paseo-message((?:\s+[a-z-]+="[^"<>]*")+)\/>$/;
@@ -70,6 +74,11 @@ const RESERVED_SYNTAX = /<paseo-(?:message|system)\b/;
  * slash (so `/tmp/x.log` is plain text).
  */
 const LEADING_COMMAND = /^\/[^\s/]+(\s|$)/;
+/**
+ * Opens the body of a person's text attachment that leads with command syntax, so no provider
+ * reads it as a command. The marker's `lead="attachment"` attribute tells the parser to strip it.
+ */
+const ATTACHMENT_LEAD = "Attached text:\n";
 
 function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => {
@@ -119,6 +128,7 @@ function markerAttributes(message: AgentMessage): Array<[string, string]> {
   }
   if (source?.kind === "agent-notification") attributes.push(["event", source.event]);
   if (source?.kind === "change-request-update") attributes.push(["source-url", source.url]);
+  if (message.framed) attributes.push(["lead", "attachment"]);
   attributes.push(["length", String(message.text.length)]);
   return attributes;
 }
@@ -127,10 +137,11 @@ export function formatAgentMessage(message: AgentMessage): string {
   // Providers trim a user prompt when they replay history, so the body never starts with
   // whitespace; otherwise the replayed body would fall short of `length`.
   const text = message.text.trimStart();
-  const attributes = markerAttributes({ ...message, text })
+  const body = message.framed ? `${ATTACHMENT_LEAD}${text}` : text;
+  const attributes = markerAttributes({ ...message, text: body })
     .map(([name, value]) => ` ${name}="${escapeXml(value)}"`)
     .join("");
-  return `${text}\n\n<paseo-message${attributes}/>`;
+  return `${body}\n\n<paseo-message${attributes}/>`;
 }
 
 function parseAttributes(raw: string): Map<string, string> | null {
@@ -143,9 +154,16 @@ function parseAttributes(raw: string): Map<string, string> | null {
   return attributes;
 }
 
-function toMessage(attributes: Map<string, string>, text: string): AgentMessage | null {
+function toMessage(attributes: Map<string, string>, body: string): AgentMessage | null {
   const id = attributes.get("message-id");
   if (!id) return null;
+  const lead = attributes.get("lead");
+  if (lead !== undefined) {
+    // Only a person's message is framed; any other lead or a missing lead line is malformed.
+    if (lead !== "attachment" || attributes.get("kind") !== "user-message") return null;
+    if (!body.startsWith(ATTACHMENT_LEAD)) return null;
+  }
+  const text = lead === undefined ? body : body.slice(ATTACHMENT_LEAD.length);
   if (attributes.get("kind") === "user-message") {
     if (attributes.has("source-agent-id") || attributes.has("event")) return null;
     return { id, source: null, text };
@@ -278,7 +296,15 @@ export function envelopeMessage(
   const text = typeof prompt === "string" ? prompt : prompt.flatMap(renderMessageText).join("\n\n");
   // Render textual attachments before marking, so provider replay still contains one
   // complete marked message instead of one followed by provider-rendered context.
-  const marked = formatAgentMessage({ id: messageId, source, text });
+  // Only a person's pasted attachment is framed; an agent's text is the agent's own, so a
+  // leading command in it stays a command.
+  const framed = source === null && leadsWithAttachmentCommand(prompt);
+  const marked = formatAgentMessage({
+    id: messageId,
+    source,
+    text,
+    ...(framed ? { framed: true as const } : {}),
+  });
   return {
     messageId,
     prompt:
