@@ -177,6 +177,36 @@ describe("OMP runtime event mapper", () => {
     });
   });
 
+  test("Given an auto_retry_start with a jittered fractional delay, When mapped, Then the status line shows the rounded delay", () => {
+    // Given
+    const event = {
+      type: "auto_retry_start",
+      attempt: 2,
+      maxAttempts: 10,
+      delayMs: 1234.5,
+      errorMessage: "429 rate limited",
+    };
+
+    // When
+    const mapping = mapOmpRuntimeEventToTimelineItem(event);
+
+    // Then
+    expect(mapping).toMatchObject({
+      handled: true,
+      item: {
+        type: "tool_call",
+        callId: "omp-auto-retry:2",
+        status: "running",
+        detail: {
+          type: "plain_text",
+          label: "OMP retry 2/10",
+          text: "Retrying in 1.2s: 429 rate limited",
+        },
+        metadata: { source: "omp_auto_retry_start", delayMs: 1235 },
+      },
+    });
+  });
+
   test("maps auto compaction events to compaction timeline items", () => {
     expect(
       mapOmpRuntimeEventToTimelineItem({

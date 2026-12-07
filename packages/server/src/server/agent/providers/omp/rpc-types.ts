@@ -450,7 +450,8 @@ export const OmpAutoRetryStartEventSchema = z
     type: z.literal("auto_retry_start"),
     attempt: z.number().int().nonnegative(),
     maxAttempts: z.number().int().positive(),
-    delayMs: z.number().int().nonnegative(),
+    // OMP jitters its backoff, so the delay can be fractional (e.g. 1234.56).
+    delayMs: z.number().nonnegative(),
     errorMessage: z.string(),
     errorId: z.number().int().optional(),
   })

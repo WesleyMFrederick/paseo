@@ -112,13 +112,14 @@ function mapAutoRetryStartEvent(event: unknown): OmpRuntimeEventMapping {
     return { handled: true, item: null, logReason: "malformed_omp_auto_retry_start" };
   }
   const data = parsed.data;
+  const delayMs = Math.round(data.delayMs);
   return {
     handled: true,
     item: buildStatusLineItem({
       callId: `omp-auto-retry:${data.attempt}`,
       name: "omp_auto_retry",
       label: `OMP retry ${data.attempt}/${data.maxAttempts}`,
-      text: `Retrying in ${formatDelay(data.delayMs)}: ${data.errorMessage}`,
+      text: `Retrying in ${formatDelay(delayMs)}: ${data.errorMessage}`,
       icon: "sparkles",
       status: "running",
       metadata: {
@@ -126,7 +127,7 @@ function mapAutoRetryStartEvent(event: unknown): OmpRuntimeEventMapping {
         source: "omp_auto_retry_start",
         attempt: data.attempt,
         maxAttempts: data.maxAttempts,
-        delayMs: data.delayMs,
+        delayMs,
         ...(data.errorId !== undefined ? { errorId: data.errorId } : {}),
       },
     }),
