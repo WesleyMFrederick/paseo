@@ -1,4 +1,5 @@
 import {
+  AgentSteerNotAdmittedError,
   AgentTurnBusyError,
   AgentTurnChangedError,
   AgentTurnStartRejectedError,
@@ -120,6 +121,11 @@ interface DispatchRequest {
   /** Set when the batch is the one message that carries it. */
   providerSwitch?: QueuedProviderSwitch;
   clearPendingPermissions: boolean;
+  /**
+   * Steer only, into a turn kept open only for background work. The turn is never replaced or
+   * interrupted; a steer that is not admitted fails with {@link AgentSteerNotAdmittedError}.
+   */
+  whileAwaitingBackgroundWork: boolean;
   unarchive: boolean;
 }
 /** A prompt that does not wait its turn: a person's, or the daemon's own. */
@@ -161,6 +167,8 @@ interface Dependencies {
   isRunning?: (recipientId: string) => boolean;
   /** The recipient's provider can take a message into a running turn. */
   canSteer?: (recipientId: string) => boolean;
+  /** The running turn stays open only for background work, so queued messages go in as a steer. */
+  isAwaitingBackgroundWork?: (recipientId: string) => boolean;
   hasPendingPermission?: (recipientId: string) => boolean;
   /** Notify when recipient state changes; admission still checks whether it is idle. */
   subscribe?: (listener: (recipientId: string) => void) => () => void;
@@ -257,6 +265,13 @@ function isCommand(prompt: AgentPromptInput): boolean {
   return /^\/[^\s/]+(\s|$)/.test(text.trim());
 }
 
+/**
+ * A provider switch, a session mode change or a command, whoever sent it, cannot go into a running
+ * turn as a steer: the provider refuses a mode change while a turn is open.
+ */
+const isSteerable = (message: Admitted): boolean =>
+  !message.providerSwitch && message.sessionMode === undefined && !isCommand(message.text);
+
 function combine(prompts: AgentPromptInput[]): AgentPromptInput {
   return prompts.every((entry) => typeof entry === "string")
     ? prompts.join("\n\n")
@@ -285,6 +300,12 @@ const idsOf = (messages: Admitted[]): string[] => messages.map((message) => mess
 /** What precedes the first provider switch: the part meant for the current provider. */
 function beforeSwitch(messages: Admitted[]): Admitted[] {
   const index = messages.findIndex((message) => message.providerSwitch);
+  return index < 0 ? messages : messages.slice(0, index);
+}
+
+/** What precedes the first message that cannot go into a running turn as a steer. */
+function steerablePrefix(messages: Admitted[]): Admitted[] {
+  const index = messages.findIndex((message) => !isSteerable(message));
   return index < 0 ? messages : messages.slice(0, index);
 }
 
@@ -350,6 +371,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   const isRunning = (recipientId: string): boolean =>
     Boolean(dependencies.isRunning?.(recipientId));
+  /** The model has finished its reply and the turn waits only on background work. */
+  const takesQueueAsSteer = (recipientId: string): boolean =>
+    isRunning(recipientId) &&
+    Boolean(dependencies.isAwaitingBackgroundWork?.(recipientId)) &&
+    Boolean(dependencies.canSteer?.(recipientId));
   const isHeld = (recipientId: string): boolean => inboxes.get(recipientId)?.phase === "held";
 
   function report(error: unknown, recipientId: string, messageIds: readonly string[] = []): void {
@@ -408,6 +434,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     batch: Ready[],
     idleOnly: boolean,
     stopped: () => boolean,
+    whileAwaitingBackgroundWork = false,
   ): DispatchRequest {
     const messages = messagesOf(batch);
     return {
@@ -430,6 +457,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       providerSwitch: messages[0]?.providerSwitch,
       clearPendingPermissions: messages.some((message) => message.clearPendingPermissions),
       unarchive: messages.some((message) => message.unarchive),
+      whileAwaitingBackgroundWork,
     };
   }
 
@@ -580,6 +608,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     batch: Admitted[],
     idleOnly: boolean,
     stopped: () => boolean,
+    whileAwaitingBackgroundWork = false,
   ): Promise<void> {
     for (;;) {
       const prepared = await prepare(recipientId, batch);
@@ -592,36 +621,69 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         await handBack(recipientId, messages);
         continue;
       }
-      const request = requestFor(recipientId, dispatching, idleOnly, stopped);
+      const request = requestFor(
+        recipientId,
+        dispatching,
+        idleOnly,
+        stopped,
+        whileAwaitingBackgroundWork,
+      );
       let disposition: PromptDispatchDisposition;
       try {
         for (const message of messages) message.beforeDispatch?.();
         disposition = await dependencies.dispatch(request);
       } catch (error) {
-        // A Stop reached the recipient before the provider admitted the prompt.
-        if (stopped()) return handBack(recipientId, messages);
-        // A withdrawal invalidated this exact prompt; the rest goes again without it.
-        // A steer whose turn ended first goes again, into the next turn or as a new one.
-        if (messages.some(isWithdrawn) || error instanceof AgentTurnChangedError) {
-          await handBack(recipientId, messages);
-          continue;
-        }
-        if (error instanceof AgentTurnBusyError && request.idleOnly)
-          return handBack(recipientId, messages);
-        // The provider refused to start a turn. Retrying by itself would refuse again and add
-        // the prompt to the history each time, so the queue waits for the next prompt.
-        if (error instanceof AgentTurnStartRejectedError) {
-          await handBack(recipientId, messages);
-          const inbox = inboxes.get(recipientId);
-          if (inbox) hold(recipientId, inbox);
-          return report(error, recipientId, request.messageIds);
-        }
-        // Shutdown cut this dispatch off. The next start tries it again.
-        if (closed) return handBack(recipientId, messages);
-        return discard(recipientId, messages, error);
+        if (await settleFailedDispatch(recipientId, messages, request, stopped, error)) continue;
+        return;
       }
       return complete(recipientId, messages, disposition);
     }
+  }
+
+  /** Settle a batch whose dispatch threw. True when the rest of the batch goes again now. */
+  async function settleFailedDispatch(
+    recipientId: string,
+    messages: Admitted[],
+    request: DispatchRequest,
+    stopped: () => boolean,
+    error: unknown,
+  ): Promise<boolean> {
+    // A Stop reached the recipient before the provider admitted the prompt.
+    // A steer-only dispatch never discards: whether the steer was not admitted (the turn no longer
+    // waits only on background work, or the provider refused it) or anything before it failed
+    // (such as a session reload whose resume threw), the batch stays queued. Going again now
+    // would busy-loop; the queue's poll tries again.
+    if (
+      stopped() ||
+      request.whileAwaitingBackgroundWork ||
+      error instanceof AgentSteerNotAdmittedError
+    ) {
+      await handBack(recipientId, messages);
+      return false;
+    }
+    // A withdrawal invalidated this exact prompt; the rest goes again without it.
+    // A steer whose turn ended first goes again, into the next turn or as a new one.
+    if (messages.some(isWithdrawn) || error instanceof AgentTurnChangedError) {
+      await handBack(recipientId, messages);
+      return true;
+    }
+    // The provider refused to start a turn. Retrying by itself would refuse again and add
+    // the prompt to the history each time, so the queue waits for the next prompt.
+    if (error instanceof AgentTurnStartRejectedError) {
+      await handBack(recipientId, messages);
+      const inbox = inboxes.get(recipientId);
+      if (inbox) hold(recipientId, inbox);
+      report(error, recipientId, request.messageIds);
+      return false;
+    }
+    // An idle-only prompt that found the recipient busy stays queued.
+    // Shutdown cut this dispatch off. The next start tries it again.
+    if ((error instanceof AgentTurnBusyError && request.idleOnly) || closed) {
+      await handBack(recipientId, messages);
+      return false;
+    }
+    await discard(recipientId, messages, error);
+    return false;
   }
 
   /** A provider may run a command beside the turn. Each message is offered once, alone. */
@@ -712,8 +774,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const running = (): boolean => waiting() && isRunning(recipientId);
     if (running()) await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
-    if (waiting() && !isRunning(recipientId))
-      await deliver(recipientId, modeGroups(ahead.filter(isQueued))[0] ?? [], true, stopped);
+    const [next = []] = modeGroups(ahead.filter(isQueued));
+    if (waiting() && !isRunning(recipientId)) await deliver(recipientId, next, true, stopped);
+    // A turn kept open only for background work would hold the queue until the work ends, so the
+    // group's leading ordinary messages go in as a steer, steer-only. A provider switch, a mode
+    // change or a command waits, with everything queued after it.
+    else if (waiting() && takesQueueAsSteer(recipientId)) {
+      const steers = steerablePrefix(next);
+      if (steers.length) await deliver(recipientId, steers, false, stopped, true);
+    }
   }
 
   /**
@@ -748,7 +817,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const running = isRunning(recipientId);
     if (running) inbox.cancelTimer = schedule(QUIET_MS, () => attempt(recipientId));
     const nothingToOffer = !dependencies.tryRunOutOfBand || !inbox.messages.some(isOfferable);
-    if (running && nothingToOffer) return;
+    if (running && nothingToOffer && !takesQueueAsSteer(recipientId)) return;
     nudge(recipientId, inbox);
   }
 

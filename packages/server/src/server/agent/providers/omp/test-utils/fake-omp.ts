@@ -2,6 +2,7 @@ import type {
   OmpRuntime,
   OmpRuntimeLaunch,
   OmpRuntimeSession,
+  OmpConditionalSteerOutcome,
   OmpPromptInput,
   OmpStartSessionInput,
 } from "../runtime.js";
@@ -161,8 +162,10 @@ export class FakeOmpSession implements OmpRuntimeSession {
   readonly setModelRequests: Array<{ provider: string; modelId: string }> = [];
   readonly setThinkingLevelRequests: OmpThinkingLevel[] = [];
   readonly handoffRequests: Array<{ customInstructions?: string }> = [];
-  readonly steerRequests: Array<{ message: string; imageCount: number }> = [];
+  readonly steerRequests: Array<{ message: string; imageCount: number; conditional?: true }> = [];
   steerError: Error | null = null;
+  supportsConditionalSteer = true;
+  conditionalSteerOutcome: OmpConditionalSteerOutcome = "queued";
   readonly hostToolSetRequests: OmpRpcHostToolDefinition[][] = [];
   readonly hostToolResults: OmpRpcHostToolResult[] = [];
   readonly hostToolUpdates: OmpRpcHostToolUpdate[] = [];
@@ -449,6 +452,15 @@ export class FakeOmpSession implements OmpRuntimeSession {
   ): Promise<void> {
     this.steerRequests.push({ message, imageCount: images?.length ?? 0 });
     if (this.steerError) throw this.steerError;
+  }
+
+  async steerWhileAwaitingBackgroundWork(
+    message: string,
+    images?: Array<{ type: "image"; data: string; mimeType: string }>,
+  ): Promise<OmpConditionalSteerOutcome> {
+    this.steerRequests.push({ message, imageCount: images?.length ?? 0, conditional: true });
+    if (this.steerError) throw this.steerError;
+    return this.conditionalSteerOutcome;
   }
 
   sendHostToolResult(result: OmpRpcHostToolResult): void {

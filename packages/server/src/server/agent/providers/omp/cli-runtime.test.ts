@@ -21,6 +21,7 @@ function createOmpChild(options?: {
   supportedProtocolVersions?: number[];
   emitReady?: boolean;
   maxFrameBytes?: number;
+  supportsConditionalSteer?: boolean;
 }): OmpChild {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
@@ -46,6 +47,7 @@ function createOmpChild(options?: {
         supportedProtocolVersions: options?.supportedProtocolVersions ?? [1],
         maxFrameBytes: options?.maxFrameBytes ?? 1024 * 1024,
         maxReassembledFrameBytes: 64 * 1024 * 1024,
+        ...(options?.supportsConditionalSteer ? { supportsConditionalSteer: true } : {}),
       })}\n`,
     );
   }
@@ -207,6 +209,57 @@ describe("OMP CLI runtime", () => {
       `${JSON.stringify({ id: pending!.id, type: "response", command: "steer", success: false, error: "rejected" })}\n`,
     );
     await expect(result).rejects.toThrow("rejected");
+    await session.close();
+  });
+  test("Given OMP advertises conditional steer, When Paseo steers while awaiting background work, Then it sends the condition and maps OMP's answers", async () => {
+    // Given
+    const child = createOmpChild({ supportsConditionalSteer: true });
+    const commands: Array<Record<string, unknown>> = [];
+    const answers: unknown[] = [
+      { queued: true },
+      { queued: false, reason: "handled_locally" },
+      { queued: false, reason: "cancelled" },
+      { queued: false, reason: "something_new" },
+      null,
+    ];
+    replyToCommands(child, (command) => {
+      commands.push(command);
+      return answers.shift();
+    });
+    const session = await createRuntime(child).startSession({ cwd: "/workspace/project" });
+
+    // When
+    const outcomes: string[] = [];
+    for (const message of ["a", "b", "c", "d", "e"]) {
+      outcomes.push(await session.steerWhileAwaitingBackgroundWork(message));
+    }
+
+    // Then
+    expect(session.supportsConditionalSteer).toBe(true);
+    expect(commands[0]).toMatchObject({
+      type: "steer",
+      message: "a",
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+    expect(outcomes).toEqual([
+      "queued",
+      "handled_locally",
+      "not_queued",
+      "not_queued",
+      "not_queued",
+    ]);
+    await session.close();
+  });
+
+  test("Given a ready frame without the flag, When the session starts, Then conditional steer is unsupported", async () => {
+    // Given
+    const child = createOmpChild();
+
+    // When
+    const session = await createRuntime(child).startSession({ cwd: "/workspace/project" });
+
+    // Then
+    expect(session.supportsConditionalSteer).toBe(false);
     await session.close();
   });
   test("launches OMP with the background work extension and removes it on close", async () => {
