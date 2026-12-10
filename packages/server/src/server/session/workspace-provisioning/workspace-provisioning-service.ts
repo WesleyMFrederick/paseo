@@ -219,7 +219,18 @@ export function createWorkspaceProvisioningService(deps: {
 
   async function findOrCreateProjectForDirectory(cwd: string): Promise<PersistedProjectRecord> {
     const rootPath = resolve(cwd);
-    const checkout = await workspaceGitService.getCheckout(rootPath);
+    return findOrCreateProjectForCheckout(
+      rootPath,
+      await workspaceGitService.getCheckout(rootPath),
+    );
+  }
+
+  // Takes the caller's checkout so a workspace create writes its project with no await between
+  // its cancel check and the write.
+  function findOrCreateProjectForCheckout(
+    rootPath: string,
+    checkout: ProjectCheckoutLitePayload,
+  ): Promise<PersistedProjectRecord> {
     const timestamp = new Date().toISOString();
     return projectRegistry.getOrCreateActiveByRoot({
       rootPath,
@@ -287,7 +298,7 @@ export function createWorkspaceProvisioningService(deps: {
       });
     } else {
       // COMPAT(workspaceCreateMissingProjectId): added in v0.1.107, remove after 2027-01-15.
-      project = await findOrCreateProjectForDirectory(normalizedCwd);
+      project = await findOrCreateProjectForCheckout(normalizedCwd, checkout);
     }
     const create = async () => {
       const baseMetadata =

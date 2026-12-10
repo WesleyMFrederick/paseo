@@ -210,6 +210,36 @@ test("fresh non-git directory creates a directory workspace at the exact path", 
   expect(workspace.cwd).toBe(dir);
 });
 
+test("Given a directory with no project, When a workspace is created for it, Then its checkout is looked up once, so the cancel check after that lookup guards the project write", async () => {
+  // Given
+  const dir = path.join(tmpDir, "plain");
+  const git = gitService();
+  const lookups: string[] = [];
+  const service = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
+    workspaceRegistry,
+    projectRegistry,
+    workspaceGitService: {
+      ...git,
+      getCheckout: async (cwd) => {
+        lookups.push(cwd);
+        return git.getCheckout(cwd);
+      },
+    },
+    isDirectory,
+    logger,
+  });
+
+  // When
+  await service.createWorkspaceForDirectory(dir, null, undefined, {
+    signal: new AbortController().signal,
+  });
+
+  // Then
+  expect(lookups).toEqual([dir]);
+  expect(await projectRegistry.list()).toHaveLength(1);
+});
+
 test("a managed worktree without a source workspace can inherit its repository project", async () => {
   const repo = path.join(tmpDir, "repo");
   const cwd = path.join(tmpDir, "worktree");
