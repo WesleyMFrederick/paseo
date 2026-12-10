@@ -49,10 +49,11 @@ export interface CreateAgentCommandDependencies {
   ensureWorkspaceForCreate?: EnsureWorkspaceForCreate;
 }
 
+// `signal` aborts the mint up to the moment the workspace is saved.
 export type EnsureWorkspaceForCreate = (
   cwd: string,
   firstAgentContext?: FirstAgentContext,
-  context?: { background?: boolean; callerWorkspaceId?: string },
+  context?: { background?: boolean; callerWorkspaceId?: string; signal?: AbortSignal },
 ) => Promise<string>;
 
 export interface CreateAgentFromSessionInput {
@@ -84,6 +85,11 @@ export interface CreateAgentFromMcpInput {
   config?: Partial<AgentSessionConfig>;
   cwd?: string;
   workspaceId?: string;
+  /**
+   * Mints the placement workspace when `workspaceId` is not set. Called only after the provider
+   * config resolves and the signal is not aborted, so a timed-out or cancelled create writes nothing.
+   */
+  createWorkspace?: (signal?: AbortSignal) => Promise<string>;
   thinking?: string;
   providerOptions?: ProviderOptions;
   labels?: Record<string, string>;
@@ -108,6 +114,8 @@ export interface CreateAgentFromMcpInput {
     allowCustomCwd?: boolean;
     childAgentDefaultLabels?: Record<string, string>;
   } | null;
+  /** Aborting it before the agent is created cancels the create; nothing is created after. */
+  signal?: AbortSignal;
 
   worktree?: {
     worktreeName?: string;
@@ -180,6 +188,7 @@ export async function createAgentCommand(
       ? await resolveSessionCreateAgent(dependencies, input)
       : await resolveMcpCreateAgent(dependencies, input);
 
+  if (input.kind === "mcp") input.signal?.throwIfAborted();
   const snapshot = await dependencies.agentManager.createAgent(
     resolved.config,
     input.kind === "session" ? input.agentId : undefined,
@@ -316,8 +325,19 @@ async function resolveMcpCreateAgent(
     workspaceIntent,
   });
   if (createdWorktree) input.onWorktreeCreated?.(createdWorktree);
+  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
+    dependencies,
+    input,
+    provider,
+    resolvedCwd,
+    parentAgent,
+  });
+  // Nothing below may write once the caller has cancelled: workspace minting and agent creation.
+  input.signal?.throwIfAborted();
+  const explicitWorkspaceId =
+    createdWorkspaceId ?? input.workspaceId ?? (await input.createWorkspace?.(input.signal));
   const intent = await resolveCreateAgentIntent({
-    explicitWorkspaceId: createdWorkspaceId ?? input.workspaceId,
+    explicitWorkspaceId,
     caller: parentAgent
       ? { id: parentAgent.id, cwd: parentAgent.cwd, workspaceId: parentAgent.workspaceId }
       : null,
@@ -327,22 +347,13 @@ async function resolveMcpCreateAgent(
     resolveWorkspace: async (workspaceId) => ({ workspaceId, cwd: resolvedCwd }),
     createWorkspace: async () => ({
       workspaceId: requireResolvedWorkspaceId(
-        await ensureWorkspaceForMcpCreate(
-          dependencies,
-          resolvedCwd,
-          input.initialPrompt ?? "",
-          workspaceIntent,
-        ),
+        await ensureWorkspaceForMcpCreate(dependencies, resolvedCwd, input.initialPrompt ?? "", {
+          ...workspaceIntent,
+          signal: input.signal,
+        }),
       ),
       cwd: resolvedCwd,
     }),
-  });
-  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
-    dependencies,
-    input,
-    provider,
-    resolvedCwd,
-    parentAgent,
   });
 
   const trimmedPrompt = input.initialPrompt?.trim() ?? "";
@@ -402,6 +413,7 @@ async function resolveMcpProviderCreateConfig(params: {
     providerOptions: mergeMcpProviderOptions(params.input),
     parent: params.parentAgent,
     unattended: params.input.unattended ?? false,
+    signal: params.input.signal,
   });
 }
 
@@ -447,7 +459,7 @@ async function ensureWorkspaceForMcpCreate(
   dependencies: CreateAgentCommandDependencies,
   cwd: string,
   initialPrompt: string,
-  workspaceIntent: McpWorkspaceIntent,
+  workspaceIntent: McpWorkspaceIntent & { signal?: AbortSignal },
 ): Promise<string | undefined> {
   if (!dependencies.ensureWorkspaceForCreate) {
     return undefined;

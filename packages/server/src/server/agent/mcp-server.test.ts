@@ -44,6 +44,7 @@ import {
   type ProviderSnapshotEntry,
 } from "./agent-sdk-types.js";
 import type { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import { ProviderSnapshotTimeoutError } from "./provider-snapshot-manager.js";
 import { createProviderSnapshotManagerStub } from "../test-utils/session-stubs.js";
 import {
   AgentListItemPayloadSchema,
@@ -53,6 +54,8 @@ import {
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
+  FileBackedProjectRegistry,
+  FileBackedWorkspaceRegistry,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
@@ -88,6 +91,7 @@ import type { DaemonConfigStore } from "../daemon-config-store.js";
 import type { BrowserToolsBroker, BrowserToolsExecuteInput } from "../browser-tools/broker.js";
 import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
 import { createWorkspaceProvisioningService } from "../session/workspace-provisioning/workspace-provisioning-service.js";
+import { createNoopWorkspaceGitService } from "../test-utils/workspace-git-service-stub.js";
 
 const REPO_CWD = resolvePath("/tmp/repo");
 const TARGET_CWD = resolvePath("/tmp/target");
@@ -125,14 +129,20 @@ interface RegisteredMcpTool {
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
-  handler?: (input: unknown) => Promise<{
+  handler?: (
+    input: unknown,
+    extra?: unknown,
+  ) => Promise<{
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
 }
 
 interface RegisteredMcpToolWithHandler extends RegisteredMcpTool {
-  handler: (input: unknown) => Promise<{
+  handler: (
+    input: unknown,
+    extra?: unknown,
+  ) => Promise<{
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
@@ -3239,6 +3249,216 @@ describe("create_agent MCP tool", () => {
     expect(response.structuredContent.guidance).toBe(
       "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.",
     );
+  });
+
+  it.each([
+    { startup: "starts", startupError: undefined },
+    { startup: "fails to start", startupError: new Error("initial prompt failed to start") },
+  ])(
+    "Given create_agent is cancelled while the agent is being created and its initial prompt $startup, When the create commits, Then the caller is sent a message naming the created agent",
+    async ({ startupError }) => {
+      // Given
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const parentAgent = {
+        id: "parent-agent",
+        config: {},
+        cwd: existingCwd,
+        workspaceId: "wks_parent",
+        provider: "codex",
+        currentModeId: "full-access",
+      } as ManagedAgent;
+      const childAgent = {
+        id: "child-agent",
+        cwd: existingCwd,
+        lifecycle: "idle",
+        currentModeId: null,
+        availableModes: [],
+        config: { title: "Child" },
+      } as ManagedAgent;
+      spies.agentManager.getAgent.mockImplementation((agentId: string) => {
+        if (agentId === "parent-agent") return parentAgent;
+        if (agentId === "child-agent") return childAgent;
+        return null;
+      });
+      const controller = new AbortController();
+      spies.agentManager.createAgent.mockImplementation(async () => {
+        controller.abort(new Error("caller cancelled create_agent"));
+        return childAgent;
+      });
+      if (startupError) spies.agentManager.tryRunOutOfBand.mockRejectedValue(startupError);
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        callerAgentId: "parent-agent",
+        logger,
+      });
+      const enqueue = vi.spyOn(serverDeliveries.get(server)!, "enqueue").mockResolvedValue({
+        status: "queued",
+        messageId: "message-1",
+        activeTurnBehavior: "queue",
+        guidance: "",
+        dispatched: new Promise(() => {}),
+      } as Awaited<ReturnType<AgentMessageDelivery["enqueue"]>>);
+      const tool = registeredTool(server, "create_agent");
+
+      // When
+      const created = tool.handler(
+        {
+          ...subagentCurrentWorkspace(),
+          title: "Child",
+          provider: "codex/gpt-5.4",
+          initialPrompt: "Do work",
+        },
+        { mcpReq: { signal: controller.signal } },
+      );
+
+      // Then
+      if (startupError) {
+        await expect(created).rejects.toBe(startupError);
+      } else {
+        expect((await created).structuredContent.agentId).toBe("child-agent");
+      }
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recipientId: "parent-agent",
+          source: { kind: "agent-message", agentId: "child-agent", title: "Child" },
+          text: expect.stringContaining("child-agent"),
+        }),
+      );
+    },
+  );
+
+  it.each([
+    { placement: "top-level without a workspaceId", args: {} },
+    { placement: "a legacy directory workspace", args: detachedDirectoryWorkspace(existingCwd) },
+  ])(
+    "Given the provider wait times out, When create_agent places $placement, Then neither a workspace nor an agent is created",
+    async ({ args }) => {
+      // Given
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const providerSnapshot = createOpenCodeManager();
+      const timeout = new ProviderSnapshotTimeoutError({
+        provider: "codex",
+        cwd: existingCwd,
+        timeoutMs: 50,
+      });
+      providerSnapshot.stub.resolveCreateConfig.mockRejectedValue(timeout);
+      const ensureWorkspace = vi.fn(async () => "workspace-created");
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: providerSnapshot.manager,
+        ensureWorkspaceForCreate: ensureWorkspace,
+        logger,
+      });
+
+      // When
+      const created = registeredTool(server, "create_agent").handler({
+        ...args,
+        title: "Timed out",
+        provider: "codex/gpt-5.4",
+        initialPrompt: "Do work",
+      });
+
+      // Then
+      await expect(created).rejects.toBe(timeout);
+      expect(ensureWorkspace).not.toHaveBeenCalled();
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { placement: "top-level without a workspaceId", args: {} },
+    { placement: "a legacy directory workspace", args: detachedDirectoryWorkspace(existingCwd) },
+  ])(
+    "Given an already-aborted signal, When create_agent places $placement, Then neither a workspace nor an agent is created",
+    async ({ args }) => {
+      // Given
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const ensureWorkspace = vi.fn(async () => "workspace-created");
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        ensureWorkspaceForCreate: ensureWorkspace,
+        logger,
+      });
+      const controller = new AbortController();
+      const reason = new Error("caller cancelled create_agent");
+      controller.abort(reason);
+
+      // When
+      const created = registeredTool(server, "create_agent").handler(
+        { ...args, title: "Cancelled", provider: "codex/gpt-5.4", initialPrompt: "Do work" },
+        { mcpReq: { signal: controller.signal } },
+      );
+
+      // Then
+      await expect(created).rejects.toBe(reason);
+      expect(ensureWorkspace).not.toHaveBeenCalled();
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("Given the caller cancels while the new workspace's checkout lookup is in flight, When the lookup returns, Then neither a workspace nor an agent is saved", async () => {
+    // Given
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-create-cancel-workspace-"));
+    const workspaceRegistry = new FileBackedWorkspaceRegistry(
+      join(workdir, "workspaces.json"),
+      logger,
+    );
+    const projectRegistry = new FileBackedProjectRegistry(join(workdir, "projects.json"), logger);
+    await workspaceRegistry.initialize();
+    await projectRegistry.initialize();
+    const git = createNoopWorkspaceGitService();
+    const lookupStarted = Promise.withResolvers<void>();
+    const lookupGate = Promise.withResolvers<void>();
+    const provisioning = createWorkspaceProvisioningService({
+      unarchiveWorkspaceAgents: async () => {},
+      workspaceRegistry,
+      projectRegistry,
+      workspaceGitService: {
+        ...git,
+        getCheckout: async (cwd) => {
+          lookupStarted.resolve();
+          await lookupGate.promise;
+          return git.getCheckout(cwd);
+        },
+      },
+      isDirectory: async () => true,
+      logger,
+    });
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      ensureWorkspaceForCreate: async (cwd, _firstAgentContext, context) =>
+        (await provisioning.createWorkspaceForDirectory(cwd, null, undefined, context)).workspaceId,
+      logger,
+    });
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled create_agent");
+
+    try {
+      // When
+      const created = registeredTool(server, "create_agent").handler(
+        { title: "Cancelled", provider: "codex/gpt-5.4", initialPrompt: "Do work" },
+        { mcpReq: { signal: controller.signal } },
+      );
+      await lookupStarted.promise;
+      controller.abort(reason);
+      lookupGate.resolve();
+
+      // Then
+      await expect(created).rejects.toBe(reason);
+      expect(await workspaceRegistry.listAll()).toEqual([]);
+      expect(await projectRegistry.list()).toEqual([]);
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
   });
 
   it("notifies the caller when a created child finishes its initial turn before the turn start returns", async () => {

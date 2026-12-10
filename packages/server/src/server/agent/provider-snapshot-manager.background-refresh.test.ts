@@ -6,10 +6,14 @@ import type {
   AgentClient,
   AgentModelDefinition,
   AgentProvider,
+  FetchCatalogOptions,
   ProviderSnapshotEntry,
 } from "./agent-sdk-types.js";
 import type { ProviderRefreshTimers } from "./provider-refresh-schedule.js";
-import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import {
+  ProviderSnapshotManager,
+  ProviderSnapshotTimeoutError,
+} from "./provider-snapshot-manager.js";
 
 const MINUTE = 60_000;
 const INTERVAL_MS = 30 * MINUTE;
@@ -61,6 +65,10 @@ function settle(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+async function settleUntil(done: () => boolean, attempts = 50): Promise<void> {
+  for (let attempt = 0; attempt < attempts && !done(); attempt += 1) await settle();
+}
+
 function model(provider: AgentProvider, id: string): AgentModelDefinition {
   return { provider, id, label: id };
 }
@@ -78,11 +86,17 @@ interface TestProvider {
   shutdowns: number;
   /** `force` of each catalogue request, in order. */
   forces: boolean[];
+  /** Holds a probe open when it returns a promise; consulted on every catalogue request. */
+  gate?: (options: FetchCatalogOptions) => Promise<void> | undefined;
   /** Holds the next probe open until the test releases it. */
   hold?: Promise<void>;
 }
 
-function createHarness(options: { enabled: AgentProvider[]; disabled?: AgentProvider[] }) {
+function createHarness(options: {
+  enabled: AgentProvider[];
+  disabled?: AgentProvider[];
+  createWaitTimeoutMs?: number;
+}) {
   const timers = new FakeRefreshTimers();
   const probes: Probe[] = [];
   const providers = new Map<AgentProvider, TestProvider>();
@@ -110,6 +124,7 @@ function createHarness(options: { enabled: AgentProvider[]; disabled?: AgentProv
     providerOverrides,
     extraClients,
     backgroundRefresh: { intervalMs: INTERVAL_MS, timers },
+    ...(options.createWaitTimeoutMs ? { createWaitTimeoutMs: options.createWaitTimeoutMs } : {}),
   });
   const changes: ProviderSnapshotEntry[][] = [];
   manager.on("change", ({ current }) => changes.push(current.records.map(({ entry }) => entry)));
@@ -162,6 +177,7 @@ function createClient(
     },
     async fetchCatalog(options) {
       onProbe();
+      await state.gate?.(options);
       state.forces.push(options.force === true);
       const hold = state.hold;
       state.hold = undefined;
@@ -180,6 +196,59 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
     resolve = finish;
   });
   return { promise, resolve };
+}
+
+const OLD_FOLDERS = Array.from({ length: 6 }, (_, index) => `/tmp/paseo-old-workspace-${index}`);
+const NEW_FOLDER = "/tmp/paseo-new-workspace";
+
+const CREATE_CONFIG_INPUT = {
+  provider: "codex",
+  requestedMode: undefined,
+  providerOptions: undefined,
+  parent: null,
+  unattended: false,
+} as const;
+
+/**
+ * Settles with "timed out" when the promise is still pending after `ms`. A real timer: a load stuck
+ * behind blocked probes never settles, so the test fails here instead of at the vitest timeout.
+ */
+async function within<T>(promise: Promise<T>, ms = 1_000): Promise<T | "timed out"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"timed out">((finish) => {
+        timer = setTimeout(() => finish("timed out"), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Warms the old folders, then fires the background refresh with four old-folder probes held. */
+async function startBlockedBackgroundRefresh(
+  harness: ReturnType<typeof createHarness>,
+  setup: { modelsAfterWarmUp?: AgentModelDefinition[] } = {},
+) {
+  for (const cwd of OLD_FOLDERS) {
+    await harness.manager.warmUpSnapshotForCwd({ cwd, providers: ["codex"] });
+  }
+  if (setup.modelsAfterWarmUp) harness.provider("codex").models = setup.modelsAfterWarmUp;
+  const gate = deferred();
+  let blocked = 0;
+  harness.provider("codex").gate = (options) => {
+    if (options.scope !== "workspace" || !OLD_FOLDERS.includes(options.cwd) || blocked >= 4) {
+      return undefined;
+    }
+    blocked += 1;
+    return gate.promise;
+  };
+  await harness.timers.advanceMinutes(30);
+  await settleUntil(() => blocked >= 4);
+  expect(blocked).toBe(4);
+  return { release: gate.resolve, blocked: () => blocked };
 }
 
 describe("ProviderSnapshotManager background refresh", () => {
@@ -469,5 +538,90 @@ describe("ProviderSnapshotManager background refresh", () => {
     expect(shutDown.timers.pendingCount).toBe(0);
     await shutDown.timers.advanceMinutes(60);
     expect(shutDown.probes).toEqual([]);
+  });
+
+  test("Given a background refresh holding every discovery slot, When a reader waits on a new folder, Then its catalogue loads while the old probes stay blocked", async () => {
+    // Given
+    const harness = createHarness({ enabled: ["codex"] });
+    const refresh = await startBlockedBackgroundRefresh(harness);
+    try {
+      // When
+      const entry = await within(
+        harness.manager.getProvider({ cwd: NEW_FOLDER, provider: "codex", wait: true }),
+      );
+
+      // Then
+      expect(entry).toMatchObject({ status: "ready", models: [{ id: "codex-1" }] });
+      expect(refresh.blocked()).toBe(4);
+    } finally {
+      refresh.release();
+      harness.manager.destroy();
+    }
+  });
+
+  test("Given an old folder whose background load is still queued and whose provider changed, When a reader waits on it, Then it gets the changed catalogue while the old probes stay blocked", async () => {
+    // Given
+    const harness = createHarness({ enabled: ["codex"] });
+    const refresh = await startBlockedBackgroundRefresh(harness, {
+      modelsAfterWarmUp: [model("codex", "updated-model")],
+    });
+    try {
+      // When
+      const entry = await within(
+        harness.manager.getProvider({ cwd: OLD_FOLDERS[5], provider: "codex", wait: true }),
+      );
+
+      // Then
+      expect(entry).toMatchObject({ status: "ready", models: [{ id: "updated-model" }] });
+      expect(refresh.blocked()).toBe(4);
+    } finally {
+      refresh.release();
+      harness.manager.destroy();
+    }
+  });
+
+  test("Given a provider whose catalogue never loads, When resolveCreateConfig outlives the create wait deadline, Then it rejects with ProviderSnapshotTimeoutError", async () => {
+    // Given
+    const harness = createHarness({ enabled: ["codex"], createWaitTimeoutMs: 50 });
+    harness.provider("codex").hold = new Promise<void>(() => {});
+    try {
+      // When
+      const error = await within(
+        harness.manager
+          .resolveCreateConfig({ ...CREATE_CONFIG_INPUT, cwd: NEW_FOLDER })
+          .catch((failure: unknown) => failure),
+      );
+
+      // Then
+      expect(error).toBeInstanceOf(ProviderSnapshotTimeoutError);
+      expect(error).toMatchObject({
+        name: "ProviderSnapshotTimeoutError",
+        provider: "codex",
+        cwd: NEW_FOLDER,
+        timeoutMs: 50,
+      });
+    } finally {
+      harness.manager.destroy();
+    }
+  });
+
+  test("Given a provider whose catalogue never loads, When the caller aborts resolveCreateConfig, Then it rejects with the abort reason before the deadline", async () => {
+    // Given
+    const harness = createHarness({ enabled: ["codex"] });
+    harness.provider("codex").hold = new Promise<void>(() => {});
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled create_agent");
+    try {
+      // When
+      const created = harness.manager
+        .resolveCreateConfig({ ...CREATE_CONFIG_INPUT, cwd: NEW_FOLDER, signal: controller.signal })
+        .catch((failure: unknown) => failure);
+      controller.abort(reason);
+
+      // Then
+      await expect(within(created)).resolves.toBe(reason);
+    } finally {
+      harness.manager.destroy();
+    }
   });
 });

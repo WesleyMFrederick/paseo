@@ -50,6 +50,12 @@ interface CreateDirectoryWorkspaceContext {
   background?: boolean;
   callerWorkspaceId?: string;
   inheritWorktreeProject?: boolean;
+  /** Aborts the create before any project or workspace record is written. */
+  signal?: AbortSignal;
+}
+
+function throwIfCreateCancelled(context: CreateDirectoryWorkspaceContext | undefined): void {
+  context?.signal?.throwIfAborted();
 }
 
 export interface CreateWorktreeWorkspaceInput {
@@ -213,7 +219,19 @@ export function createWorkspaceProvisioningService(deps: {
 
   async function findOrCreateProjectForDirectory(cwd: string): Promise<PersistedProjectRecord> {
     const rootPath = resolve(cwd);
-    const checkout = await workspaceGitService.getCheckout(rootPath);
+    return findOrCreateProjectForCheckout(
+      rootPath,
+      await workspaceGitService.getCheckout(rootPath),
+    );
+  }
+
+  // Takes the caller's checkout so a workspace create writes its project with no await between
+  // its cancel check and the write; the registry rechecks the signal after its allocation queue.
+  function findOrCreateProjectForCheckout(
+    rootPath: string,
+    checkout: ProjectCheckoutLitePayload,
+    signal?: AbortSignal,
+  ): Promise<PersistedProjectRecord> {
     const timestamp = new Date().toISOString();
     return projectRegistry.getOrCreateActiveByRoot({
       rootPath,
@@ -227,6 +245,7 @@ export function createWorkspaceProvisioningService(deps: {
         serverId,
       }),
       timestamp,
+      signal,
     });
   }
 
@@ -262,6 +281,7 @@ export function createWorkspaceProvisioningService(deps: {
   ): Promise<PersistedWorkspaceRecord> {
     const normalizedCwd = resolve(cwd);
     const checkout = await workspaceGitService.getCheckout(normalizedCwd);
+    throwIfCreateCancelled(context);
     let project: PersistedProjectRecord;
     if (projectId) {
       project = await refreshProjectKind(
@@ -280,7 +300,7 @@ export function createWorkspaceProvisioningService(deps: {
       });
     } else {
       // COMPAT(workspaceCreateMissingProjectId): added in v0.1.107, remove after 2027-01-15.
-      project = await findOrCreateProjectForDirectory(normalizedCwd);
+      project = await findOrCreateProjectForCheckout(normalizedCwd, checkout, context?.signal);
     }
     const create = async () => {
       const baseMetadata =
@@ -306,6 +326,7 @@ export function createWorkspaceProvisioningService(deps: {
         updatedAt: timestamp,
         ...(await resolveCreationMetadata(context)),
       });
+      throwIfCreateCancelled(context);
       await workspaceRegistry.upsert(workspace, {
         expectsInitialAgent: context?.expectsInitialAgent,
       });

@@ -257,6 +257,53 @@ describe("workspace registries", () => {
     expect(await projectRegistry.list()).toHaveLength(1);
   });
 
+  test("writes no project when the signal aborts while the allocation waits in the queue", async () => {
+    // Given a registry whose first write pauses until released
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let firstWrite = true;
+    const queuedRegistry = new FileBackedProjectRegistry(
+      path.join(tmpDir, "projects", "queued-projects.json"),
+      logger,
+      {
+        writeRecords: async (filePath, records) => {
+          if (firstWrite) {
+            firstWrite = false;
+            started.resolve();
+            await release.promise;
+          }
+          await writeJsonFileAtomic(filePath, records);
+        },
+      },
+    );
+    const first = queuedRegistry.getOrCreateActiveByRoot({
+      rootPath: path.join(tmpDir, "first-root"),
+      kind: "non_git",
+      displayName: "first-root",
+      timestamp: "2026-03-01T00:00:00.000Z",
+    });
+    await started.promise;
+
+    // When a second allocation queues behind it and its signal aborts before the queue frees
+    const controller = new AbortController();
+    const second = queuedRegistry.getOrCreateActiveByRoot({
+      rootPath: path.join(tmpDir, "second-root"),
+      kind: "non_git",
+      displayName: "second-root",
+      timestamp: "2026-03-01T00:00:00.000Z",
+      signal: controller.signal,
+    });
+    controller.abort();
+    release.resolve();
+
+    // Then the aborted allocation rejects and only the first project is written
+    await expect(second).rejects.toThrow();
+    await expect(first).resolves.toMatchObject({ displayName: "first-root" });
+    expect((await queuedRegistry.list()).map((project) => project.displayName)).toEqual([
+      "first-root",
+    ]);
+  });
+
   test("keeps readable legacy IDs alongside newly allocated opaque IDs", async () => {
     await projectRegistry.initialize();
     await projectRegistry.upsert(

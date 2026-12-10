@@ -151,6 +151,8 @@ export interface ProjectRegistry {
     displayName: string;
     projectKey?: string;
     timestamp: string;
+    /** Checked after the allocation-queue wait, so a cancel landing while queued writes nothing. */
+    signal?: AbortSignal;
   }): Promise<PersistedProjectRecord>;
   upsert(record: PersistedProjectRecord): Promise<void>;
   update(
@@ -446,12 +448,14 @@ export class FileBackedProjectRegistry
     displayName: string;
     projectKey?: string;
     timestamp: string;
+    signal?: AbortSignal;
   }): Promise<PersistedProjectRecord> {
     const previous = this.allocationQueue;
     let release!: () => void;
     this.allocationQueue = new Promise<void>((resolve) => (release = resolve));
     await previous;
     try {
+      input.signal?.throwIfAborted();
       const active = (await this.list())
         .filter(
           (project) => !project.archivedAt && areEquivalentPaths(project.rootPath, input.rootPath),

@@ -1517,7 +1517,13 @@ describe("ProviderSnapshotManager public surface", () => {
 
     try {
       await expect(manager.resolveCreateConfig(input)).rejects.toThrow("Duplicate extension tool");
-      const entries = await manager.listProviders({ cwd: input.cwd, wait: true });
+      // Scoped to pi: an unscoped wait also probes every installed provider CLI (opencode serve,
+      // codex, claude), which can outlast the test timeout on a loaded machine.
+      const entries = await manager.listProviders({
+        cwd: input.cwd,
+        providers: [input.provider],
+        wait: true,
+      });
       expect(entries).toContainEqual(
         expect.objectContaining({
           provider: "pi",
