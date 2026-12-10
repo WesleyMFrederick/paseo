@@ -226,10 +226,11 @@ export function createWorkspaceProvisioningService(deps: {
   }
 
   // Takes the caller's checkout so a workspace create writes its project with no await between
-  // its cancel check and the write.
+  // its cancel check and the write; the registry rechecks the signal after its allocation queue.
   function findOrCreateProjectForCheckout(
     rootPath: string,
     checkout: ProjectCheckoutLitePayload,
+    signal?: AbortSignal,
   ): Promise<PersistedProjectRecord> {
     const timestamp = new Date().toISOString();
     return projectRegistry.getOrCreateActiveByRoot({
@@ -244,6 +245,7 @@ export function createWorkspaceProvisioningService(deps: {
         serverId,
       }),
       timestamp,
+      signal,
     });
   }
 
@@ -298,7 +300,7 @@ export function createWorkspaceProvisioningService(deps: {
       });
     } else {
       // COMPAT(workspaceCreateMissingProjectId): added in v0.1.107, remove after 2027-01-15.
-      project = await findOrCreateProjectForCheckout(normalizedCwd, checkout);
+      project = await findOrCreateProjectForCheckout(normalizedCwd, checkout, context?.signal);
     }
     const create = async () => {
       const baseMetadata =
