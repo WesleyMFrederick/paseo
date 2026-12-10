@@ -12,6 +12,10 @@ import type { CreatePaseoWorktreeWorkflowResult } from "../../worktree-session.j
 import { createAgentCommand } from "./create.js";
 import { ForegroundPromptStart } from "../agent-run-state.js";
 import type { ManagedAgent } from "../agent-manager.js";
+import {
+  ProviderSnapshotTimeoutError,
+  type ProviderSnapshotManager,
+} from "../provider-snapshot-manager.js";
 
 const logger = createTestLogger();
 
@@ -472,4 +476,78 @@ test("session create with an internal config skips provider session persistence"
   );
   expect(createAgent.mock.calls[1]?.[0]).not.toHaveProperty("internal");
   expect(createAgent.mock.calls[1]?.[2]).not.toHaveProperty("persistSession");
+});
+
+function createMcpCreateDependencies(
+  resolveCreateConfig: ProviderSnapshotManager["resolveCreateConfig"],
+) {
+  const snapshot = {
+    id: "agent-1",
+    provider: "codex",
+    cwd: "/tmp/paseo-create-test",
+    runtimeInfo: null,
+  } as ManagedAgent;
+  const createAgent = vi.fn(async () => snapshot);
+  const ensureWorkspaceForCreate = vi.fn(async () => "ws-created");
+  const dependencies: Parameters<typeof createAgentCommand>[0] = {
+    agentManager: {
+      createAgent,
+      getAgent: vi.fn(() => snapshot),
+    } as unknown as Parameters<typeof createAgentCommand>[0]["agentManager"],
+    agentStorage: {} as Parameters<typeof createAgentCommand>[0]["agentStorage"],
+    logger: createTestLogger(),
+    providerSnapshotManager: { resolveCreateConfig },
+    ensureWorkspaceForCreate,
+  };
+  return { dependencies, createAgent, ensureWorkspaceForCreate };
+}
+
+test("Given an aborted signal, When createAgentCommand runs an mcp create, Then it rejects and no agent is created", async () => {
+  // Given
+  const { dependencies, createAgent } = createMcpCreateDependencies(vi.fn(async () => ({})));
+  const controller = new AbortController();
+  const reason = new Error("caller cancelled create_agent");
+  controller.abort(reason);
+
+  // When
+  const created = createAgentCommand(dependencies, {
+    kind: "mcp",
+    provider: "codex",
+    cwd: "/tmp/paseo-create-test",
+    title: "cancelled",
+    notifyOnFinish: false,
+    signal: controller.signal,
+  });
+
+  // Then
+  await expect(created).rejects.toBe(reason);
+  expect(createAgent).not.toHaveBeenCalled();
+});
+
+test("Given a provider create config that times out, When createAgentCommand runs an mcp create, Then neither a workspace nor an agent is created", async () => {
+  // Given
+  const timeout = new ProviderSnapshotTimeoutError({
+    provider: "codex",
+    cwd: "/tmp/paseo-create-test",
+    timeoutMs: 50,
+  });
+  const { dependencies, createAgent, ensureWorkspaceForCreate } = createMcpCreateDependencies(
+    vi.fn(async () => {
+      throw timeout;
+    }),
+  );
+
+  // When
+  const created = createAgentCommand(dependencies, {
+    kind: "mcp",
+    provider: "codex",
+    cwd: "/tmp/paseo-create-test",
+    title: "timed out",
+    notifyOnFinish: false,
+  });
+
+  // Then
+  await expect(created).rejects.toBe(timeout);
+  expect(ensureWorkspaceForCreate).not.toHaveBeenCalled();
+  expect(createAgent).not.toHaveBeenCalled();
 });

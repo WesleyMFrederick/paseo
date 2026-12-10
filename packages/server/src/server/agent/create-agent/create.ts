@@ -108,6 +108,8 @@ export interface CreateAgentFromMcpInput {
     allowCustomCwd?: boolean;
     childAgentDefaultLabels?: Record<string, string>;
   } | null;
+  /** Aborting it before the agent is created cancels the create; nothing is created after. */
+  signal?: AbortSignal;
 
   worktree?: {
     worktreeName?: string;
@@ -180,6 +182,7 @@ export async function createAgentCommand(
       ? await resolveSessionCreateAgent(dependencies, input)
       : await resolveMcpCreateAgent(dependencies, input);
 
+  if (input.kind === "mcp") input.signal?.throwIfAborted();
   const snapshot = await dependencies.agentManager.createAgent(
     resolved.config,
     input.kind === "session" ? input.agentId : undefined,
@@ -316,6 +319,13 @@ async function resolveMcpCreateAgent(
     workspaceIntent,
   });
   if (createdWorktree) input.onWorktreeCreated?.(createdWorktree);
+  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
+    dependencies,
+    input,
+    provider,
+    resolvedCwd,
+    parentAgent,
+  });
   const intent = await resolveCreateAgentIntent({
     explicitWorkspaceId: createdWorkspaceId ?? input.workspaceId,
     caller: parentAgent
@@ -336,13 +346,6 @@ async function resolveMcpCreateAgent(
       ),
       cwd: resolvedCwd,
     }),
-  });
-  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
-    dependencies,
-    input,
-    provider,
-    resolvedCwd,
-    parentAgent,
   });
 
   const trimmedPrompt = input.initialPrompt?.trim() ?? "";
@@ -402,6 +405,7 @@ async function resolveMcpProviderCreateConfig(params: {
     providerOptions: mergeMcpProviderOptions(params.input),
     parent: params.parentAgent,
     unattended: params.input.unattended ?? false,
+    signal: params.input.signal,
   });
 }
 

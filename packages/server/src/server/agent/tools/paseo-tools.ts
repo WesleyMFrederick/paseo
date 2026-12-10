@@ -1771,7 +1771,7 @@ function createToolCatalog(
         guidance: z.string().optional(),
       },
     },
-    async (args: unknown) => {
+    async (args: unknown, context: PaseoToolExecutionContext = {}) => {
       const resolvedArgs = await resolveCreateAgentToolArgs(args);
       const { parsedArgs } = resolvedArgs;
       let notifyOnFinish: boolean;
@@ -1824,15 +1824,22 @@ function createToolCatalog(
           detached: resolvedArgs.detached,
           callerAgentId,
           callerContext,
+          signal: context.signal,
         },
       );
 
       // Return immediately for async creation.
       const currentSnapshot = agentManager.getAgent(snapshot.id) ?? snapshot;
-      const guidance =
-        callerAgentId && notifyOnFinish && initialPromptStarted
-          ? "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
-          : "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
+      const cancelledAfterCreate = context.signal?.aborted === true;
+      if (cancelledAfterCreate) {
+        reportCreatedAfterCancel(currentSnapshot.id, currentSnapshot.config.title ?? undefined);
+      }
+      const guidance = createAgentGuidance({
+        agentId: currentSnapshot.id,
+        cancelledAfterCreate,
+        notifyOnFinish,
+        initialPromptStarted,
+      });
       const response = {
         content: [],
         structuredContent: ensureValidJson({
@@ -1849,6 +1856,46 @@ function createToolCatalog(
       return response;
     },
   );
+
+  function createAgentGuidance(input: {
+    agentId: string;
+    cancelledAfterCreate: boolean;
+    notifyOnFinish: boolean;
+    initialPromptStarted: boolean;
+  }): string {
+    if (input.cancelledAfterCreate) {
+      return `This create_agent call was cancelled after it had already created agent ${input.agentId}. The agent exists; archive it with archive_agent if you do not want it.`;
+    }
+    if (callerAgentId && input.notifyOnFinish && input.initialPromptStarted) {
+      return "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
+    }
+    return "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
+  }
+
+  // A host drops the result of a cancelled call, so a message is the caller's only way to learn
+  // the id of an agent the call created before it saw the cancellation.
+  function reportCreatedAfterCancel(agentId: string, title: string | undefined): void {
+    childLogger.warn(
+      { agentId, callerAgentId },
+      "create_agent was cancelled after it created an agent",
+    );
+    if (!callerAgentId || !options.agentMessages) return;
+    void agentMessages()
+      .enqueue({
+        recipientId: callerAgentId,
+        source: { kind: "agent-message", agentId, title },
+        text: `Your create_agent call was cancelled after it had already created agent ${agentId}${
+          title ? ` ("${title}")` : ""
+        }. The agent exists; archive it with archive_agent if you do not want it.`,
+      })
+      .then((receipt) => receipt.dispatched)
+      .catch((error) =>
+        childLogger.error(
+          { err: error, agentId, callerAgentId },
+          "Failed to tell the caller about an agent created after cancel",
+        ),
+      );
+  }
 
   type ResolvedCreateAgentToolArgs =
     | {

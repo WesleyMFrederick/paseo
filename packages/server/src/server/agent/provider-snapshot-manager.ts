@@ -72,7 +72,30 @@ const USAGE_PROVIDER_ACTIVITY_TTL_MS = 300_000;
 const PROVIDER_REFRESH_DEADLINE_ENV = "PASEO_PROVIDER_REFRESH_TIMEOUT_MS";
 /** How long shutdown waits for aborted probes; a provider ignoring the abort must not hang it. */
 const PROBE_SHUTDOWN_GRACE_MS = 10_000;
+/** A create waits for a probe to finish its own deadline, plus slack for discovery queued ahead. */
+const CREATE_WAIT_SLACK_MS = 30_000;
+/** Discovery slots per provider reserved for loads a waiting reader needs. */
+const PRIORITY_DISCOVERY_CONCURRENCY = 2;
 export const GLOBAL_PROVIDER_SNAPSHOT_KEY = "paseo:global";
+
+/** A create_agent gave up waiting for a provider catalogue; nothing was created. */
+export class ProviderSnapshotTimeoutError extends Error {
+  override readonly name = "ProviderSnapshotTimeoutError";
+  readonly provider: AgentProvider;
+  readonly cwd: string | undefined;
+  readonly timeoutMs: number;
+
+  constructor(input: { provider: AgentProvider; cwd: string | undefined; timeoutMs: number }) {
+    super(
+      `Timed out after ${input.timeoutMs}ms waiting for provider '${input.provider}' to load${
+        input.cwd ? ` (for ${input.cwd})` : ""
+      }; no agent was created. Retry, or call list_providers to check the provider's status.`,
+    );
+    this.provider = input.provider;
+    this.cwd = input.cwd;
+    this.timeoutMs = input.timeoutMs;
+  }
+}
 
 function validRefreshDeadline(value: unknown): number | undefined {
   return typeof value === "number" &&
@@ -136,6 +159,8 @@ export interface ProviderSnapshotManagerOptions {
   isDev?: boolean;
   extraClients?: Partial<Record<AgentProvider, AgentClient>>;
   refreshTimeoutMs?: number;
+  /** How long a create waits for its provider catalogue; defaults to the refresh deadline plus 30s. */
+  createWaitTimeoutMs?: number;
   diagnosticTimeoutMs?: number;
   openCodeBridge?: OpenCodeBridge;
   /** Optional path to persist non-background provider catalogs across daemon restarts. */
@@ -194,6 +219,8 @@ export interface ResolveProviderCreateConfigOptions {
   providerOptions: ProviderOptions | undefined;
   parent: ManagedAgent | null;
   unattended: boolean;
+  /** Aborting it rejects the wait for the provider catalogue with the signal's reason. */
+  signal?: AbortSignal;
 }
 
 export interface ResolvedProviderCreateConfig {
@@ -237,6 +264,8 @@ interface ProviderLoadOptions {
   catalogScope: ProviderCatalogScope;
   refresh?: RefreshReason;
   retryError?: boolean;
+  /** A reader is waiting: run in the priority lane, ahead of queued background discovery. */
+  priority?: boolean;
 }
 interface CatalogBinding {
   key?: string;
@@ -251,15 +280,26 @@ interface ProviderCatalog {
   result?: ProviderSnapshotRecord;
   stale?: RefreshReason;
   load?: Promise<void>;
+  /** `load` waits for a discovery slot and has not started. */
+  loadQueued?: boolean;
+  loadPriority?: boolean;
+  loadRefresh?: RefreshReason;
+  /** The request `load` sends; a promoted rerun sends the same one. */
+  loadOptions?: FetchCatalogOptions;
+}
+
+interface ProviderState {
+  initial: ProviderSnapshotRecord;
+  /** Discovery slots shared by all loads of the provider. */
+  discoveryLimit: LimitFunction;
+  /** Slots for loads a waiting reader needs, so a background refresh cannot queue them. */
+  priorityLimit: LimitFunction;
 }
 
 interface RegistryGeneration {
   definitions: Record<AgentProvider, ProviderDefinition>;
   order: readonly AgentProvider[];
-  providerStates: ReadonlyMap<
-    AgentProvider,
-    { initial: ProviderSnapshotRecord; discoveryLimit: LimitFunction }
-  >;
+  providerStates: ReadonlyMap<AgentProvider, ProviderState>;
   /**
    * User-picked models per provider. Published over every record, so editing them never
    * invalidates a client or rediscovers a catalogue.
@@ -290,6 +330,8 @@ export class ProviderSnapshotManager {
   private readonly runningProbes = new Set<Promise<void>>();
   private refreshTimeoutMs: number;
   private diagnosticTimeoutMs: number;
+  /** Explicit create wait; omitted, it follows the refresh deadline. */
+  private readonly createWaitTimeoutOption: number | undefined;
   private readonly logger: Logger;
   private readonly workspaceGitService?: Pick<WorkspaceGitService, "resolveRepoRoot">;
   private readonly managedProcesses?: ManagedProcessRegistry;
@@ -315,6 +357,7 @@ export class ProviderSnapshotManager {
 
   constructor(options: ProviderSnapshotManagerOptions) {
     this.logger = options.logger;
+    this.createWaitTimeoutOption = validRefreshDeadline(options.createWaitTimeoutMs);
     this.catalogCache = options.catalogCachePath
       ? new ProviderCatalogCache(options.catalogCachePath, this.logger)
       : null;
@@ -688,6 +731,7 @@ export class ProviderSnapshotManager {
       const providers = this.resolveRefreshProviders(input.providers);
       await this.warmUp(target, providers, {
         retryError: retryError && target.catalogScope.scope === "workspace",
+        priority: true,
       });
     }
     const providerFilter = input.providers ? new Set(input.providers) : null;
@@ -774,11 +818,7 @@ export class ProviderSnapshotManager {
   async resolveCreateConfig(
     input: ResolveProviderCreateConfigOptions,
   ): Promise<ResolvedProviderCreateConfig> {
-    const entry = await this.getReadyProvider({
-      cwd: input.cwd,
-      provider: input.provider,
-      wait: true,
-    });
+    const entry = await this.waitForCreateProvider(input);
     const definition = this.requireProvider(input.provider);
     const parent = input.parent ? this.resolveParent(input.parent) : null;
     return definition.resolveCreateConfig({
@@ -789,6 +829,48 @@ export class ProviderSnapshotManager {
       unattended: input.unattended || parent?.isUnattended === true,
       availableModes: entry.modes ?? [],
     });
+  }
+
+  /**
+   * Contract: rejects with {@link ProviderSnapshotTimeoutError} once the create wait deadline
+   * passes, and with the signal's reason once it aborts; the catalogue load itself keeps running.
+   */
+  private async waitForCreateProvider(
+    input: ResolveProviderCreateConfigOptions,
+  ): Promise<ProviderSnapshotEntry> {
+    const { signal } = input;
+    signal?.throwIfAborted();
+    const timeoutMs =
+      this.createWaitTimeoutOption ??
+      Math.min(this.refreshTimeoutMs + CREATE_WAIT_SLACK_MS, MAX_REFRESH_TIMEOUT_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const interrupted = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new ProviderSnapshotTimeoutError({
+              provider: input.provider,
+              cwd: input.cwd ?? undefined,
+              timeoutMs,
+            }),
+          ),
+        timeoutMs,
+      );
+      if (signal) {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+    try {
+      return await Promise.race([
+        this.getReadyProvider({ cwd: input.cwd, provider: input.provider, wait: true }),
+        interrupted,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   async getProviderDiagnostic(provider: AgentProvider): Promise<ProviderDiagnosticResult> {
@@ -869,7 +951,9 @@ export class ProviderSnapshotManager {
     changed: ReadonlySet<AgentProvider>,
   ): void {
     for (const provider of changed) {
-      this.generation.providerStates.get(provider)?.discoveryLimit.clearQueue();
+      const state = this.generation.providerStates.get(provider);
+      state?.discoveryLimit.clearQueue();
+      state?.priorityLimit.clearQueue();
       this.usageActivityCache.delete(provider);
       const before = this.generation.definitions[provider];
       const after = generation.definitions[provider];
@@ -950,7 +1034,10 @@ export class ProviderSnapshotManager {
     this.destroyed = true;
     this.refreshSchedule?.dispose();
     this.installations.close();
-    for (const state of this.generation.providerStates.values()) state.discoveryLimit.clearQueue();
+    for (const state of this.generation.providerStates.values()) {
+      state.discoveryLimit.clearQueue();
+      state.priorityLimit.clearQueue();
+    }
     this.stopped.abort(new Error("Provider snapshot manager stopped"));
   }
 
@@ -1094,10 +1181,7 @@ export class ProviderSnapshotManager {
     overrides: Record<string, ProviderOverride> | undefined,
   ): RegistryGeneration {
     const order = Object.keys(definitions);
-    const providerStates = new Map<
-      AgentProvider,
-      { initial: ProviderSnapshotRecord; discoveryLimit: LimitFunction }
-    >();
+    const providerStates = new Map<AgentProvider, ProviderState>();
     for (const provider of order) {
       const definition = definitions[provider]!;
       const previous = this.generation?.providerStates.get(provider);
@@ -1110,6 +1194,9 @@ export class ProviderSnapshotManager {
         (!BUILTIN_PROVIDER_IDS.includes(provider) && !!overrides?.[provider]?.extends);
       providerStates.set(provider, {
         discoveryLimit: previous?.discoveryLimit ?? pLimit({ concurrency: 4, rejectOnClear: true }),
+        priorityLimit:
+          previous?.priorityLimit ??
+          pLimit({ concurrency: PRIORITY_DISCOVERY_CONCURRENCY, rejectOnClear: true }),
         initial: identifyEntry({
           provider,
           status: definition.enabled ? "loading" : "unavailable",
@@ -1144,7 +1231,7 @@ export class ProviderSnapshotManager {
   private async warmUp(
     target: ProviderSnapshotTarget,
     providers?: AgentProvider[],
-    options: { retryError?: boolean } = {},
+    options: { retryError?: boolean; priority?: boolean } = {},
   ): Promise<void> {
     const providersToRefresh = providers ?? this.getProviderIds();
 
@@ -1153,6 +1240,7 @@ export class ProviderSnapshotManager {
       catalogScope: target.catalogScope,
       providers: providersToRefresh,
       retryError: options.retryError,
+      priority: options.priority,
     });
   }
 
@@ -1216,16 +1304,7 @@ export class ProviderSnapshotManager {
     const catalogOptions = createFetchCatalogOptions(options.catalogScope, refresh === "manual");
     let key: string;
     try {
-      const sharedKey = client.getCatalogCacheKey
-        ? await withTimeout(
-            client.getCatalogCacheKey(catalogOptions),
-            this.refreshTimeoutMs,
-            `Timed out resolving ${provider} catalogue key`,
-          )
-        : await Promise.resolve(undefined);
-      key = JSON.stringify(
-        sharedKey === undefined ? ["target", snapshotCwd] : ["provider", sharedKey],
-      );
+      key = await this.resolveCatalogKey(client, catalogOptions, provider, snapshotCwd);
     } catch (error) {
       if (currentBinding() !== binding) return currentBinding()?.promise;
       binding.refresh = undefined;
@@ -1245,6 +1324,123 @@ export class ProviderSnapshotManager {
     binding.retryError = undefined;
     binding.key = key;
     binding.failure = undefined;
+    const catalog = this.getOrCreateCatalog(key, provider);
+    this.publishTargets([snapshotCwd]);
+    const priority = options.priority === true;
+    // A waiting reader does not queue behind background discovery: it reruns a load that has not
+    // started in the priority lane, and the superseded queued load no-ops when its slot comes.
+    const promoted = priority && catalog.loadQueued === true && catalog.loadPriority !== true;
+    if (refresh !== "manual" && catalog.load && !promoted) return catalog.load;
+    const retryError = options.retryError && catalog.result?.entry.status === "error";
+    if (!refresh && catalog.result && !catalog.stale && !retryError) return;
+    const { effectiveRefresh, loadCatalogOptions } = planCatalogLoad(
+      catalog,
+      promoted,
+      refresh,
+      catalogOptions,
+    );
+    const background = effectiveRefresh === "background";
+    catalog.stale = undefined;
+
+    const current = catalog;
+    const isCurrent = (): boolean =>
+      !this.destroyed && this.catalogs.get(key)?.get(provider) === current && current.load === load;
+    const providerState = this.generation.providerStates.get(provider)!;
+    const load = (priority ? providerState.priorityLimit : providerState.discoveryLimit)(() => {
+      if (current.load === load) current.loadQueued = false;
+      if (!isCurrent()) return;
+      return this.trackProbe(
+        this.refreshProvider({
+          cacheKey: key,
+          refresh: effectiveRefresh,
+          catalogOptions: loadCatalogOptions,
+          provider,
+          definition,
+          initial,
+          client,
+          publish: (entry, { incomplete }) => {
+            if (!isCurrent()) return false;
+            const result = identifyEntry(structuredClone(entry));
+            const boundTargets = [...this.targets].flatMap(([cwd, target]) =>
+              target.bindings.get(provider)?.key === key ? [cwd] : [],
+            );
+            const isGlobal =
+              loadCatalogOptions.scope === "global" ||
+              boundTargets.includes(resolveProviderSnapshotTarget().snapshotCwd);
+            if (
+              background &&
+              current.result &&
+              keepsPublishedResult({ published: current.result, next: result, incomplete })
+            ) {
+              if (entry.status !== "ready" || incomplete) {
+                this.logger.warn(
+                  {
+                    provider,
+                    target: loadCatalogOptions,
+                    status: entry.status,
+                    incomplete,
+                    error: entry.error,
+                  },
+                  "Background provider refresh failed; keeping the last catalogue",
+                );
+              }
+              if (
+                isGlobal &&
+                (entry.status === "ready" ||
+                  (entry.status === "unavailable" && current.result.entry.status !== "ready"))
+              ) {
+                this.usageActivityCache.set(provider, {
+                  at: Date.now(),
+                  active: entry.status === "ready",
+                });
+              }
+              return false;
+            }
+            current.result = result;
+            if (isGlobal && (entry.status === "ready" || entry.status === "unavailable")) {
+              this.usageActivityCache.set(provider, {
+                at: Date.now(),
+                active: entry.status === "ready",
+              });
+            }
+            this.publishTargets(boundTargets);
+            return true;
+          },
+        }),
+      );
+    }).finally(() => {
+      if (current.load === load) {
+        current.load = undefined;
+        current.loadQueued = false;
+      }
+    });
+    current.load = load;
+    current.loadQueued = true;
+    current.loadPriority = priority;
+    current.loadRefresh = effectiveRefresh;
+    current.loadOptions = loadCatalogOptions;
+    return load;
+  }
+
+  private async resolveCatalogKey(
+    client: AgentClient,
+    catalogOptions: FetchCatalogOptions,
+    provider: AgentProvider,
+    snapshotCwd: string,
+  ): Promise<string> {
+    const sharedKey = client.getCatalogCacheKey
+      ? await withTimeout(
+          client.getCatalogCacheKey(catalogOptions),
+          this.refreshTimeoutMs,
+          `Timed out resolving ${provider} catalogue key`,
+        )
+      : await Promise.resolve(undefined);
+    return JSON.stringify(
+      sharedKey === undefined ? ["target", snapshotCwd] : ["provider", sharedKey],
+    );
+  }
+
+  private getOrCreateCatalog(key: string, provider: AgentProvider): ProviderCatalog {
     let catalogs = this.catalogs.get(key);
     if (!catalogs) {
       catalogs = new Map();
@@ -1255,86 +1451,7 @@ export class ProviderSnapshotManager {
       catalog = {};
       catalogs.set(provider, catalog);
     }
-    this.publishTargets([snapshotCwd]);
-    if (refresh !== "manual" && catalog.load) return catalog.load;
-    const retryError = options.retryError && catalog.result?.entry.status === "error";
-    if (!refresh && catalog.result && !catalog.stale && !retryError) return;
-    const effectiveRefresh = strongerRefresh(refresh, catalog.stale);
-    const background = effectiveRefresh === "background";
-    catalog.stale = undefined;
-
-    const current = catalog;
-    const isCurrent = (): boolean =>
-      !this.destroyed && this.catalogs.get(key)?.get(provider) === current && current.load === load;
-    const load = this.generation.providerStates
-      .get(provider)!
-      .discoveryLimit(() => {
-        if (!isCurrent()) return;
-        return this.trackProbe(
-          this.refreshProvider({
-            cacheKey: key,
-            refresh: effectiveRefresh,
-            catalogOptions,
-            provider,
-            definition,
-            initial,
-            client,
-            publish: (entry, { incomplete }) => {
-              if (!isCurrent()) return false;
-              const result = identifyEntry(structuredClone(entry));
-              const boundTargets = [...this.targets].flatMap(([cwd, target]) =>
-                target.bindings.get(provider)?.key === key ? [cwd] : [],
-              );
-              const isGlobal =
-                catalogOptions.scope === "global" ||
-                boundTargets.includes(resolveProviderSnapshotTarget().snapshotCwd);
-              if (
-                background &&
-                current.result &&
-                keepsPublishedResult({ published: current.result, next: result, incomplete })
-              ) {
-                if (entry.status !== "ready" || incomplete) {
-                  this.logger.warn(
-                    {
-                      provider,
-                      target: catalogOptions,
-                      status: entry.status,
-                      incomplete,
-                      error: entry.error,
-                    },
-                    "Background provider refresh failed; keeping the last catalogue",
-                  );
-                }
-                if (
-                  isGlobal &&
-                  (entry.status === "ready" ||
-                    (entry.status === "unavailable" && current.result.entry.status !== "ready"))
-                ) {
-                  this.usageActivityCache.set(provider, {
-                    at: Date.now(),
-                    active: entry.status === "ready",
-                  });
-                }
-                return false;
-              }
-              current.result = result;
-              if (isGlobal && (entry.status === "ready" || entry.status === "unavailable")) {
-                this.usageActivityCache.set(provider, {
-                  at: Date.now(),
-                  active: entry.status === "ready",
-                });
-              }
-              this.publishTargets(boundTargets);
-              return true;
-            },
-          }),
-        );
-      })
-      .finally(() => {
-        if (current.load === load) current.load = undefined;
-      });
-    current.load = load;
-    return load;
+    return catalog;
   }
 
   private trackProbe(probe: Promise<void>): Promise<void> {
@@ -1671,6 +1788,21 @@ function canonicalizeForCacheKey(value: unknown): unknown {
     return sorted;
   }
   return value;
+}
+
+/** A promoted rerun keeps the queued load's refresh and request; otherwise stale intent applies. */
+function planCatalogLoad(
+  catalog: ProviderCatalog,
+  promoted: boolean,
+  refresh: RefreshReason | undefined,
+  catalogOptions: FetchCatalogOptions,
+): { effectiveRefresh: RefreshReason | undefined; loadCatalogOptions: FetchCatalogOptions } {
+  const effectiveRefresh = strongerRefresh(refresh, promoted ? catalog.loadRefresh : catalog.stale);
+  const loadCatalogOptions =
+    promoted && catalog.loadOptions
+      ? { ...catalog.loadOptions, force: catalog.loadOptions.force || catalogOptions.force }
+      : catalogOptions;
+  return { effectiveRefresh, loadCatalogOptions };
 }
 
 function createFetchCatalogOptions(

@@ -125,14 +125,20 @@ interface RegisteredMcpTool {
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
-  handler?: (input: unknown) => Promise<{
+  handler?: (
+    input: unknown,
+    extra?: unknown,
+  ) => Promise<{
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
 }
 
 interface RegisteredMcpToolWithHandler extends RegisteredMcpTool {
-  handler: (input: unknown) => Promise<{
+  handler: (
+    input: unknown,
+    extra?: unknown,
+  ) => Promise<{
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
@@ -3238,6 +3244,73 @@ describe("create_agent MCP tool", () => {
 
     expect(response.structuredContent.guidance).toBe(
       "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.",
+    );
+  });
+
+  it("Given create_agent is cancelled while the agent is being created, When the create commits, Then the caller is sent a message naming the created agent", async () => {
+    // Given
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const parentAgent = {
+      id: "parent-agent",
+      config: {},
+      cwd: existingCwd,
+      workspaceId: "wks_parent",
+      provider: "codex",
+      currentModeId: "full-access",
+    } as ManagedAgent;
+    const childAgent = {
+      id: "child-agent",
+      cwd: existingCwd,
+      lifecycle: "idle",
+      currentModeId: null,
+      availableModes: [],
+      config: { title: "Child" },
+    } as ManagedAgent;
+    spies.agentManager.getAgent.mockImplementation((agentId: string) => {
+      if (agentId === "parent-agent") return parentAgent;
+      if (agentId === "child-agent") return childAgent;
+      return null;
+    });
+    const controller = new AbortController();
+    spies.agentManager.createAgent.mockImplementation(async () => {
+      controller.abort(new Error("caller cancelled create_agent"));
+      return childAgent;
+    });
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      callerAgentId: "parent-agent",
+      logger,
+    });
+    const enqueue = vi.spyOn(serverDeliveries.get(server)!, "enqueue").mockResolvedValue({
+      status: "queued",
+      messageId: "message-1",
+      activeTurnBehavior: "queue",
+      guidance: "",
+      dispatched: new Promise(() => {}),
+    } as Awaited<ReturnType<AgentMessageDelivery["enqueue"]>>);
+    const tool = registeredTool(server, "create_agent");
+
+    // When
+    const response = await tool.handler(
+      {
+        ...subagentCurrentWorkspace(),
+        title: "Child",
+        provider: "codex/gpt-5.4",
+        initialPrompt: "Do work",
+      },
+      { mcpReq: { signal: controller.signal } },
+    );
+
+    // Then
+    expect(response.structuredContent.agentId).toBe("child-agent");
+    expect(enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        recipientId: "parent-agent",
+        source: { kind: "agent-message", agentId: "child-agent", title: "Child" },
+        text: expect.stringContaining("child-agent"),
+      }),
     );
   });
 
