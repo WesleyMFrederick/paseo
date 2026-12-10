@@ -1786,6 +1786,15 @@ function createToolCatalog(
         parsedArgs.settings?.systemPrompt,
         parsedArgs.settings?.agent,
       );
+      // A host drops a cancelled call's result, so any committed agent must be reported, even when
+      // its initial prompt then fails to start.
+      let createdAgentId: string | undefined;
+      const reportIfCancelledAfterCreate = (): boolean => {
+        if (!createdAgentId || context.signal?.aborted !== true) return false;
+        const created = agentManager.getAgent(createdAgentId);
+        reportCreatedAfterCancel(createdAgentId, created?.config.title ?? undefined);
+        return true;
+      };
       const { snapshot, initialPromptStarted } = await createAgentCommand(
         {
           agentManager,
@@ -1809,6 +1818,7 @@ function createToolCatalog(
           config: createConfig,
           cwd: resolvedArgs.cwd,
           workspaceId: resolvedArgs.workspaceId,
+          createWorkspace: resolvedArgs.createWorkspace,
           thinking: parsedArgs.settings?.thinkingOptionId,
           providerOptions: parsedArgs.settings?.features,
           labels: {
@@ -1825,15 +1835,18 @@ function createToolCatalog(
           callerAgentId,
           callerContext,
           signal: context.signal,
+          onCreated: ({ agentId }) => {
+            createdAgentId = agentId;
+          },
         },
-      );
+      ).catch((error: unknown) => {
+        reportIfCancelledAfterCreate();
+        throw error;
+      });
 
       // Return immediately for async creation.
       const currentSnapshot = agentManager.getAgent(snapshot.id) ?? snapshot;
-      const cancelledAfterCreate = context.signal?.aborted === true;
-      if (cancelledAfterCreate) {
-        reportCreatedAfterCancel(currentSnapshot.id, currentSnapshot.config.title ?? undefined);
-      }
+      const cancelledAfterCreate = reportIfCancelledAfterCreate();
       const guidance = createAgentGuidance({
         agentId: currentSnapshot.id,
         cancelledAfterCreate,
@@ -1897,21 +1910,26 @@ function createToolCatalog(
       );
   }
 
-  type ResolvedCreateAgentToolArgs =
-    | {
-        kind: "agent-scoped";
-        parsedArgs: AgentToAgentCreateAgentArgs | LegacyAgentToAgentCreateAgentArgs;
-        detached: boolean;
-        cwd: string | undefined;
-        workspaceId: string | undefined;
-      }
-    | {
-        kind: "top-level";
-        parsedArgs: TopLevelCreateAgentArgs | LegacyTopLevelCreateAgentArgs;
-        detached: boolean;
-        cwd: string | undefined;
-        workspaceId: string | undefined;
-      };
+  interface CreateAgentToolPlacement {
+    cwd: string | undefined;
+    workspaceId: string | undefined;
+    /** Mints the workspace once create_agent has validated the provider; see createAgentCommand. */
+    createWorkspace?: () => Promise<string>;
+  }
+
+  type ResolvedCreateAgentToolArgs = CreateAgentToolPlacement &
+    (
+      | {
+          kind: "agent-scoped";
+          parsedArgs: AgentToAgentCreateAgentArgs | LegacyAgentToAgentCreateAgentArgs;
+          detached: boolean;
+        }
+      | {
+          kind: "top-level";
+          parsedArgs: TopLevelCreateAgentArgs | LegacyTopLevelCreateAgentArgs;
+          detached: boolean;
+        }
+    );
 
   async function resolveCreateAgentToolArgs(args: unknown): Promise<ResolvedCreateAgentToolArgs> {
     const placement = args as {
@@ -1942,15 +1960,14 @@ function createToolCatalog(
         // COMPAT(nestedCreateAgentPlacement): accept the old relationship/workspace shape without
         // advertising it to models. Added in v0.2.0; remove after 2027-01-17.
         const parsed = parseToolArguments(legacyAgentToAgentCreateAgentArgsSchema, args);
-        const { cwd, workspaceId } = await resolveCreateAgentWorkspace(parsed.workspace, {
+        const workspacePlacement = await resolveCreateAgentWorkspace(parsed.workspace, {
           prompt: parsed.initialPrompt,
         });
         return {
           kind: "agent-scoped",
           parsedArgs: parsed,
           detached: parsed.relationship.kind === "detached",
-          cwd,
-          workspaceId,
+          ...workspacePlacement,
         };
       }
       const parsed = parseToolArguments(agentToAgentCreateAgentArgsSchema, args);
@@ -1978,28 +1995,25 @@ function createToolCatalog(
       if (!parsedArgs.workspace) {
         throw new PaseoToolInputError("Legacy create_agent placement could not be resolved");
       }
-      const { cwd, workspaceId } = await resolveCreateAgentWorkspace(parsedArgs.workspace, {
+      const workspacePlacement = await resolveCreateAgentWorkspace(parsedArgs.workspace, {
         prompt: parsedArgs.initialPrompt,
       });
       return {
         kind: "top-level",
         parsedArgs,
         detached: true,
-        cwd,
-        workspaceId,
+        ...workspacePlacement,
       };
     }
     const parsedArgs = parseToolArguments(canonicalTopLevelCreateAgentArgsSchema, args);
-    const { cwd, workspaceId } = await resolveCanonicalCreateAgentWorkspace(
-      parsedArgs.workspaceId,
-      { prompt: parsedArgs.initialPrompt },
-    );
+    const workspacePlacement = await resolveCanonicalCreateAgentWorkspace(parsedArgs.workspaceId, {
+      prompt: parsedArgs.initialPrompt,
+    });
     return {
       kind: "top-level",
       parsedArgs,
       detached: false,
-      cwd,
-      workspaceId,
+      ...workspacePlacement,
     };
   }
 
@@ -2023,10 +2037,7 @@ function createToolCatalog(
   async function resolveCanonicalCreateAgentWorkspace(
     workspaceId?: string,
     firstAgentContext?: FirstAgentContext,
-  ): Promise<{
-    cwd: string | undefined;
-    workspaceId: string;
-  }> {
+  ): Promise<CreateAgentToolPlacement> {
     if (workspaceId) {
       const resolved = await resolveCreateAgentWorkspace(
         { kind: "existing", workspaceId },
@@ -2035,18 +2046,7 @@ function createToolCatalog(
       return { cwd: resolved.cwd, workspaceId };
     }
     if (!callerAgentId) {
-      if (!options.ensureWorkspaceForCreate) {
-        throw new Error("Workspace creation is not configured");
-      }
-      const cwd = process.cwd();
-      return {
-        cwd,
-        workspaceId: await options.ensureWorkspaceForCreate(
-          cwd,
-          firstAgentContext,
-          workspaceBackgroundIntent(undefined),
-        ),
-      };
+      return deferCreateAgentWorkspace(process.cwd(), firstAgentContext);
     }
     const caller = resolveCallerAgent();
     if (!caller?.workspaceId) {
@@ -2099,10 +2099,7 @@ function createToolCatalog(
       | LegacyAgentToAgentCreateAgentArgs["workspace"]
       | NonNullable<LegacyTopLevelCreateAgentArgs["workspace"]>,
     firstAgentContext: FirstAgentContext | undefined,
-  ): Promise<{
-    cwd: string | undefined;
-    workspaceId: string | undefined;
-  }> {
+  ): Promise<CreateAgentToolPlacement> {
     if (workspace.kind === "current") {
       if (!callerAgentId) {
         throw new PaseoToolInputError("workspace current requires an agent-scoped tool session");
@@ -2143,23 +2140,33 @@ function createToolCatalog(
     }
 
     if (workspace.source.kind === "directory") {
-      const cwd = resolveScopedCwd(workspace.source.path, { required: true });
-      if (!options.ensureWorkspaceForCreate) {
-        throw new Error("Workspace creation is not configured");
-      }
-      return {
-        cwd,
-        workspaceId: await options.ensureWorkspaceForCreate(
-          cwd,
-          firstAgentContext,
-          workspaceBackgroundIntent(undefined),
-        ),
-      };
+      return deferCreateAgentWorkspace(
+        resolveScopedCwd(workspace.source.path, { required: true }),
+        firstAgentContext,
+      );
     }
 
     throw new PaseoToolInputError(
       "Use create_workspace first, then create_agent with workspaceId.",
     );
+  }
+
+  // Resolves a new workspace's placement without writing it: create_agent mints it only after
+  // the provider is validated and the call is not cancelled.
+  function deferCreateAgentWorkspace(
+    cwd: string,
+    firstAgentContext: FirstAgentContext | undefined,
+  ): CreateAgentToolPlacement {
+    const ensureWorkspaceForCreate = options.ensureWorkspaceForCreate;
+    if (!ensureWorkspaceForCreate) {
+      throw new Error("Workspace creation is not configured");
+    }
+    return {
+      cwd,
+      workspaceId: undefined,
+      createWorkspace: () =>
+        ensureWorkspaceForCreate(cwd, firstAgentContext, workspaceBackgroundIntent(undefined)),
+    };
   }
 
   const PROMPTED_AGENT_NOTIFICATION_GUIDANCE =

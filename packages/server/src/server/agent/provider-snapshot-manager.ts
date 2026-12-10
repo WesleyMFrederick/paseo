@@ -1332,7 +1332,8 @@ export class ProviderSnapshotManager {
     const promoted = priority && catalog.loadQueued === true && catalog.loadPriority !== true;
     if (refresh !== "manual" && catalog.load && !promoted) return catalog.load;
     const retryError = options.retryError && catalog.result?.entry.status === "error";
-    if (!refresh && catalog.result && !catalog.stale && !retryError) return;
+    // A promoted load reruns the queued refresh, whose cleared `stale` no longer marks it due.
+    if (!promoted && !refresh && catalog.result && !catalog.stale && !retryError) return;
     const { effectiveRefresh, loadCatalogOptions } = planCatalogLoad(
       catalog,
       promoted,

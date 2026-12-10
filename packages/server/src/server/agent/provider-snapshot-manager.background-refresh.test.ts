@@ -228,10 +228,14 @@ async function within<T>(promise: Promise<T>, ms = 1_000): Promise<T | "timed ou
 }
 
 /** Warms the old folders, then fires the background refresh with four old-folder probes held. */
-async function startBlockedBackgroundRefresh(harness: ReturnType<typeof createHarness>) {
+async function startBlockedBackgroundRefresh(
+  harness: ReturnType<typeof createHarness>,
+  setup: { modelsAfterWarmUp?: AgentModelDefinition[] } = {},
+) {
   for (const cwd of OLD_FOLDERS) {
     await harness.manager.warmUpSnapshotForCwd({ cwd, providers: ["codex"] });
   }
+  if (setup.modelsAfterWarmUp) harness.provider("codex").models = setup.modelsAfterWarmUp;
   const gate = deferred();
   let blocked = 0;
   harness.provider("codex").gate = (options) => {
@@ -555,10 +559,12 @@ describe("ProviderSnapshotManager background refresh", () => {
     }
   });
 
-  test("Given an old folder whose background load is still queued, When a reader waits on it, Then it gets its catalogue without waiting for the blocked probes", async () => {
+  test("Given an old folder whose background load is still queued and whose provider changed, When a reader waits on it, Then it gets the changed catalogue while the old probes stay blocked", async () => {
     // Given
     const harness = createHarness({ enabled: ["codex"] });
-    const refresh = await startBlockedBackgroundRefresh(harness);
+    const refresh = await startBlockedBackgroundRefresh(harness, {
+      modelsAfterWarmUp: [model("codex", "updated-model")],
+    });
     try {
       // When
       const entry = await within(
@@ -566,7 +572,7 @@ describe("ProviderSnapshotManager background refresh", () => {
       );
 
       // Then
-      expect(entry).toMatchObject({ status: "ready", models: [{ id: "codex-1" }] });
+      expect(entry).toMatchObject({ status: "ready", models: [{ id: "updated-model" }] });
       expect(refresh.blocked()).toBe(4);
     } finally {
       refresh.release();

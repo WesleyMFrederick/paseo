@@ -84,6 +84,11 @@ export interface CreateAgentFromMcpInput {
   config?: Partial<AgentSessionConfig>;
   cwd?: string;
   workspaceId?: string;
+  /**
+   * Mints the placement workspace when `workspaceId` is not set. Called only after the provider
+   * config resolves and the signal is not aborted, so a timed-out or cancelled create writes nothing.
+   */
+  createWorkspace?: () => Promise<string>;
   thinking?: string;
   providerOptions?: ProviderOptions;
   labels?: Record<string, string>;
@@ -326,8 +331,12 @@ async function resolveMcpCreateAgent(
     resolvedCwd,
     parentAgent,
   });
+  // Nothing below may write once the caller has cancelled: workspace minting and agent creation.
+  input.signal?.throwIfAborted();
+  const explicitWorkspaceId =
+    createdWorkspaceId ?? input.workspaceId ?? (await input.createWorkspace?.());
   const intent = await resolveCreateAgentIntent({
-    explicitWorkspaceId: createdWorkspaceId ?? input.workspaceId,
+    explicitWorkspaceId,
     caller: parentAgent
       ? { id: parentAgent.id, cwd: parentAgent.cwd, workspaceId: parentAgent.workspaceId }
       : null,
