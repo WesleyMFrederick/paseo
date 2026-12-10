@@ -54,6 +54,8 @@ import {
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
+  FileBackedProjectRegistry,
+  FileBackedWorkspaceRegistry,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
@@ -89,6 +91,7 @@ import type { DaemonConfigStore } from "../daemon-config-store.js";
 import type { BrowserToolsBroker, BrowserToolsExecuteInput } from "../browser-tools/broker.js";
 import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
 import { createWorkspaceProvisioningService } from "../session/workspace-provisioning/workspace-provisioning-service.js";
+import { createNoopWorkspaceGitService } from "../test-utils/workspace-git-service-stub.js";
 
 const REPO_CWD = resolvePath("/tmp/repo");
 const TARGET_CWD = resolvePath("/tmp/target");
@@ -3397,6 +3400,66 @@ describe("create_agent MCP tool", () => {
       expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
     },
   );
+
+  it("Given the caller cancels while the new workspace's checkout lookup is in flight, When the lookup returns, Then neither a workspace nor an agent is saved", async () => {
+    // Given
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-create-cancel-workspace-"));
+    const workspaceRegistry = new FileBackedWorkspaceRegistry(
+      join(workdir, "workspaces.json"),
+      logger,
+    );
+    const projectRegistry = new FileBackedProjectRegistry(join(workdir, "projects.json"), logger);
+    await workspaceRegistry.initialize();
+    await projectRegistry.initialize();
+    const git = createNoopWorkspaceGitService();
+    const lookupStarted = Promise.withResolvers<void>();
+    const lookupGate = Promise.withResolvers<void>();
+    const provisioning = createWorkspaceProvisioningService({
+      unarchiveWorkspaceAgents: async () => {},
+      workspaceRegistry,
+      projectRegistry,
+      workspaceGitService: {
+        ...git,
+        getCheckout: async (cwd) => {
+          lookupStarted.resolve();
+          await lookupGate.promise;
+          return git.getCheckout(cwd);
+        },
+      },
+      isDirectory: async () => true,
+      logger,
+    });
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      ensureWorkspaceForCreate: async (cwd, _firstAgentContext, context) =>
+        (await provisioning.createWorkspaceForDirectory(cwd, null, undefined, context)).workspaceId,
+      logger,
+    });
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled create_agent");
+
+    try {
+      // When
+      const created = registeredTool(server, "create_agent").handler(
+        { title: "Cancelled", provider: "codex/gpt-5.4", initialPrompt: "Do work" },
+        { mcpReq: { signal: controller.signal } },
+      );
+      await lookupStarted.promise;
+      controller.abort(reason);
+      lookupGate.resolve();
+
+      // Then
+      await expect(created).rejects.toBe(reason);
+      expect(await workspaceRegistry.listAll()).toEqual([]);
+      expect(await projectRegistry.list()).toEqual([]);
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
 
   it("notifies the caller when a created child finishes its initial turn before the turn start returns", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-create-fast-child-"));

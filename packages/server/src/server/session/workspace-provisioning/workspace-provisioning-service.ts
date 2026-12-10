@@ -50,6 +50,12 @@ interface CreateDirectoryWorkspaceContext {
   background?: boolean;
   callerWorkspaceId?: string;
   inheritWorktreeProject?: boolean;
+  /** Aborts the create before any project or workspace record is written. */
+  signal?: AbortSignal;
+}
+
+function throwIfCreateCancelled(context: CreateDirectoryWorkspaceContext | undefined): void {
+  context?.signal?.throwIfAborted();
 }
 
 export interface CreateWorktreeWorkspaceInput {
@@ -262,6 +268,7 @@ export function createWorkspaceProvisioningService(deps: {
   ): Promise<PersistedWorkspaceRecord> {
     const normalizedCwd = resolve(cwd);
     const checkout = await workspaceGitService.getCheckout(normalizedCwd);
+    throwIfCreateCancelled(context);
     let project: PersistedProjectRecord;
     if (projectId) {
       project = await refreshProjectKind(
@@ -306,6 +313,7 @@ export function createWorkspaceProvisioningService(deps: {
         updatedAt: timestamp,
         ...(await resolveCreationMetadata(context)),
       });
+      throwIfCreateCancelled(context);
       await workspaceRegistry.upsert(workspace, {
         expectsInitialAgent: context?.expectsInitialAgent,
       });

@@ -49,10 +49,11 @@ export interface CreateAgentCommandDependencies {
   ensureWorkspaceForCreate?: EnsureWorkspaceForCreate;
 }
 
+// `signal` aborts the mint up to the moment the workspace is saved.
 export type EnsureWorkspaceForCreate = (
   cwd: string,
   firstAgentContext?: FirstAgentContext,
-  context?: { background?: boolean; callerWorkspaceId?: string },
+  context?: { background?: boolean; callerWorkspaceId?: string; signal?: AbortSignal },
 ) => Promise<string>;
 
 export interface CreateAgentFromSessionInput {
@@ -88,7 +89,7 @@ export interface CreateAgentFromMcpInput {
    * Mints the placement workspace when `workspaceId` is not set. Called only after the provider
    * config resolves and the signal is not aborted, so a timed-out or cancelled create writes nothing.
    */
-  createWorkspace?: () => Promise<string>;
+  createWorkspace?: (signal?: AbortSignal) => Promise<string>;
   thinking?: string;
   providerOptions?: ProviderOptions;
   labels?: Record<string, string>;
@@ -334,7 +335,7 @@ async function resolveMcpCreateAgent(
   // Nothing below may write once the caller has cancelled: workspace minting and agent creation.
   input.signal?.throwIfAborted();
   const explicitWorkspaceId =
-    createdWorkspaceId ?? input.workspaceId ?? (await input.createWorkspace?.());
+    createdWorkspaceId ?? input.workspaceId ?? (await input.createWorkspace?.(input.signal));
   const intent = await resolveCreateAgentIntent({
     explicitWorkspaceId,
     caller: parentAgent
@@ -346,12 +347,10 @@ async function resolveMcpCreateAgent(
     resolveWorkspace: async (workspaceId) => ({ workspaceId, cwd: resolvedCwd }),
     createWorkspace: async () => ({
       workspaceId: requireResolvedWorkspaceId(
-        await ensureWorkspaceForMcpCreate(
-          dependencies,
-          resolvedCwd,
-          input.initialPrompt ?? "",
-          workspaceIntent,
-        ),
+        await ensureWorkspaceForMcpCreate(dependencies, resolvedCwd, input.initialPrompt ?? "", {
+          ...workspaceIntent,
+          signal: input.signal,
+        }),
       ),
       cwd: resolvedCwd,
     }),
@@ -460,7 +459,7 @@ async function ensureWorkspaceForMcpCreate(
   dependencies: CreateAgentCommandDependencies,
   cwd: string,
   initialPrompt: string,
-  workspaceIntent: McpWorkspaceIntent,
+  workspaceIntent: McpWorkspaceIntent & { signal?: AbortSignal },
 ): Promise<string | undefined> {
   if (!dependencies.ensureWorkspaceForCreate) {
     return undefined;

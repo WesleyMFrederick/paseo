@@ -178,11 +178,12 @@ export interface PaseoToolHostDependencies {
   clearWorkspaceArchiving?: ArchiveDependencies["clearWorkspaceArchiving"];
   lifecycle?: ArchiveDependencies["lifecycle"];
   createPaseoWorktree?: CreatePaseoWorktreeWorkflowFn;
-  // Mints a fresh directory workspace for a cwd and returns its id.
+  // Mints a fresh directory workspace for a cwd and returns its id. `signal` aborts the mint up to
+  // the moment the workspace is saved.
   ensureWorkspaceForCreate?: (
     cwd: string,
     firstAgentContext?: FirstAgentContext,
-    context?: { background?: boolean; callerWorkspaceId?: string },
+    context?: { background?: boolean; callerWorkspaceId?: string; signal?: AbortSignal },
   ) => Promise<string>;
   toolsConfig?: ResolvedDaemonToolsConfig;
   allowedPermissions?: ReadonlySet<DaemonPermission>;
@@ -1914,7 +1915,7 @@ function createToolCatalog(
     cwd: string | undefined;
     workspaceId: string | undefined;
     /** Mints the workspace once create_agent has validated the provider; see createAgentCommand. */
-    createWorkspace?: () => Promise<string>;
+    createWorkspace?: (signal?: AbortSignal) => Promise<string>;
   }
 
   type ResolvedCreateAgentToolArgs = CreateAgentToolPlacement &
@@ -2164,8 +2165,11 @@ function createToolCatalog(
     return {
       cwd,
       workspaceId: undefined,
-      createWorkspace: () =>
-        ensureWorkspaceForCreate(cwd, firstAgentContext, workspaceBackgroundIntent(undefined)),
+      createWorkspace: (signal) =>
+        ensureWorkspaceForCreate(cwd, firstAgentContext, {
+          ...workspaceBackgroundIntent(undefined),
+          signal,
+        }),
     };
   }
 
