@@ -126,6 +126,8 @@ export function createFollowing(options: Options) {
       // Before the prompt's turn ends, a work change says nothing about its outcome.
       if (outcome.workChanged && !since) return KEEP_WATCHING;
       const reported = outcome.reportedToCaller ?? options.reportedToCaller?.() ?? false;
+      // Read before saving the follow: delivery can start the next turn while that save runs.
+      const startedByNotices = options.startedByNotices?.() ?? false;
       if (!outcome.workChanged) options.onTurnCompleted?.();
       const pendingWork = options.pendingWork();
       if (!pendingWork.length)
@@ -133,7 +135,7 @@ export function createFollowing(options: Options) {
       if (!since) await follow();
       // Work that changed, a turn that already reported via send_agent_prompt, or a turn only
       // finish notices started needs no notice.
-      if (outcome.workChanged || reported || options.startedByNotices?.()) return KEEP_WATCHING;
+      if (outcome.workChanged || reported || startedByNotices) return KEEP_WATCHING;
       return { notice: { reason, result: outcome, pendingWork }, done: false };
     },
   };
