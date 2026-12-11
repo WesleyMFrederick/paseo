@@ -34,6 +34,11 @@ interface Options {
   pendingWork(): readonly PendingWork[];
   /** Fallback when an outcome did not carry its own stream-captured report snapshot. */
   reportedToCaller?: () => boolean;
+  /**
+   * The turn that just ended was started only by finish notices. Its end is not news to anyone:
+   * two agents following each other would otherwise trade turn-end notices forever.
+   */
+  startedByNotices?: () => boolean;
   /** Called once a turn completes so a subsequent turn_started resets per-turn report state. */
   onTurnCompleted?: () => void;
   reasonFor(result: FinishObservationResult): FinishNotificationReason;
@@ -44,8 +49,10 @@ interface Options {
  * Each turn end reports `finished` at once. When work that will start the child's next turn is
  * still pending, the notice names that work and the watch follows the child: later turn ends
  * report again, and the child settling with nothing pending, even without another turn, sends the
- * final `finished` and ends the watch. When the follow limit passes first, the caller gets a final
- * `finished` with the child's last reply.
+ * final `finished` and ends the watch. A turn that only finish notices started ends without a
+ * notice while work is pending, so agents that follow each other do not wake each other forever.
+ * When the follow limit passes first, the caller gets a final `finished` with the child's last
+ * reply.
  */
 export function createFollowing(options: Options) {
   let since = options.records
@@ -124,8 +131,9 @@ export function createFollowing(options: Options) {
       if (!pendingWork.length)
         return reported ? { done: true } : { notice: { reason, result: outcome }, done: true };
       if (!since) await follow();
-      // Work that changed, or a turn that already reported via send_agent_prompt, needs no notice.
-      if (outcome.workChanged || reported) return KEEP_WATCHING;
+      // Work that changed, a turn that already reported via send_agent_prompt, or a turn only
+      // finish notices started needs no notice.
+      if (outcome.workChanged || reported || options.startedByNotices?.()) return KEEP_WATCHING;
       return { notice: { reason, result: outcome, pendingWork }, done: false };
     },
   };

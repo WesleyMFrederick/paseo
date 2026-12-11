@@ -175,6 +175,13 @@ interface Dependencies {
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
 }
+/** A prompt that reached its recipient's provider, and the messages it carried. */
+export interface Dispatched {
+  recipientId: string;
+  disposition: PromptDispatchDisposition;
+  /** Each message in the prompt. Null: a person's prompt, or one that names no sender. */
+  sources: readonly (AgentPromptSource | null)[];
+}
 export interface AgentMessageDelivery {
   /**
    * Restore the queues saved before the daemon stopped. Call before finish subscriptions,
@@ -224,6 +231,11 @@ export interface AgentMessageDelivery {
       source: AgentPromptSource | null;
     }) => void,
   ): () => void;
+  /**
+   * A prompt reached the recipient's provider, queued or direct. `sources` names each message
+   * in it; null is a person's prompt. Out-of-band commands are not announced.
+   */
+  onDispatched(listener: (dispatch: Dispatched) => void): () => void;
   /** A message left the queue without being delivered. */
   onWithdrawn(
     listener: (message: { recipientId: string; id: string }) => void | Promise<void>,
@@ -344,6 +356,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const writes = new Set<Promise<void>>();
   const changeListeners = new Set<(recipientId: string) => void>();
   const enqueuedListeners = new Set<Parameters<AgentMessageDelivery["onEnqueued"]>[0]>();
+  const dispatchedListeners = new Set<Parameters<AgentMessageDelivery["onDispatched"]>[0]>();
   const withdrawnListeners = new Set<Parameters<AgentMessageDelivery["onWithdrawn"]>[0]>();
   let closed = false;
   let closing: Promise<void> | undefined;
@@ -370,6 +383,19 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         listener({ recipientId, id, source });
       } catch (error) {
         report(error, recipientId, [id]);
+      }
+  }
+
+  function announceDispatched(
+    recipientId: string,
+    disposition: PromptDispatchDisposition,
+    sources: readonly (AgentPromptSource | null)[],
+  ): void {
+    for (const listener of dispatchedListeners)
+      try {
+        listener({ recipientId, disposition, sources });
+      } catch (error) {
+        report(error, recipientId);
       }
   }
 
@@ -620,6 +646,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         if (closed) return handBack(recipientId, messages);
         return discard(recipientId, messages, error);
       }
+      announceDispatched(
+        recipientId,
+        disposition,
+        messages.map((message) => message.source),
+      );
       return complete(recipientId, messages, disposition);
     }
   }
@@ -1115,6 +1146,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             reject(error);
             return;
           }
+          announceDispatched(recipientId, result.disposition, [
+            ...riders.map((message) => message.source),
+            direct.source ?? null,
+          ]);
           resolve(result);
           await ride(recipientId, riders, result);
           if (behind.length && !stopped()) reopen(recipientId, behind);
@@ -1193,6 +1228,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     onEnqueued(listener) {
       enqueuedListeners.add(listener);
       return () => enqueuedListeners.delete(listener);
+    },
+    onDispatched(listener) {
+      dispatchedListeners.add(listener);
+      return () => dispatchedListeners.delete(listener);
     },
     onWithdrawn(listener) {
       withdrawnListeners.add(listener);

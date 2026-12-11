@@ -53,7 +53,7 @@ export interface FinishObservationSession {
 /** What finish subscriptions need from message delivery. */
 export type FinishMessages = Pick<
   AgentMessageDelivery,
-  "dispatchOf" | "enqueue" | "hasPending" | "onEnqueued" | "waitForDispatch"
+  "dispatchOf" | "enqueue" | "hasPending" | "onDispatched" | "onEnqueued" | "waitForDispatch"
 >;
 export type FinishObservationReportTracker = Pick<ReportTracker, "onActivity" | "isReported">;
 export interface FinishObservation {
@@ -117,15 +117,18 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   const watches = new Map<string, Set<Watch>>();
   let closed = false;
   let recovering = true;
-  let unsubscribeEnqueued: (() => void) | undefined;
+  let unsubscribeMessages: Array<() => void> | undefined;
+  /** Agents whose running turn only finish notices started. */
+  const noticeTurns = new Set<string>();
   const registering = new Map<string, number>();
   let mutations = Promise.resolve();
   function normalizeServerId(serverId: string | undefined): string | undefined {
     return serverId === deps.serverId ? undefined : serverId;
   }
   function ensureMessageSubscription(): void {
-    if (unsubscribeEnqueued || closed) return;
-    unsubscribeEnqueued = deps.messages().onEnqueued(({ recipientId, source }) => {
+    if (unsubscribeMessages || closed) return;
+    const messages = deps.messages();
+    const unsubscribeEnqueued = messages.onEnqueued(({ recipientId, source }) => {
       if (source?.kind !== "agent-message") return;
       const group = watches.get(
         key({
@@ -139,6 +142,12 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         if (!watch.pending) watch.reportTracker.markReported();
       }
     });
+    const unsubscribeDispatched = messages.onDispatched(({ recipientId, disposition, sources }) => {
+      const onlyNotices = sources.every((source) => source?.kind === "agent-notification");
+      if (disposition === "turn_started" && onlyNotices) noticeTurns.add(recipientId);
+      else if (disposition !== "out_of_band" && !onlyNotices) noticeTurns.delete(recipientId);
+    });
+    unsubscribeMessages = [unsubscribeEnqueued, unsubscribeDispatched];
   }
   function serialize<T>(action: () => Promise<T>): Promise<T> {
     const result = mutations.then(action);
@@ -405,6 +414,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       limitMs: deps.followLimitMs ?? DEFAULT_FOLLOW_LIMIT_MS,
       pendingWork: () => pendingWork(record),
       reportedToCaller: () => watch.reportTracker.isReported(),
+      startedByNotices: () => !record.serverId && noticeTurns.has(record.childAgentId),
       onTurnCompleted: () => watch.reportTracker.onActivity({ type: "turn_completed" }),
       reasonFor,
     });
@@ -564,8 +574,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }),
     async close() {
       closed = true;
-      unsubscribeEnqueued?.();
-      unsubscribeEnqueued = undefined;
+      for (const unsubscribe of unsubscribeMessages ?? []) unsubscribe();
+      unsubscribeMessages = undefined;
       await mutations;
       for (const group of watches.values())
         for (const watch of group) {
