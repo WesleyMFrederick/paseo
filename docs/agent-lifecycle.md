@@ -248,7 +248,15 @@ later turn end reports `finished` again, and the child settling with nothing pen
 at once keeps a long-lived task, such as a dev server, from leaving the caller without the child's
 reply. Following is what lets the caller hear the reply a background task wakes up later
 ([#6346](https://github.com/getpaseo/paseo/issues/6346)). A work change that leaves work pending
-sends nothing. Errors, permission requests, and closes report as they happen. `followingSince` is
+sends nothing. A turn that only finish notices started also ends without a notice while work is
+still pending: every message in the prompt that started it was an `agent-notification`, and no
+other message was steered into it. Two agents that each sent the other a prompt with
+`notifyOnFinish` follow each other; without this rule each turn-end notice starts the other's turn,
+whose end sends a notice back, forever. The child settling still sends the final `finished`, and a
+turn that any other message started or joined reports as before. Message delivery tells finish
+subscriptions which sources each dispatched prompt carried (`onDispatched`); a local child only, as
+a remote child's turns start on its own host. Errors, permission requests, and closes report as
+they happen. `followingSince` is
 stored when following starts, so a restart keeps following instead of waiting for another turn end.
 After 24 hours of following, the caller gets a final `finished` with the child's last reply and the
 subscription ends. Remote children and providers without the probe report their first turn end as a

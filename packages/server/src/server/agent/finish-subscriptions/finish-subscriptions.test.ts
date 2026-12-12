@@ -4,7 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { formatAgentMessage, parseAgentMessage } from "../agent-messages/envelope.js";
+import {
+  formatAgentMessage,
+  parseAgentMessage,
+  type AgentPromptSource,
+} from "../agent-messages/envelope.js";
+import type { PromptDispatchDisposition } from "../agent-prompt.js";
 import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
@@ -78,6 +83,7 @@ class Delivery implements FinishMessages {
   enqueued: string[] = [];
   acknowledgments: Array<ReturnType<typeof deferred<"steered">>> = [];
   enqueuedListeners = new Set<Parameters<FinishMessages["onEnqueued"]>[0]>();
+  dispatchedListeners = new Set<Parameters<FinishMessages["onDispatched"]>[0]>();
   async enqueue(message: Parameters<FinishMessages["enqueue"]>[0]) {
     this.prompts.push(message.text);
     this.enqueued.push(
@@ -112,6 +118,19 @@ class Delivery implements FinishMessages {
   onEnqueued(listener: Parameters<FinishMessages["onEnqueued"]>[0]) {
     this.enqueuedListeners.add(listener);
     return () => this.enqueuedListeners.delete(listener);
+  }
+  onDispatched(listener: Parameters<FinishMessages["onDispatched"]>[0]) {
+    this.dispatchedListeners.add(listener);
+    return () => this.dispatchedListeners.delete(listener);
+  }
+  /** A prompt carrying messages from `sources` reached the recipient's provider. */
+  dispatch(
+    recipientId: string,
+    disposition: PromptDispatchDisposition,
+    sources: (AgentPromptSource | null)[],
+  ) {
+    for (const listener of this.dispatchedListeners)
+      listener({ recipientId, disposition, sources });
   }
   async waitForDispatch() {}
 }
@@ -813,6 +832,123 @@ describe("a child that ends its turn with work pending", () => {
     expect(state.delivery.prompts[2]).toContain("Agent helper (Child) finished.");
     expect(state.delivery.prompts[2]).toContain("Helper final");
     expect(state.delivery.prompts[2]).not.toContain(STILL_WORKING);
+  });
+
+  test("agents that follow each other stop trading turn-end notices once a turn only notices started", async () => {
+    // Given two agents that each prompted the other and follow each other's turns
+    const state = await scenario();
+    await state.service.register({ callerAgentId: "cos", childAgentId: "worker" });
+    await state.service.register({ callerAgentId: "worker", childAgentId: "cos" });
+    await until(() => state.observation.waits.length === 2);
+    state.observation.work.set("worker", ["queued messages"]);
+    state.observation.work.set("cos", ["queued messages"]);
+    wait(state, "worker").result.resolve(outcome("idle", "worker", "Worker turn"));
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.delivery.prompts[0]).toContain(STILL_WORKING);
+    state.delivery.acknowledgments[0]!.resolve("steered");
+
+    // When that notice alone starts the other agent's turn, and the turn ends with work pending
+    state.delivery.dispatch("cos", "turn_started", [
+      { kind: "agent-notification", agentId: "worker", serverId: "origin", event: "finished" },
+    ]);
+    wait(state, "cos").result.resolve(outcome("idle", "cos", "Cos turn"));
+    await until(
+      () => state.observation.waitsFor("cos").length === 2 || state.delivery.prompts.length === 2,
+    );
+
+    // Then no interim notice goes back, and the final finish still does
+    expect(state.delivery.prompts).toHaveLength(1);
+    state.observation.work.set("worker", []);
+    state.observation.work.set("cos", []);
+    wait(state, "cos", 1).result.resolve(outcome("idle", "cos", "Cos final"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Agent cos (Child) finished.");
+    expect(state.delivery.prompts[1]).toContain("Cos final");
+    expect(state.delivery.prompts[1]).not.toContain(STILL_WORKING);
+  });
+
+  test("a turn a real message started, even beside notices, still reports its end", async () => {
+    // Given two agents that each prompted the other and follow each other's turns
+    const state = await scenario();
+    await state.service.register({ callerAgentId: "cos", childAgentId: "worker" });
+    await state.service.register({ callerAgentId: "worker", childAgentId: "cos" });
+    await until(() => state.observation.waits.length === 2);
+    state.observation.work.set("worker", ["queued messages"]);
+    state.observation.work.set("cos", ["queued messages"]);
+    wait(state, "worker").result.resolve(outcome("idle", "worker", "Worker turn"));
+    await until(() => state.delivery.prompts.length === 1);
+    state.delivery.acknowledgments[0]!.resolve("steered");
+
+    // When a notice and a real message start the other agent's turn, which ends with work pending
+    state.delivery.dispatch("cos", "turn_started", [
+      { kind: "agent-notification", agentId: "worker", serverId: "origin", event: "finished" },
+      { kind: "agent-message", agentId: "worker", serverId: "origin" },
+    ]);
+    wait(state, "cos").result.resolve(outcome("idle", "cos", "Cos turn"));
+
+    // Then its caller hears the turn end
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Agent cos (Child) finished.");
+    expect(state.delivery.prompts[1]).toContain(STILL_WORKING);
+  });
+
+  /**
+   * Ends the child's turn with work pending while saving the follow blocks, starts its next turn
+   * from the opposite sources during that save, then lets the save finish.
+   */
+  async function turnEndWhileNextTurnStarts(endedTurnOnlyNotices: boolean) {
+    const state = await scenario();
+    const saving = deferred<void>();
+    const release = deferred<void>();
+    const put = state.store.put;
+    state.store.put = async (record) => {
+      if (record.followingSince) {
+        saving.resolve();
+        await release.promise;
+      }
+      await put(record);
+    };
+    const notice: AgentPromptSource = {
+      kind: "agent-notification",
+      agentId: "parent",
+      serverId: "origin",
+      event: "finished",
+    };
+    const message: AgentPromptSource = {
+      kind: "agent-message",
+      agentId: "parent",
+      serverId: "origin",
+    };
+    await state.service.register(intent);
+    await until(() => state.observation.waits.length === 1);
+    state.observation.work.set("child", ["queued messages"]);
+    state.delivery.dispatch("child", "turn_started", [endedTurnOnlyNotices ? notice : message]);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Ended turn"));
+    await saving.promise;
+    state.delivery.dispatch("child", "turn_started", [endedTurnOnlyNotices ? message : notice]);
+    release.resolve();
+    await until(() => state.observation.waits.length === 2 || state.delivery.prompts.length === 1);
+    return state.delivery.prompts;
+  }
+
+  test("a turn a real message started reports its end even if a notice starts the next turn while following is saved", async () => {
+    // Given a turn a real message started, which ends with work pending
+    // When a notice alone starts the next turn before the follow is saved
+    const prompts = await turnEndWhileNextTurnStarts(false);
+
+    // Then the caller still hears the ended turn
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Ended turn");
+    expect(prompts[0]).toContain(STILL_WORKING);
+  });
+
+  test("a turn only notices started stays silent even if a real message starts the next turn while following is saved", async () => {
+    // Given a turn only notices started, which ends with work pending
+    // When a real message starts the next turn before the follow is saved
+    const prompts = await turnEndWhileNextTurnStarts(true);
+
+    // Then no interim notice goes back
+    expect(prompts).toEqual([]);
   });
 
   test("at the follow limit the caller gets a final finished with the child's last reply", async () => {
