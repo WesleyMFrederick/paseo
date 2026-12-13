@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ChangeRequestRepositoryRemoteMissingError,
   GitHubAuthenticationError,
   GitHubCliMissingError,
   GitHubCommandError,
@@ -733,6 +734,69 @@ describe("ForgeService", () => {
     expect(runner.calls[1]?.args).toContain("owner=getpaseo");
     expect(runner.calls[1]?.args).toContain("name=paseo");
     expect(runner.calls[1]?.args).toContain("number=526");
+  });
+
+  describe("pull request checkout target for a named repository", () => {
+    let repoDir: string;
+
+    beforeEach(() => {
+      repoDir = mkdtempSync(join(tmpdir(), "github-service-fork-remotes-"));
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "https://github.com/WesleyMFrederick/paseo.git"],
+        { cwd: repoDir },
+      );
+    });
+
+    afterEach(() => {
+      rmSync(repoDir, { recursive: true, force: true });
+    });
+
+    it("queries the named repository and fetches through the remote that points at it", async () => {
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+      const service = createGitHubService({
+        runner: runner.runner,
+        resolveGhPath: async () => "/usr/bin/gh",
+        now: () => 100,
+      });
+
+      const target = await service.getPullRequestCheckoutTarget({
+        cwd: repoDir,
+        number: 526,
+        projectPath: "wesleymfrederick/paseo",
+      });
+
+      expect(target.checkoutRefs).toEqual([
+        { remoteName: "fork", remoteRef: "refs/pull/526/head" },
+      ]);
+      expect(target.remoteName).toBe("fork");
+      expect(runner.calls).toHaveLength(1);
+      expect(runner.calls[0]?.args.slice(0, 3)).toEqual(["api", "graphql", "-f"]);
+      expect(runner.calls[0]?.args).toContain("owner=wesleymfrederick");
+      expect(runner.calls[0]?.args).toContain("name=paseo");
+    });
+
+    it("rejects a repository that no local remote points at before calling gh", async () => {
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+      const service = createGitHubService({
+        runner: runner.runner,
+        resolveGhPath: async () => "/usr/bin/gh",
+        now: () => 100,
+      });
+
+      await expect(
+        service.getPullRequestCheckoutTarget({
+          cwd: repoDir,
+          number: 526,
+          projectPath: "someone-else/paseo",
+        }),
+      ).rejects.toBeInstanceOf(ChangeRequestRepositoryRemoteMissingError);
+      expect(runner.calls).toHaveLength(0);
+    });
   });
 
   it("populates repoOwner/repoName from a GitHub Enterprise PR URL", async () => {

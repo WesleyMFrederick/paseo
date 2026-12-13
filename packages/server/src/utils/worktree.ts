@@ -186,6 +186,8 @@ export type WorktreeSource =
       localBranchName?: string;
       pushRemoteUrl?: string;
       trackOriginHead?: boolean;
+      /** Local remote for the repository that owns the change request; defaults to origin. */
+      remoteName?: string;
     }
   | {
       kind: "checkout-github-pr";
@@ -197,6 +199,8 @@ export type WorktreeSource =
       localBranchName?: string;
       pushRemoteUrl?: string;
       trackOriginHead?: boolean;
+      /** Local remote for the repository that owns the change request; defaults to origin. */
+      remoteName?: string;
     };
 
 export interface CreateWorktreeOptions {
@@ -1352,67 +1356,73 @@ async function resolveWorktreeSourcePlan({
     }
     case "checkout-change-request":
     case "checkout-github-pr": {
-      const localBranchCandidate = source.localBranchName ?? source.headRef;
-      await validateExistingWorktreeBranchName(cwd, localBranchCandidate);
-      const localBranchName = await resolveUniqueLocalBranchName(cwd, localBranchCandidate);
-      const normalizedBaseRefName = normalizeRequiredBaseBranch(source.baseRefName);
-      const changeRequestNumber =
-        source.kind === "checkout-github-pr" ? source.githubPrNumber : source.changeRequestNumber;
-      await fetchWorktreeCheckoutRefs({
-        cwd,
-        localBranchName,
-        checkoutRefs: source.checkoutRefs ?? [
-          { remoteName: "origin", remoteRef: `refs/pull/${changeRequestNumber}/head` },
-        ],
-      });
-      const shouldTrackOriginHead = source.trackOriginHead === true;
-      const trackingRemote = shouldTrackOriginHead
-        ? await tryFetchWorktreeTrackingRemote({
-            cwd,
-            remoteName: "origin",
-            headRef: source.headRef,
-          })
-        : undefined;
-      const remotePlan: Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote"> = {};
-      if (source.pushRemoteUrl) {
-        const remoteName = `paseo-pr-${changeRequestNumber}`;
-        remotePlan.pushRemote = {
-          name: remoteName,
-          url: source.pushRemoteUrl,
-          headRef: source.headRef,
-          track: true,
-        };
-      } else if (shouldTrackOriginHead && localBranchName !== source.headRef) {
-        const originUrl = await getWorktreeRemotePushUrl(cwd, "origin");
-        if (originUrl) {
-          remotePlan.pushRemote = {
-            name: `paseo-pr-${changeRequestNumber}`,
-            url: originUrl,
-            headRef: source.headRef,
-            track: false,
-          };
-        }
-      }
-      if (trackingRemote) {
-        remotePlan.trackingRemote = trackingRemote;
-      }
+      return resolveChangeRequestSourcePlan(cwd, source);
+    }
+  }
+}
 
-      return {
-        branchName: localBranchName,
-        metadataBaseRefName: normalizedBaseRefName,
-        changeRequestLookupTarget: createPaseoWorktreeChangeRequestHint({
-          headRef: source.headRef,
-          ...(source.headRepositoryOwner
-            ? { headRepositoryOwner: source.headRepositoryOwner }
-            : {}),
-          changeRequestNumber,
-          localBranchName,
-        }),
-        addArguments: [localBranchName],
-        ...remotePlan,
+async function resolveChangeRequestSourcePlan(
+  cwd: string,
+  source: Extract<WorktreeSource, { kind: "checkout-change-request" | "checkout-github-pr" }>,
+): Promise<WorktreeSourcePlan> {
+  const localBranchCandidate = source.localBranchName ?? source.headRef;
+  await validateExistingWorktreeBranchName(cwd, localBranchCandidate);
+  const localBranchName = await resolveUniqueLocalBranchName(cwd, localBranchCandidate);
+  const normalizedBaseRefName = normalizeRequiredBaseBranch(source.baseRefName);
+  const changeRequestNumber =
+    source.kind === "checkout-github-pr" ? source.githubPrNumber : source.changeRequestNumber;
+  const changeRequestRemote = source.remoteName ?? "origin";
+  await fetchWorktreeCheckoutRefs({
+    cwd,
+    localBranchName,
+    checkoutRefs: source.checkoutRefs ?? [
+      { remoteName: changeRequestRemote, remoteRef: `refs/pull/${changeRequestNumber}/head` },
+    ],
+  });
+  const shouldTrackOriginHead = source.trackOriginHead === true;
+  const trackingRemote = shouldTrackOriginHead
+    ? await tryFetchWorktreeTrackingRemote({
+        cwd,
+        remoteName: changeRequestRemote,
+        headRef: source.headRef,
+      })
+    : undefined;
+  const remotePlan: Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote"> = {};
+  if (source.pushRemoteUrl) {
+    const remoteName = `paseo-pr-${changeRequestNumber}`;
+    remotePlan.pushRemote = {
+      name: remoteName,
+      url: source.pushRemoteUrl,
+      headRef: source.headRef,
+      track: true,
+    };
+  } else if (shouldTrackOriginHead && localBranchName !== source.headRef) {
+    const remoteUrl = await getWorktreeRemotePushUrl(cwd, changeRequestRemote);
+    if (remoteUrl) {
+      remotePlan.pushRemote = {
+        name: `paseo-pr-${changeRequestNumber}`,
+        url: remoteUrl,
+        headRef: source.headRef,
+        track: false,
       };
     }
   }
+  if (trackingRemote) {
+    remotePlan.trackingRemote = trackingRemote;
+  }
+
+  return {
+    branchName: localBranchName,
+    metadataBaseRefName: normalizedBaseRefName,
+    changeRequestLookupTarget: createPaseoWorktreeChangeRequestHint({
+      headRef: source.headRef,
+      ...(source.headRepositoryOwner ? { headRepositoryOwner: source.headRepositoryOwner } : {}),
+      changeRequestNumber,
+      localBranchName,
+    }),
+    addArguments: [localBranchName],
+    ...remotePlan,
+  };
 }
 
 async function configureWorktreePushRemote(options: {

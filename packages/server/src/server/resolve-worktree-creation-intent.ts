@@ -79,6 +79,7 @@ export async function resolveWorktreeCreationIntent(
       return resolvePrCheckoutIntent({
         refName: input.refName,
         changeRequestNumber: changeRequest.number,
+        ...(changeRequest.projectPath ? { projectPath: changeRequest.projectPath } : {}),
         repoRoot,
         deps,
       });
@@ -101,6 +102,7 @@ export async function resolveWorktreeCreationIntent(
     return resolvePrCheckoutIntent({
       refName: input.refName,
       changeRequestNumber: changeRequest.number,
+      ...(changeRequest.projectPath ? { projectPath: changeRequest.projectPath } : {}),
       repoRoot,
       deps,
     });
@@ -124,6 +126,7 @@ export async function resolveWorktreeCreationIntent(
 interface PrCheckoutIntentParams {
   refName?: string;
   changeRequestNumber: number;
+  projectPath?: string;
   repoRoot: string;
   deps: ResolveWorktreeCreationIntentDeps;
 }
@@ -167,6 +170,7 @@ async function resolvePrCheckoutIntent(
   const headRef = await resolvePrHeadRef({
     refName: params.refName,
     changeRequestNumber: params.changeRequestNumber,
+    projectPath: params.projectPath,
     checkoutTarget,
     repoRoot: params.repoRoot,
     deps,
@@ -185,12 +189,6 @@ async function resolvePrCheckoutIntent(
     headRef,
   }) ?? [{ remoteName: "origin", remoteRef: `refs/heads/${headRef}` }];
   const localBranchName = service.buildPrLocalBranchName?.({ headRef, checkoutTarget });
-  const headRepositoryOwner = checkoutTarget.isCrossRepository
-    ? checkoutTarget.headOwnerLogin?.trim() || undefined
-    : undefined;
-  const pushRemoteUrl = checkoutTarget.isCrossRepository
-    ? checkoutTarget.headRepositorySshUrl || checkoutTarget.headRepositoryUrl || undefined
-    : undefined;
   const trackOriginHead = !checkoutTarget.isCrossRepository;
 
   return {
@@ -198,12 +196,27 @@ async function resolvePrCheckoutIntent(
     forge: deps.forge,
     changeRequestNumber: params.changeRequestNumber,
     headRef,
-    ...(headRepositoryOwner ? { headRepositoryOwner } : {}),
+    ...resolveCrossRepositoryFields(checkoutTarget),
     baseRefName,
     checkoutRefs: checkoutTarget.checkoutRefs ?? defaultRefs,
+    ...(checkoutTarget.remoteName ? { remoteName: checkoutTarget.remoteName } : {}),
     ...(localBranchName && localBranchName !== headRef ? { localBranchName } : {}),
-    ...(pushRemoteUrl ? { pushRemoteUrl } : {}),
     ...(trackOriginHead ? { trackOriginHead } : {}),
+  };
+}
+
+function resolveCrossRepositoryFields(target: PullRequestCheckoutTarget): {
+  headRepositoryOwner?: string;
+  pushRemoteUrl?: string;
+} {
+  if (!target.isCrossRepository) {
+    return {};
+  }
+  const headRepositoryOwner = target.headOwnerLogin?.trim();
+  const pushRemoteUrl = target.headRepositorySshUrl || target.headRepositoryUrl;
+  return {
+    ...(headRepositoryOwner ? { headRepositoryOwner } : {}),
+    ...(pushRemoteUrl ? { pushRemoteUrl } : {}),
   };
 }
 
@@ -213,12 +226,14 @@ function hasCheckoutRefs(target: PullRequestCheckoutTarget): boolean {
 
 async function resolvePrCheckoutTarget(params: {
   changeRequestNumber: number;
+  projectPath?: string;
   repoRoot: string;
   deps: ResolveWorktreeCreationIntentDeps;
 }): Promise<PullRequestCheckoutTarget> {
   return params.deps.forgeService.getPullRequestCheckoutTarget({
     cwd: params.repoRoot,
     number: params.changeRequestNumber,
+    ...(params.projectPath ? { projectPath: params.projectPath } : {}),
   });
 }
 
@@ -236,6 +251,7 @@ async function resolveDefaultBranch(
 async function resolvePrHeadRef(params: {
   refName?: string;
   changeRequestNumber: number;
+  projectPath?: string;
   checkoutTarget: PullRequestCheckoutTarget;
   repoRoot: string;
   deps: ResolveWorktreeCreationIntentDeps;
@@ -251,5 +267,6 @@ async function resolvePrHeadRef(params: {
   return params.deps.forgeService.getPullRequestHeadRef({
     cwd: params.repoRoot,
     number: params.changeRequestNumber,
+    ...(params.projectPath ? { projectPath: params.projectPath } : {}),
   });
 }

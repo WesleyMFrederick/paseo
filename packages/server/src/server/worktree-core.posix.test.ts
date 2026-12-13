@@ -205,6 +205,48 @@ function createSameRepoGitHubPrRemoteRepo(): {
   return { tempDir, repoDir, remoteDir, paseoHome };
 }
 
+function createGitRepoWithUpstreamAndForkPrs(): {
+  tempDir: string;
+  repoDir: string;
+  paseoHome: string;
+  upstreamPrSha: string;
+  forkPrSha: string;
+} {
+  const { tempDir, repoDir, paseoHome } = createGitRepo();
+  const commitBranch = (branch: string, content: string): string => {
+    execFileSync("git", ["checkout", "-b", branch], { cwd: repoDir, stdio: "pipe" });
+    writeFileSync(path.join(repoDir, "README.md"), content);
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", branch], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, stdio: "pipe" })
+      .toString()
+      .trim();
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir, stdio: "pipe" });
+    return sha;
+  };
+  const upstreamPrSha = commitBranch("test/upstream-pr", "upstream pr\n");
+  const forkPrSha = commitBranch("feat/fork-pr", "fork pr\n");
+
+  for (const [remoteName, branch, prSha] of [
+    ["origin", "test/upstream-pr", upstreamPrSha],
+    ["fork", "feat/fork-pr", forkPrSha],
+  ] as const) {
+    const remoteDir = path.join(tempDir, `${remoteName}.git`);
+    execFileSync("git", ["init", "--bare", "-b", "main", remoteDir], { stdio: "pipe" });
+    execFileSync("git", ["remote", "add", remoteName, remoteDir], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["push", remoteName, "main", branch], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", [`--git-dir=${remoteDir}`, "update-ref", "refs/pull/4/head", prSha], {
+      stdio: "pipe",
+    });
+    execFileSync("git", ["branch", "-D", branch], { cwd: repoDir, stdio: "pipe" });
+  }
+
+  return { tempDir, repoDir, paseoHome, upstreamPrSha, forkPrSha };
+}
+
 function createGitRepoWithOriginFeatureBranch(): {
   tempDir: string;
   repoDir: string;
@@ -665,6 +707,60 @@ describe.skipIf(isPlatform("win32"))("worktree-core POSIX-only", () => {
       expect(getBranchUpstream(result.worktree.worktreePath)).toBe(
         "origin/daemon-shutdown-diagnostics",
       );
+    });
+
+    test("checks out a PR from the repository named by the checkout source, not origin", async () => {
+      const { tempDir, repoDir, paseoHome, upstreamPrSha, forkPrSha } =
+        createGitRepoWithUpstreamAndForkPrs();
+      cleanupPaths.push(tempDir);
+      const github: ForgeService = {
+        ...createGitHubServiceStub(),
+        getPullRequestCheckoutTarget: async ({ number, projectPath }) =>
+          projectPath
+            ? {
+                number,
+                baseRefName: "main",
+                headRefName: "feat/fork-pr",
+                checkoutRefs: [{ remoteName: "fork", remoteRef: `refs/pull/${number}/head` }],
+                remoteName: "fork",
+                headOwnerLogin: "acme",
+                headRepositorySshUrl: null,
+                headRepositoryUrl: null,
+                isCrossRepository: false,
+              }
+            : {
+                number,
+                baseRefName: "main",
+                headRefName: "test/upstream-pr",
+                checkoutRefs: [{ remoteName: "origin", remoteRef: `refs/pull/${number}/head` }],
+                headOwnerLogin: "upstream",
+                headRepositorySshUrl: null,
+                headRepositoryUrl: null,
+                isCrossRepository: false,
+              },
+      };
+
+      const result = await createCoreWorktree(
+        {
+          cwd: repoDir,
+          action: "checkout",
+          checkoutSource: { kind: "change_request", number: 4, projectPath: "acme/fork" },
+          paseoHome,
+          runSetup: false,
+        },
+        createCoreDeps({ github }),
+      );
+
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: result.worktree.worktreePath,
+        stdio: "pipe",
+      })
+        .toString()
+        .trim();
+      expect(headSha).not.toBe(upstreamPrSha);
+      expect(headSha).toBe(forkPrSha);
+      expect(result.worktree.branchName).toBe("feat/fork-pr");
+      expect(getBranchUpstream(result.worktree.worktreePath)).toBe("fork/feat/fork-pr");
     });
 
     test("checks out a GitLab MR source branch through the resolved forge service", async () => {

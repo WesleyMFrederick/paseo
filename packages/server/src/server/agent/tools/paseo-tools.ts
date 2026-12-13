@@ -77,6 +77,8 @@ import type {
   WorkspaceRegistry,
 } from "../../workspace-registry.js";
 import { resolveWorktreeSourceCwd } from "../../workspace-source.js";
+import { parseGitHubRemoteUrl } from "@getpaseo/protocol/git-remote";
+import { listGitRemotes } from "../../../utils/git-remote-repositories.js";
 import type { WorkspaceScriptsService } from "../../session/workspace-scripts/workspace-scripts-service.js";
 import {
   type ArchiveCommandDependencies,
@@ -204,6 +206,46 @@ interface WorkspaceWorktreeOptions {
   branch?: string;
   prNumber?: number;
   forge?: string;
+  repository?: string;
+}
+
+export class AmbiguousPullRequestRepositoryError extends Error {
+  readonly prNumber: number;
+  readonly repositories: Array<{ repo: string; remoteName: string }>;
+
+  constructor(params: {
+    prNumber: number;
+    repositories: Array<{ repo: string; remoteName: string }>;
+  }) {
+    super(
+      `Pull request #${params.prNumber} is ambiguous: this checkout has GitHub remotes for ${params.repositories
+        .map(({ repo, remoteName }) => `${repo} (${remoteName})`)
+        .join(", ")}. Pass repository as owner/name.`,
+    );
+    this.name = "AmbiguousPullRequestRepositoryError";
+    this.prNumber = params.prNumber;
+    this.repositories = params.repositories;
+  }
+}
+
+/** Throws when the checkout's GitHub remotes point at more than one repository. */
+async function assertPullRequestRepositoryUnambiguous(
+  cwd: string,
+  prNumber: number,
+): Promise<void> {
+  const repositories = new Map<string, { repo: string; remoteName: string }>();
+  for (const remote of await listGitRemotes(cwd)) {
+    const repo = parseGitHubRemoteUrl(remote.url)?.repo;
+    if (repo && !repositories.has(repo.toLowerCase())) {
+      repositories.set(repo.toLowerCase(), { repo, remoteName: remote.name });
+    }
+  }
+  if (repositories.size > 1) {
+    throw new AmbiguousPullRequestRepositoryError({
+      prNumber,
+      repositories: Array.from(repositories.values()),
+    });
+  }
 }
 
 type WorkspaceWorktreeTarget = Pick<
@@ -228,8 +270,9 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           ["branch", input.branch],
           ["prNumber", input.prNumber],
           ["forge", input.forge],
+          ["repository", input.repository],
         ],
-        "branch, prNumber, and forge require a checkout mode",
+        "branch, prNumber, forge, and repository require a checkout mode",
       );
       return {
         action: "branch-off",
@@ -246,8 +289,9 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           ["baseBranch", input.baseBranch],
           ["prNumber", input.prNumber],
           ["forge", input.forge],
+          ["repository", input.repository],
         ],
-        "branchName, baseBranch, prNumber, and forge are not valid for checkout-branch mode",
+        "branchName, baseBranch, prNumber, forge, and repository are not valid for checkout-branch mode",
       );
       return { action: "checkout", refName: input.branch };
     case "checkout-pr":
@@ -268,6 +312,7 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           kind: "change_request",
           ...(input.forge ? { forge: input.forge } : {}),
           number: input.prNumber,
+          ...(input.repository ? { projectPath: input.repository } : {}),
         },
       };
   }
@@ -1274,6 +1319,14 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           .min(1)
           .optional()
           .describe("Forge for checkout-pr mode. Defaults to the source checkout."),
+        repository: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe(
+            "Repository that owns the pull request, as owner/name (from the PR URL). Required for checkout-pr when the source checkout has GitHub remotes for more than one repository, such as a fork and its upstream.",
+          ),
       },
       outputSchema: WorkspaceAutomationSummarySchema.shape,
     },
@@ -1289,6 +1342,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
       branch,
       prNumber,
       forge,
+      repository,
     }) => {
       let workspace: PersistedWorkspaceRecord;
       if (isolation === "local") {
@@ -1302,6 +1356,7 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
             ["branch", branch],
             ["prNumber", prNumber],
             ["forge", forge],
+            ["repository", repository],
           ],
           "Worktree options require isolation worktree",
         );
@@ -1326,7 +1381,16 @@ export function createPaseoToolCatalog(options: PaseoToolHostDependencies): Pase
           branch,
           prNumber,
           forge,
+          repository,
         });
+        if (
+          mode === "checkout-pr" &&
+          prNumber !== undefined &&
+          !repository &&
+          (!forge || forge === "github")
+        ) {
+          await assertPullRequestRepositoryUnambiguous(cwd, prNumber);
+        }
         const result = await createPaseoWorktreeCommand(
           {
             paseoHome: options.paseoHome,

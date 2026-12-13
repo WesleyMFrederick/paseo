@@ -210,6 +210,50 @@ describe("resolveWorktreeCreationIntent", () => {
     expect(deps.headRefLookups).toEqual([]);
   });
 
+  test("resolves the checkout target in the repository named by the checkout source", async () => {
+    const deps = createResolverHarness();
+    const lookups: Array<{ number: number; projectPath?: string }> = [];
+    deps.forgeService.getPullRequestCheckoutTarget = async ({ number, projectPath }) => {
+      lookups.push({ number, projectPath });
+      return {
+        number,
+        baseRefName: "main",
+        headRefName: "feat/omp-resume-agent-snapshot",
+        checkoutRefs: [{ remoteName: "fork", remoteRef: `refs/pull/${number}/head` }],
+        remoteName: "fork",
+        headOwnerLogin: "WesleyMFrederick",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: false,
+      };
+    };
+
+    await expect(
+      resolveWorktreeCreationIntent(
+        {
+          action: "checkout",
+          checkoutSource: {
+            kind: "change_request",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+        },
+        repoRoot,
+        deps,
+      ),
+    ).resolves.toEqual({
+      kind: "checkout-change-request",
+      forge: "github",
+      changeRequestNumber: 4,
+      headRef: "feat/omp-resume-agent-snapshot",
+      baseRefName: "main",
+      checkoutRefs: [{ remoteName: "fork", remoteRef: "refs/pull/4/head" }],
+      remoteName: "fork",
+      trackOriginHead: true,
+    });
+    expect(lookups).toEqual([{ number: 4, projectPath: "WesleyMFrederick/paseo" }]);
+  });
+
   test("uses an explicit PR head ref without calling GitHub", async () => {
     const deps = createResolverHarness();
 

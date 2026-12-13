@@ -38,6 +38,8 @@ export interface PullRequestCheckoutTarget {
   headRepositorySshUrl: string | null;
   headRepositoryUrl: string | null;
   isCrossRepository: boolean;
+  /** The local git remote that points at the repository owning the change request; defaults to origin. */
+  remoteName?: string;
 }
 
 export interface PullRequestCheckoutRef {
@@ -246,6 +248,8 @@ export type ListIssuesOptions = {
 export type GetPullRequestOptions = {
   cwd: string;
   number: number;
+  /** Repository that owns the change request (`owner/name`); defaults to the checkout's resolved repository. */
+  projectPath?: string;
 } & ForgeReadOptions;
 
 export type GetPullRequestTimelineOptions = {

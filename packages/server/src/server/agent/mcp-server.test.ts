@@ -10,6 +10,7 @@ import { z } from "zod";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createAgentMcpServer } from "./mcp-server.js";
+import { AmbiguousPullRequestRepositoryError } from "./tools/paseo-tools.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
@@ -2674,6 +2675,108 @@ describe("create_agent MCP tool", () => {
         },
       }),
     );
+  });
+
+  async function createWorkspaceToolWithRecordedWorktrees() {
+    const { agentManager, agentStorage } = createTestDeps();
+    const createPaseoWorktree = vi.fn(async (input: CreatePaseoWorktreeInput) => ({
+      worktree: {
+        branchName: "pr-4",
+        worktreePath: "/tmp/worktrees/selected",
+      },
+      intent: {
+        kind: "checkout-branch" as const,
+        branchName: "pr-4",
+      },
+      workspace: createPersistedWorkspaceRecord({
+        workspaceId: "ws-selected",
+        projectId: "project-1",
+        cwd: "/tmp/worktrees/selected",
+        kind: "worktree",
+        displayName: "selected",
+        createdAt: "2026-07-18T00:00:00.000Z",
+        updatedAt: "2026-07-18T00:00:00.000Z",
+      }),
+      repoRoot: input.cwd,
+      created: true,
+    }));
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      createPaseoWorktree,
+      logger,
+    });
+    return { tool: registeredTool(server, "create_workspace"), createPaseoWorktree };
+  }
+
+  it("checks out a pull request from the repository named by the caller", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+
+    await invokeToolWithParsedInput(tool, {
+      isolation: "worktree",
+      path: REPO_CWD,
+      mode: "checkout-pr",
+      prNumber: 4,
+      repository: "WesleyMFrederick/paseo",
+    });
+
+    expect(createPaseoWorktree).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "checkout",
+        checkoutSource: {
+          kind: "change_request",
+          number: 4,
+          projectPath: "WesleyMFrederick/paseo",
+        },
+      }),
+    );
+  });
+
+  it("rejects a pull request number that GitHub remotes for several repositories make ambiguous", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-fork-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "https://github.com/WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+
+      const invocation = invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: repoDir,
+        mode: "checkout-pr",
+        prNumber: 4,
+      });
+      await expect(invocation).rejects.toBeInstanceOf(AmbiguousPullRequestRepositoryError);
+      await expect(invocation).rejects.toThrow("getpaseo/paseo (origin)");
+      await expect(invocation).rejects.toThrow("WesleyMFrederick/paseo (fork)");
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a repository outside checkout-pr mode", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+
+    await expect(
+      invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: REPO_CWD,
+        mode: "checkout-branch",
+        branch: "existing-work",
+        repository: "WesleyMFrederick/paseo",
+      }),
+    ).rejects.toThrow("not valid for checkout-branch mode");
+    expect(createPaseoWorktree).not.toHaveBeenCalled();
   });
 
   it("archives a worktree-isolated workspace by workspace id", async () => {
