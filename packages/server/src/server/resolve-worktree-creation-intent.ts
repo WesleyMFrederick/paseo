@@ -77,6 +77,16 @@ export class UnsupportedForgeCheckoutTargetError extends Error {
   }
 }
 
+export class UnsupportedNamedChangeRequestCheckoutError extends Error {
+  readonly forge: string;
+
+  constructor(forge: string) {
+    super(`${forge} cannot check out a change request from a named repository`);
+    this.name = "UnsupportedNamedChangeRequestCheckoutError";
+    this.forge = forge;
+  }
+}
+
 export class CheckoutSourceForgeMismatchError extends Error {
   readonly checkoutSourceForge: string;
   readonly workspaceForge: string;
@@ -262,6 +272,9 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
 > {
   const { deps } = params;
   const service = deps.forgeService;
+  if (params.changeRequest.projectPath && service.supportsNamedChangeRequestCheckout !== true) {
+    throw new UnsupportedNamedChangeRequestCheckoutError(deps.forge);
+  }
   const checkoutTarget = await service.getPullRequestCheckoutTarget(changeRequestLookup(params));
   const headRef = await resolvePrHeadRef({ ...params, checkoutTarget });
 

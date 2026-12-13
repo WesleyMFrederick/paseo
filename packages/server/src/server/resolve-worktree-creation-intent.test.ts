@@ -8,6 +8,7 @@ import {
   resolveWorktreeCreationIntent,
   type ResolveWorktreeCreationIntentDeps,
   UnsupportedForgeCheckoutTargetError,
+  UnsupportedNamedChangeRequestCheckoutError,
 } from "./resolve-worktree-creation-intent.js";
 
 interface GitHubHeadRefLookup {
@@ -38,6 +39,7 @@ function createResolverHarness(overrides?: {
           buildPrLocalBranchName: ({ headRef, checkoutTarget }) =>
             buildForkLocalBranchName({ headRef, ...checkoutTarget }),
           supportsCrossRepoCheckoutWithoutRefs: true,
+          supportsNamedChangeRequestCheckout: true,
         }
       : {};
   const forgeService: ForgeService = {
@@ -313,6 +315,34 @@ describe("resolveWorktreeCreationIntent", () => {
 
     expect(projectPaths).toEqual(["WesleyMFrederick/paseo"]);
   });
+
+  test.each(["checkout", "branch-off"] as const)(
+    "rejects a %s of a change request in a named repository on a forge that ignores the repository",
+    async (action) => {
+      const deps = createResolverHarness({ forge: "gitlab" });
+      const calls: string[] = [];
+      deps.forgeService.getPullRequestCheckoutTarget = async () => {
+        calls.push("checkoutTarget");
+        throw new Error("looked up the default project's merge request");
+      };
+      deps.fetchRef = async () => {
+        calls.push("fetchRef");
+        return "origin";
+      };
+
+      await expect(
+        resolveWorktreeCreationIntent(
+          {
+            action,
+            checkoutSource: { kind: "change_request", number: 4, projectPath: "developer/repo" },
+          },
+          repoRoot,
+          deps,
+        ),
+      ).rejects.toThrow(UnsupportedNamedChangeRequestCheckoutError);
+      expect(calls).toEqual([]);
+    },
+  );
 
   test("prefixes the pr number when the fork was deleted", async () => {
     const deps = createResolverHarness();

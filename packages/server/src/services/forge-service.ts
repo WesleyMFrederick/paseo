@@ -487,6 +487,12 @@ export interface ForgeService {
    */
   supportsCrossRepoCheckoutWithoutRefs?: boolean;
   /**
+   * True when `getPullRequestCheckoutTarget` honors `projectPath` and looks the
+   * change request up in that repository. Checkout with a named repository is
+   * rejected on adapters that would ignore it and resolve the number elsewhere.
+   */
+  supportsNamedChangeRequestCheckout?: boolean;
+  /**
    * Repository path that owns the issue and change-request numbers of the
    * checkout's origin repository when that is a different repository, such as a
    * fork's parent. Null when the origin owns its numbers. Adapters whose forge

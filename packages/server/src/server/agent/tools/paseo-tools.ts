@@ -36,7 +36,6 @@ import {
   type BuiltInToolName,
 } from "./tool-metadata.js";
 import { featuresFromControls } from "@getpaseo/protocol/option-controls";
-import { isGitHubHost } from "@getpaseo/protocol/git-remote";
 import {
   AgentFeatureSchema,
   AgentPermissionRequestPayloadSchema,
@@ -110,7 +109,7 @@ import {
   updateAgentCommand,
 } from "../lifecycle-command.js";
 import type { ForgeService } from "../../../services/forge-service.js";
-import { listRemoteRepositories } from "../../../services/github-service.js";
+import { listRemoteRepositoriesOnHost } from "../../../services/github-service.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
 import type {
   PersistedWorkspaceRecord,
@@ -308,16 +307,17 @@ export class AmbiguousPullRequestRepositoryError extends PaseoToolInputError {
 
 /**
  * A fork and its upstream number pull requests independently, so a bare number is ambiguous when
- * the checkout has GitHub remotes for more than one repository.
+ * the checkout has GitHub remotes for more than one repository. SSH aliases count as the host they
+ * resolve to, as they do when a named repository is checked out.
  */
 async function assertPullRequestRepositoryUnambiguous(
   cwd: string,
   prNumber: number,
 ): Promise<void> {
   const repositories = new Map<string, { repo: string; remoteName: string }>();
-  for (const remote of await listRemoteRepositories(cwd)) {
+  for (const remote of await listRemoteRepositoriesOnHost(cwd, "github.com")) {
     const key = remote.repo.toLowerCase();
-    if (isGitHubHost(remote.host) && !repositories.has(key)) {
+    if (!repositories.has(key)) {
       repositories.set(key, { repo: remote.repo, remoteName: remote.remoteName });
     }
   }

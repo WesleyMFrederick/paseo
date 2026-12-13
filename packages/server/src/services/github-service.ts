@@ -2421,6 +2421,8 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
 
     supportsCrossRepoCheckoutWithoutRefs: true,
 
+    supportsNamedChangeRequestCheckout: true,
+
     getPullRequestCheckoutTarget(input) {
       return cached({
         cwd: input.cwd,
@@ -3631,7 +3633,7 @@ export interface RemoteRepository {
  * Remotes in `cwd` whose fetch URL names an `owner/name` repository, in git config order. A remote
  * may list several `url` values; git fetches from the first, so later ones are ignored.
  */
-export async function listRemoteRepositories(cwd: string): Promise<RemoteRepository[]> {
+async function listRemoteRepositories(cwd: string): Promise<RemoteRepository[]> {
   let stdout: string;
   try {
     ({ stdout } = await runGitCommand(["config", "--get-regexp", "^remote\\..+\\.url$"], {
@@ -3704,12 +3706,9 @@ async function resolveNamedPullRequestRepository(
     throw new Error(`Repository must be owner/name, got ${projectPath}`);
   }
   const wanted = identity.repo.toLowerCase();
-  const remoteNames: string[] = [];
-  for (const remote of await listRemoteRepositories(cwd)) {
-    if (remote.repo.toLowerCase() === wanted && (await isRemoteOnHost(remote, host))) {
-      remoteNames.push(remote.remoteName);
-    }
-  }
+  const remoteNames = (await listRemoteRepositoriesOnHost(cwd, host))
+    .filter((remote) => remote.repo.toLowerCase() === wanted)
+    .map((remote) => remote.remoteName);
   if (remoteNames.length === 0) {
     throw new ChangeRequestRepositoryRemoteMissingError({ projectPath, cwd });
   }
@@ -3717,10 +3716,23 @@ async function resolveNamedPullRequestRepository(
 }
 
 /**
- * Whether `remote` points at `host`. Any github.com cloud host matches github.com; an Enterprise
- * host must match exactly. An SSH alias (Host github-work → HostName ghe.acme.com) counts as the
- * host it resolves to.
+ * Remotes in `cwd` that point at `host`, in git config order. Any github.com cloud host matches
+ * github.com; an Enterprise host must match exactly. An SSH alias (Host github-work → HostName
+ * ghe.acme.com) counts as the host it resolves to.
  */
+export async function listRemoteRepositoriesOnHost(
+  cwd: string,
+  host: string,
+): Promise<RemoteRepository[]> {
+  const remotes: RemoteRepository[] = [];
+  for (const remote of await listRemoteRepositories(cwd)) {
+    if (await isRemoteOnHost(remote, host)) {
+      remotes.push(remote);
+    }
+  }
+  return remotes;
+}
+
 async function isRemoteOnHost(remote: RemoteRepository, host: string): Promise<boolean> {
   const wantedHost = host.toLowerCase();
   const matches = (remoteHost: string) =>

@@ -93,6 +93,17 @@ import type { BrowserToolsBroker, BrowserToolsExecuteInput } from "../browser-to
 import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
 import { createWorkspaceProvisioningService } from "../session/workspace-provisioning/workspace-provisioning-service.js";
 import { createNoopWorkspaceGitService } from "../test-utils/workspace-git-service-stub.js";
+import type * as SshHostname from "../../utils/ssh-hostname.js";
+
+// `ssh -G` reads the user's real ~/.ssh/config, so the alias fixture resolves here.
+vi.mock("../../utils/ssh-hostname.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SshHostname>();
+  return {
+    ...actual,
+    resolveSshHostname: async (host: string) =>
+      host === "github-fork-alias" ? "github.com" : actual.resolveSshHostname(host),
+  };
+});
 
 const REPO_CWD = resolvePath("/tmp/repo");
 const TARGET_CWD = resolvePath("/tmp/target");
@@ -2599,6 +2610,36 @@ describe("create_agent MCP tool", () => {
       await expect(invocation).rejects.toThrow("getpaseo/paseo (origin)");
       await expect(invocation).rejects.toThrow("WesleyMFrederick/paseo (fork)");
       await expect(invocation).rejects.toThrow("Pass repository as owner/name.");
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a pull request number when a fork is reachable only through a GitHub SSH alias", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-alias-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "git@github-fork-alias:WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+
+      await expect(
+        invokeToolWithParsedInput(tool, {
+          isolation: "worktree",
+          path: repoDir,
+          mode: "checkout-pr",
+          prNumber: 4,
+        }),
+      ).rejects.toThrow("WesleyMFrederick/paseo (fork)");
       expect(createPaseoWorktree).not.toHaveBeenCalled();
     } finally {
       await rm(repoDir, { recursive: true, force: true });
