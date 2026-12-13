@@ -30,12 +30,36 @@ interface OmpHostToolRouterInput {
   logger: Logger;
 }
 
+// Rarely used Paseo tools (each in under 5-23% of sessions, W748). OMP mounts
+// discoverable tools as bash commands with `--help` instead of sending their schema
+// on every model call, so they stay reachable at a fraction of the prompt tokens.
+const DISCOVERABLE_HOST_TOOL_NAMES = new Set([
+  "create_schedule",
+  "create_heartbeat",
+  "delete_heartbeat",
+  "list_schedules",
+  "inspect_schedule",
+  "pause_schedule",
+  "resume_schedule",
+  "delete_schedule",
+  "update_schedule",
+  "schedule_logs",
+  "run_schedule_once",
+  "list_terminals",
+  "create_terminal",
+  "kill_terminal",
+  "capture_terminal",
+  "send_terminal_keys",
+  "subscribe_change_request",
+  "unsubscribe_change_request",
+]);
+
 export function serializeOmpHostTools(catalog: PaseoToolCatalog): OmpRpcHostToolDefinition[] {
   return [...catalog.tools.values()].map((tool) => {
     const definition: OmpRpcHostToolDefinition = {
       name: tool.name,
       description: tool.description,
-      loadMode: "essential",
+      loadMode: DISCOVERABLE_HOST_TOOL_NAMES.has(tool.name) ? "discoverable" : "essential",
       parameters: serializePaseoToolInputParameters(tool),
     };
     if (tool.title) {
