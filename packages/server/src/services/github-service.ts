@@ -3627,7 +3627,10 @@ export interface RemoteRepository {
   repo: string;
 }
 
-/** Remotes in `cwd` whose URL names an `owner/name` repository, in git config order. */
+/**
+ * Remotes in `cwd` whose fetch URL names an `owner/name` repository, in git config order. A remote
+ * may list several `url` values; git fetches from the first, so later ones are ignored.
+ */
 export async function listRemoteRepositories(cwd: string): Promise<RemoteRepository[]> {
   let stdout: string;
   try {
@@ -3641,18 +3644,17 @@ export async function listRemoteRepositories(cwd: string): Promise<RemoteReposit
     return [];
   }
   const remotes: RemoteRepository[] = [];
+  const seenRemoteNames = new Set<string>();
   for (const line of stdout.split("\n")) {
     const [key, url] = line.trim().split(/\s+/u);
     if (!key || !url) continue;
+    const remoteName = key.slice("remote.".length, -".url".length);
+    if (seenRemoteNames.has(remoteName)) continue;
+    seenRemoteNames.add(remoteName);
     const location = parseGitRemoteLocation(url);
     const repo = location ? parseGitHubRemoteIdentity(location.path)?.repo : undefined;
     if (location && repo) {
-      remotes.push({
-        remoteName: key.slice("remote.".length, -".url".length),
-        host: location.host,
-        transport: location.transport,
-        repo,
-      });
+      remotes.push({ remoteName, host: location.host, transport: location.transport, repo });
     }
   }
   return remotes;

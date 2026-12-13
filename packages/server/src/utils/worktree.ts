@@ -2750,12 +2750,7 @@ async function resolveChangeRequestRemotePlan(
   const remotePlan: Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote"> = {};
   if (source.pushRemoteUrl) {
     remotePlan.pushRemote = {
-      name: await resolveChangeRequestPushRemoteName({
-        cwd,
-        changeRequestNumber,
-        url: source.pushRemoteUrl,
-        headRef: source.headRef,
-      }),
+      name: changeRequestPushRemoteName(changeRequestNumber, source.pushRemoteUrl, source.headRef),
       url: source.pushRemoteUrl,
       headRef: source.headRef,
       track: true,
@@ -2764,12 +2759,7 @@ async function resolveChangeRequestRemotePlan(
     const remoteUrl = await getWorktreeRemotePushUrl(cwd, changeRequestRemote);
     if (remoteUrl) {
       remotePlan.pushRemote = {
-        name: await resolveChangeRequestPushRemoteName({
-          cwd,
-          changeRequestNumber,
-          url: remoteUrl,
-          headRef: source.headRef,
-        }),
+        name: changeRequestPushRemoteName(changeRequestNumber, remoteUrl, source.headRef),
         url: remoteUrl,
         headRef: source.headRef,
         track: false,
@@ -2784,37 +2774,16 @@ async function resolveChangeRequestRemotePlan(
 
 /**
  * The push remote for a change request's head. Change requests from different repositories can
- * share a number, and remote config is shared by every worktree of the repository, so
- * `paseo-pr-<number>` is reused only when it is new or already pushes to the same destination.
- * Otherwise the name carries a hash of the destination, so checking out one change request never
- * redirects another worktree's pushes.
+ * share a number, and remote config is shared by every worktree of the repository, so the name
+ * carries a hash of the destination: checkouts of the same destination write identical config to
+ * one remote, and a checkout never redirects another worktree's pushes, even when they overlap.
  */
-async function resolveChangeRequestPushRemoteName(options: {
-  cwd: string;
-  changeRequestNumber: number;
-  url: string;
-  headRef: string;
-}): Promise<string> {
-  const name = `paseo-pr-${options.changeRequestNumber}`;
-  const { stdout } = await runGitCommand(["config", "--get-regexp", `^remote\\.${name}\\.`], {
-    cwd: options.cwd,
-    acceptExitCodes: [0, 1],
-  });
-  const config = new Map<string, string>();
-  for (const line of stdout.split("\n")) {
-    const separator = line.indexOf(" ");
-    if (separator > 0) {
-      config.set(line.slice(0, separator), line.slice(separator + 1));
-    }
-  }
-  if (
-    config.size === 0 ||
-    (config.get(`remote.${name}.url`) === options.url &&
-      config.get(`remote.${name}.push`) === `HEAD:refs/heads/${options.headRef}`)
-  ) {
-    return name;
-  }
-  return `${name}-${deriveShortAlphanumericHash(`${options.url}\n${options.headRef}`)}`;
+function changeRequestPushRemoteName(
+  changeRequestNumber: number,
+  url: string,
+  headRef: string,
+): string {
+  return `paseo-pr-${changeRequestNumber}-${deriveShortAlphanumericHash(`${url}\n${headRef}`)}`;
 }
 
 async function applyWorktreeRemotePlan(
@@ -2835,6 +2804,14 @@ async function applyWorktreeRemotePlan(
       branchName,
       remote: remotePlan.trackingRemote,
     });
+    if (!remotePlan.pushRemote) {
+      // The tracking remote holds the head branch under the local branch's name. Without an
+      // explicit pushRemote, remote.pushDefault would send pushes to another repository.
+      await runGitCommand(
+        ["config", `branch.${branchName}.pushRemote`, remotePlan.trackingRemote.name],
+        { cwd },
+      );
+    }
   }
 }
 
