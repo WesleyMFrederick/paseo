@@ -1593,6 +1593,65 @@ printf 'setup' > "$repo-pr-checkout/.worktrunk-setup"
       expect(getBranchUpstream(second.worktree.worktreePath)).toBe("paseo-pr-526/main");
     });
 
+    test("keeps each worktree's push destination when two repositories share a PR number", async () => {
+      const { tempDir, repoDir, headRemoteDir, paseoHome } = createForkGitHubPrRemoteRepo();
+      cleanupPaths.push(tempDir);
+      const otherRemoteDir = path.join(tempDir, "other.git");
+      execFileSync("git", ["clone", "--bare", headRemoteDir, otherRemoteDir], { stdio: "pipe" });
+      git(otherRemoteDir, "update-ref", "refs/heads/feature/other", "main");
+      const checkoutTarget = (owner: string, headRefName: string, url: string) => ({
+        ...createGitHubServiceStub(),
+        getPullRequestCheckoutTarget: async () => ({
+          number: 526,
+          baseRefName: "main",
+          headRefName,
+          headOwnerLogin: owner,
+          headRepositorySshUrl: url,
+          headRepositoryUrl: url,
+          isCrossRepository: true,
+        }),
+      });
+
+      const first = await createCoreWorktree(
+        {
+          cwd: repoDir,
+          worktreeSlug: "first-pr-worktree",
+          action: "checkout",
+          githubPrNumber: 526,
+          refName: "main",
+          paseoHome,
+        },
+        createCoreDeps({ github: checkoutTarget("therainisme", "main", headRemoteDir) }),
+      );
+      const second = await createCoreWorktree(
+        {
+          cwd: repoDir,
+          worktreeSlug: "second-pr-worktree",
+          action: "checkout",
+          githubPrNumber: 526,
+          refName: "feature/other",
+          paseoHome,
+        },
+        createCoreDeps({ github: checkoutTarget("other", "feature/other", otherRemoteDir) }),
+      );
+      const pushDestination = (branchName: string) => {
+        const remote = getGitConfigValue(repoDir, `branch.${branchName}.pushRemote`);
+        return {
+          url: getGitConfigValue(repoDir, `remote.${remote}.url`),
+          push: getGitConfigValue(repoDir, `remote.${remote}.push`),
+        };
+      };
+
+      expect(pushDestination(first.worktree.branchName)).toEqual({
+        url: headRemoteDir,
+        push: "HEAD:refs/heads/main",
+      });
+      expect(pushDestination(second.worktree.branchName)).toEqual({
+        url: otherRemoteDir,
+        push: "HEAD:refs/heads/feature/other",
+      });
+    });
+
     test("rejects and rolls back a managed fork PR checkout whose HEAD is behind the current PR head", async () => {
       const { tempDir, repoDir, headRemoteDir, paseoHome } = createForkGitHubPrRemoteRepo();
       cleanupPaths.push(tempDir);

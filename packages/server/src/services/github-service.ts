@@ -8,6 +8,7 @@ import {
 } from "./github-change-requests.js";
 import { z } from "zod";
 import {
+  type GitRemoteLocation,
   isGitHubHost,
   parseGitHubRemoteIdentity,
   parseGitHubRemoteUrl,
@@ -2428,7 +2429,11 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
         readOptions: input,
         load: async () => {
           const { owner, name, remoteNames } = input.projectPath
-            ? await resolveNamedPullRequestRepository(input.cwd, input.projectPath)
+            ? await resolveNamedPullRequestRepository(
+                input.cwd,
+                input.projectPath,
+                (await resolveRepoHostCached(input.cwd)) ?? "github.com",
+              )
             : await resolveCheckoutPullRequestRepository(input.cwd, run);
 
           const parsed = await runGhJson(
@@ -3617,6 +3622,7 @@ async function resolveOriginRepositoryPath(cwd: string): Promise<string | null> 
 export interface RemoteRepository {
   remoteName: string;
   host: string;
+  transport: GitRemoteLocation["transport"];
   /** `owner/name` */
   repo: string;
 }
@@ -3644,6 +3650,7 @@ export async function listRemoteRepositories(cwd: string): Promise<RemoteReposit
       remotes.push({
         remoteName: key.slice("remote.".length, -".url".length),
         host: location.host,
+        transport: location.transport,
         repo,
       });
     }
@@ -3680,23 +3687,50 @@ async function resolveCheckoutPullRequestRepository(
 }
 
 /**
- * The repository the caller named. A fork and its upstream number pull requests independently, so
- * the pull request is fetched only from a remote that points at the named repository; falling back
- * to origin would check out the other repository's pull request with the same number.
+ * The repository the caller named, on `host`, the GitHub instance `gh` queries. A fork and its
+ * upstream number pull requests independently, so the pull request is fetched only from a remote
+ * that points at the named repository on that host; falling back to origin, or to a mirror on
+ * another host with the same owner/name, would check out a different pull request.
  */
 async function resolveNamedPullRequestRepository(
   cwd: string,
   projectPath: string,
+  host: string,
 ): Promise<PullRequestRepository> {
   const identity = parseGitHubRemoteIdentity(projectPath);
   if (!identity) {
     throw new Error(`Repository must be owner/name, got ${projectPath}`);
   }
-  const remoteNames = await listRemotesForRepository(cwd, identity.repo);
+  const wanted = identity.repo.toLowerCase();
+  const remoteNames: string[] = [];
+  for (const remote of await listRemoteRepositories(cwd)) {
+    if (remote.repo.toLowerCase() === wanted && (await isRemoteOnHost(remote, host))) {
+      remoteNames.push(remote.remoteName);
+    }
+  }
   if (remoteNames.length === 0) {
     throw new ChangeRequestRepositoryRemoteMissingError({ projectPath, cwd });
   }
   return { owner: identity.owner, name: identity.name, remoteNames };
+}
+
+/**
+ * Whether `remote` points at `host`. Any github.com cloud host matches github.com; an Enterprise
+ * host must match exactly. An SSH alias (Host github-work → HostName ghe.acme.com) counts as the
+ * host it resolves to.
+ */
+async function isRemoteOnHost(remote: RemoteRepository, host: string): Promise<boolean> {
+  const wantedHost = host.toLowerCase();
+  const matches = (remoteHost: string) =>
+    isGitHubHost(wantedHost) ? isGitHubHost(remoteHost) : remoteHost.toLowerCase() === wantedHost;
+  if (matches(remote.host)) {
+    return true;
+  }
+  if (remote.transport !== "ssh" && remote.transport !== "scp") {
+    return false;
+  }
+  const resolvedHost = await resolveSshHostname(remote.host);
+  return resolvedHost !== null && matches(resolvedHost);
 }
 
 interface GitHubRepoViewOptions {

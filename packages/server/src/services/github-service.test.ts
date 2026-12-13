@@ -930,6 +930,24 @@ describe("ForgeService", () => {
       expect(runner.calls).toHaveLength(0);
     });
 
+    it("rejects a repository whose only matching remote is on another host before calling gh", async () => {
+      execFileSync(
+        "git",
+        ["remote", "add", "mirror", "https://gitlab.com/someone-else/paseo.git"],
+        { cwd: repoDir },
+      );
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+
+      await expect(
+        createService(runner).getPullRequestCheckoutTarget({
+          cwd: repoDir,
+          number: 526,
+          projectPath: "someone-else/paseo",
+        }),
+      ).rejects.toBeInstanceOf(ChangeRequestRepositoryRemoteMissingError);
+      expect(runner.calls).toHaveLength(0);
+    });
+
     it("caches checkout targets per repository", async () => {
       const runner = createRunner([
         pullRequestCheckoutTargetJson(),
