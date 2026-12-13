@@ -25,6 +25,7 @@ import { z } from "zod";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createAgentMcpServer as createAgentMcpServerWithDependencies } from "./mcp-server.js";
 import { AmbiguousPullRequestRepositoryError } from "./tools/paseo-tools.js";
+import { createGitHubService } from "../../services/github-service.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { ensureAgentLoaded } from "./agent-loading.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
@@ -2478,6 +2479,7 @@ describe("create_agent MCP tool", () => {
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
       createPaseoWorktree,
+      github: createGitHubService({ resolveRepoHost: async () => null }),
       logger,
     });
     const tool = registeredTool(server, "create_workspace");
@@ -2534,7 +2536,8 @@ describe("create_agent MCP tool", () => {
     );
   });
 
-  async function createWorkspaceToolWithRecordedWorktrees() {
+  /** `repoHost` is the GitHub host `gh` uses for the checkout; null means github.com. */
+  async function createWorkspaceToolWithRecordedWorktrees(repoHost: string | null = null) {
     const { agentManager, agentStorage } = createTestDeps();
     const createPaseoWorktree = vi.fn(async (input: CreatePaseoWorktreeInput) => ({
       worktree: { branchName: "pr-4", worktreePath: "/tmp/worktrees/selected" },
@@ -2556,6 +2559,7 @@ describe("create_agent MCP tool", () => {
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
       createPaseoWorktree,
+      github: createGitHubService({ resolveRepoHost: async () => repoHost }),
       logger,
     });
     return { tool: registeredTool(server, "create_workspace"), createPaseoWorktree };
@@ -2641,6 +2645,48 @@ describe("create_agent MCP tool", () => {
         }),
       ).rejects.toThrow("WesleyMFrederick/paseo (fork)");
       expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an ambiguous pull request number on GitHub Enterprise and accepts a named repository", async () => {
+    const { tool, createPaseoWorktree } =
+      await createWorkspaceToolWithRecordedWorktrees("ghe.example.com");
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-ghe-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://ghe.example.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "git@ghe.example.com:WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+      const checkoutPr4 = (repository?: string) =>
+        invokeToolWithParsedInput(tool, {
+          isolation: "worktree",
+          path: repoDir,
+          mode: "checkout-pr",
+          prNumber: 4,
+          ...(repository ? { repository } : {}),
+        });
+
+      await expect(checkoutPr4()).rejects.toBeInstanceOf(AmbiguousPullRequestRepositoryError);
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+      await checkoutPr4("WesleyMFrederick/paseo");
+      expect(createPaseoWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          checkoutSource: {
+            kind: "change_request",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+        }),
+      );
     } finally {
       await rm(repoDir, { recursive: true, force: true });
     }

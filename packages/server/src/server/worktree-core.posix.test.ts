@@ -1071,7 +1071,10 @@ describe.skipIf(isPlatform("win32"))("worktree-core POSIX-only", () => {
 
       expect(result.worktree.branchName).toBe("daemon-shutdown-diagnostics");
       expect(readme.replace(/\r\n/g, "\n")).toBe("same repo pr branch\n");
-      expect(getBranchUpstream(result.worktree.worktreePath)).toBeNull();
+      // The branch tracks the head branch even while it is deleted, so the first push restores it.
+      expect(getBranchUpstream(result.worktree.worktreePath)).toBe(
+        "origin/daemon-shutdown-diagnostics",
+      );
     });
 
     test.each([true, false])(
@@ -1260,8 +1263,9 @@ printf 'setup' > "$repo-pr-checkout/.worktrunk-setup"
         kind: "checkout-change-request",
         trackOriginHead: true,
       });
+      // The renamed branch tracks and pushes through the remote that holds only the head branch.
       expect(getBranchUpstream(second.worktree.worktreePath)).toBe(
-        "origin/daemon-shutdown-diagnostics",
+        `${pushRemote}/daemon-shutdown-diagnostics`,
       );
       expect(pushRemote).toMatch(PR_PUSH_REMOTE_NAME(1790));
       expect(pushRefspec).toBe("HEAD:refs/heads/daemon-shutdown-diagnostics");
@@ -2700,6 +2704,7 @@ exit 1
         const pushedSha = git(worktreePath, "rev-parse", "HEAD");
         const dryRun = git(worktreePath, "push", "--dry-run", "--porcelain");
         await pushCurrentBranch(worktreePath);
+        const statusAfterPush = await getCheckoutStatus(worktreePath, { paseoHome });
 
         expect(git(worktreePath, "rev-parse", "HEAD~1")).toBe(heads.fork);
         expect(result.worktree.branchName === headRef).toBe(!renamed && prKind === "same-repo");
@@ -2711,6 +2716,9 @@ exit 1
         expect(
           git(tempDir, `--git-dir=${baseDir}`, "for-each-ref", "--format=%(objectname)"),
         ).not.toContain(pushedSha);
+        // The first push recreates a deleted head; either way the upstream resolves afterwards.
+        expect(git(worktreePath, "rev-parse", "@{upstream}")).toBe(pushedSha);
+        expect(statusAfterPush.upstreamRef).not.toBeNull();
       },
     );
 

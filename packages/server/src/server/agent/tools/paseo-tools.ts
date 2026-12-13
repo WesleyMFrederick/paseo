@@ -109,7 +109,6 @@ import {
   updateAgentCommand,
 } from "../lifecycle-command.js";
 import type { ForgeService } from "../../../services/forge-service.js";
-import { listRemoteRepositoriesOnHost } from "../../../services/github-service.js";
 import type { WorkspaceGitService } from "../../workspace-git-service.js";
 import type {
   PersistedWorkspaceRecord,
@@ -307,15 +306,20 @@ export class AmbiguousPullRequestRepositoryError extends PaseoToolInputError {
 
 /**
  * A fork and its upstream number pull requests independently, so a bare number is ambiguous when
- * the checkout has GitHub remotes for more than one repository. SSH aliases count as the host they
- * resolve to, as they do when a named repository is checked out.
+ * the checkout has remotes for more than one repository on the GitHub host `gh` queries. The
+ * remotes come from the same service the checkout fetches through, so both agree on the host,
+ * Enterprise included, and on SSH aliases.
  */
 async function assertPullRequestRepositoryUnambiguous(
+  github: ForgeService | undefined,
   cwd: string,
   prNumber: number,
 ): Promise<void> {
+  if (!github?.listCheckoutRemoteRepositories) {
+    throw new Error("GitHub service is not configured for pull request checkout");
+  }
   const repositories = new Map<string, { repo: string; remoteName: string }>();
-  for (const remote of await listRemoteRepositoriesOnHost(cwd, "github.com")) {
+  for (const remote of await github.listCheckoutRemoteRepositories({ cwd })) {
     const key = remote.repo.toLowerCase();
     if (!repositories.has(key)) {
       repositories.set(key, { repo: remote.repo, remoteName: remote.remoteName });
@@ -1717,7 +1721,7 @@ function createToolCatalog(
           !repository &&
           (!forge || forge === "github")
         ) {
-          await assertPullRequestRepositoryUnambiguous(cwd, prNumber);
+          await assertPullRequestRepositoryUnambiguous(options.github, cwd, prNumber);
         }
         const result = await createPaseoWorktreeCommand(
           {

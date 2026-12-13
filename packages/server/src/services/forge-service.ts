@@ -500,6 +500,15 @@ export interface ForgeService {
    */
   getChangeRequestRepository?(options: { cwd: string }): Promise<string>;
   /**
+   * The checkout's remotes on the forge host the adapter looks change-request
+   * numbers up on, in git config order, with the `owner/name` repository each
+   * points at. Change-request checkout fetches from these same remotes, so a
+   * bare number is ambiguous when they span several repositories.
+   */
+  listCheckoutRemoteRepositories?(options: {
+    cwd: string;
+  }): Promise<Array<{ remoteName: string; repo: string }>>;
+  /**
    * Repository path that owns the issue and change-request numbers of the
    * checkout's origin repository when that is a different repository, such as a
    * fork's parent. Null when the origin owns its numbers. Adapters whose forge

@@ -1971,8 +1971,12 @@ async function createWorktreeAtRepositoryRoot({
     });
     worktreePath = await normalizePathForOwnership(worktreePath);
 
-    if (sourcePlan.branchName) {
-      await applyWorktreeRemotePlan(cwd, sourcePlan.branchName, sourcePlan);
+    if (sourcePlan.branchName && sourcePlan.changeRequestBranch) {
+      await configureChangeRequestBranch(
+        cwd,
+        sourcePlan.branchName,
+        sourcePlan.changeRequestBranch,
+      );
     }
 
     await writePaseoWorktreeMetadata(worktreePath, {
@@ -2298,14 +2302,9 @@ async function adoptPluginWorktree(
       worktreeManagerPluginId,
       expectedHeadSha: changeRequestHead.sha,
     });
-    if (branchName) {
-      const remotePlan = await resolveChangeRequestRemotePlan(
-        cwd,
-        source,
-        branchName,
-        changeRequestHead.remoteName,
-      );
-      await applyWorktreeRemotePlan(cwd, branchName, remotePlan);
+    const changeRequestBranch = planChangeRequestBranch(source, changeRequestHead.remoteName);
+    if (branchName && changeRequestBranch) {
+      await configureChangeRequestBranch(cwd, branchName, changeRequestBranch);
     }
   } else {
     await verifyPluginCheckoutTarget({
@@ -2532,16 +2531,7 @@ interface WorktreeSourcePlan {
   metadataBaseRef?: string;
   changeRequestLookupTarget?: PaseoWorktreeChangeRequestHint;
   addArguments: string[];
-  pushRemote?: {
-    name: string;
-    url: string;
-    headRef: string;
-    track: boolean;
-  };
-  trackingRemote?: {
-    name: string;
-    headRef: string;
-  };
+  changeRequestBranch?: ChangeRequestBranchPlan;
 }
 
 async function resolveRestoredWorktreeSourcePlan(
@@ -2706,161 +2696,122 @@ async function resolveWorktreeSourcePlan({
           { remoteName: "origin", remoteRef: `refs/pull/${changeRequestNumber}/head` },
         ],
       });
-      const remotePlan = await resolveChangeRequestRemotePlan(
-        cwd,
-        source,
-        localBranchName,
-        changeRequestRemote,
-      );
-
       const metadata = await resolveWorktreeMetadata({
         cwd,
         source,
         branchName: localBranchName,
       });
+      const changeRequestBranch = planChangeRequestBranch(source, changeRequestRemote);
       return {
         branchName: localBranchName,
         ...metadata,
         addArguments: [localBranchName],
-        ...remotePlan,
+        ...(changeRequestBranch ? { changeRequestBranch } : {}),
       };
     }
   }
+}
+
+/** Where a change request's head branch lives: a URL the forge names, or a remote serving it. */
+type ChangeRequestHeadRemote = { url: string } | { remoteName: string };
+
+interface ChangeRequestBranchPlan {
+  changeRequestNumber: number;
+  headRef: string;
+  head: ChangeRequestHeadRemote;
 }
 
 /**
  * `changeRequestRemote` is the remote the change request head was fetched from. A same-repository
- * change request's head branch lives in that repository, so it is tracked and pushed there. When
- * tracking is unavailable, as when the head branch was deleted, or the local branch has another
- * name, a push remote still sends the branch to the head branch on that repository.
+ * change request's head branch lives in that repository; a fork's lives at the push URL the forge
+ * names. Undefined when the forge names neither, so the branch keeps git's defaults.
  */
-async function resolveChangeRequestRemotePlan(
-  cwd: string,
+function planChangeRequestBranch(
   source: Extract<WorktreeSource, { kind: "checkout-change-request" | "checkout-github-pr" }>,
-  localBranchName: string,
   changeRequestRemote: string,
-): Promise<Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote">> {
-  const changeRequestNumber =
-    source.kind === "checkout-github-pr" ? source.githubPrNumber : source.changeRequestNumber;
-  const shouldTrackOriginHead = source.trackOriginHead === true;
-  const trackingRemote = shouldTrackOriginHead
-    ? await tryFetchWorktreeTrackingRemote({
-        cwd,
-        remoteName: changeRequestRemote,
-        headRef: source.headRef,
-      })
-    : undefined;
-  const remotePlan: Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote"> = {};
+): ChangeRequestBranchPlan | undefined {
+  let head: ChangeRequestHeadRemote;
   if (source.pushRemoteUrl) {
-    remotePlan.pushRemote = {
-      name: changeRequestPushRemoteName(changeRequestNumber, source.pushRemoteUrl, source.headRef),
-      url: source.pushRemoteUrl,
-      headRef: source.headRef,
-      track: true,
-    };
-  } else if (shouldTrackOriginHead && (localBranchName !== source.headRef || !trackingRemote)) {
-    const remoteUrl = await getWorktreeRemotePushUrl(cwd, changeRequestRemote);
-    if (remoteUrl) {
-      remotePlan.pushRemote = {
-        name: changeRequestPushRemoteName(changeRequestNumber, remoteUrl, source.headRef),
-        url: remoteUrl,
-        headRef: source.headRef,
-        track: false,
-      };
-    }
+    head = { url: source.pushRemoteUrl };
+  } else if (source.trackOriginHead === true) {
+    head = { remoteName: changeRequestRemote };
+  } else {
+    return undefined;
   }
-  if (trackingRemote) {
-    remotePlan.trackingRemote = trackingRemote;
-  }
-  return remotePlan;
+  return {
+    changeRequestNumber:
+      source.kind === "checkout-github-pr" ? source.githubPrNumber : source.changeRequestNumber,
+    headRef: source.headRef,
+    head,
+  };
 }
 
 /**
- * The push remote for a change request's head. Change requests from different repositories can
- * share a number, and remote config is shared by every worktree of the repository, so the name
- * carries a hash of the destination: checkouts of the same destination write identical config to
- * one remote, and a checkout never redirects another worktree's pushes, even when they overlap.
+ * The single owner of a change request branch's upstream and push destination. The branch tracks
+ * and pushes through one remote, so a push lands on the head branch and leaves the upstream
+ * resolvable, even when the first push recreates a deleted head branch. That remote is the serving
+ * remote when the local branch has the head branch's name; otherwise it is a generated remote for
+ * the head branch alone, since the serving remote would push under the local name.
+ *
+ * Tracking is written to config before the fetch, so a deleted head branch leaves the upstream
+ * gone until the first push creates it.
  */
-function changeRequestPushRemoteName(
-  changeRequestNumber: number,
-  url: string,
-  headRef: string,
-): string {
-  return `paseo-pr-${changeRequestNumber}-${deriveShortAlphanumericHash(`${url}\n${headRef}`)}`;
-}
-
-async function applyWorktreeRemotePlan(
+async function configureChangeRequestBranch(
   cwd: string,
   branchName: string,
-  remotePlan: Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote">,
+  plan: ChangeRequestBranchPlan,
 ): Promise<void> {
-  if (remotePlan.pushRemote) {
-    await configureWorktreePushRemote({
-      cwd,
-      branchName,
-      remote: remotePlan.pushRemote,
-    });
+  let remoteName: string;
+  if ("remoteName" in plan.head && branchName === plan.headRef) {
+    remoteName = plan.head.remoteName;
+    await ensureRemoteFetchesBranch({ cwd, remoteName, headRef: plan.headRef });
+  } else {
+    const url =
+      "url" in plan.head
+        ? plan.head.url
+        : (
+            await runGitCommand(["remote", "get-url", "--push", plan.head.remoteName], { cwd })
+          ).stdout.trim();
+    remoteName = await configureHeadBranchRemote(cwd, plan, url);
   }
-  if (remotePlan.trackingRemote) {
-    await configureWorktreeTrackingRemote({
-      cwd,
-      branchName,
-      remote: remotePlan.trackingRemote,
-    });
-    if (!remotePlan.pushRemote) {
-      // The tracking remote holds the head branch under the local branch's name. Without an
-      // explicit pushRemote, remote.pushDefault would send pushes to another repository.
-      await runGitCommand(
-        ["config", `branch.${branchName}.pushRemote`, remotePlan.trackingRemote.name],
-        { cwd },
-      );
-    }
-  }
+  await runGitCommand(["config", `branch.${branchName}.remote`, remoteName], { cwd });
+  await runGitCommand(["config", `branch.${branchName}.merge`, `refs/heads/${plan.headRef}`], {
+    cwd,
+  });
+  // Without an explicit pushRemote, remote.pushDefault would send pushes to another repository.
+  await runGitCommand(["config", `branch.${branchName}.pushRemote`, remoteName], { cwd });
+  await runGitCommand(
+    ["fetch", remoteName, `+refs/heads/${plan.headRef}:refs/remotes/${remoteName}/${plan.headRef}`],
+    { cwd, timeout: 120_000, acceptExitCodes: [0, 1, 128] },
+  );
 }
 
-async function configureWorktreePushRemote(options: {
-  cwd: string;
-  branchName: string;
-  remote: {
-    name: string;
-    url: string;
-    headRef: string;
-    track: boolean;
-  };
-}): Promise<void> {
-  await runGitCommand(["config", `remote.${options.remote.name}.url`, options.remote.url], {
-    cwd: options.cwd,
-  });
-  await runGitCommand(
-    ["config", `remote.${options.remote.name}.push`, `HEAD:refs/heads/${options.remote.headRef}`],
-    { cwd: options.cwd },
-  );
-  await runGitCommand(["config", `branch.${options.branchName}.pushRemote`, options.remote.name], {
-    cwd: options.cwd,
-  });
-  if (!options.remote.track) {
-    return;
-  }
+/**
+ * Configures the remote that fetches and pushes only the change request's head branch at `url`.
+ * Change requests from different repositories can share a number, and remote config is shared by
+ * every worktree of the repository, so the name carries a hash of the destination: checkouts of
+ * the same destination write identical config to one remote, and a checkout never redirects
+ * another worktree's pushes, even when they overlap.
+ */
+async function configureHeadBranchRemote(
+  cwd: string,
+  plan: ChangeRequestBranchPlan,
+  url: string,
+): Promise<string> {
+  const name = `paseo-pr-${plan.changeRequestNumber}-${deriveShortAlphanumericHash(`${url}\n${plan.headRef}`)}`;
+  await runGitCommand(["config", `remote.${name}.url`, url], { cwd });
   await runGitCommand(
     [
       "config",
-      `remote.${options.remote.name}.fetch`,
-      `+refs/heads/${options.remote.headRef}:refs/remotes/${options.remote.name}/${options.remote.headRef}`,
+      `remote.${name}.fetch`,
+      `+refs/heads/${plan.headRef}:refs/remotes/${name}/${plan.headRef}`,
     ],
-    { cwd: options.cwd },
+    { cwd },
   );
-  const trackingRemote = await tryFetchWorktreeTrackingRemote({
-    cwd: options.cwd,
-    remoteName: options.remote.name,
-    headRef: options.remote.headRef,
+  await runGitCommand(["config", `remote.${name}.push`, `HEAD:refs/heads/${plan.headRef}`], {
+    cwd,
   });
-  if (trackingRemote) {
-    await configureWorktreeTrackingRemote({
-      cwd: options.cwd,
-      branchName: options.branchName,
-      remote: trackingRemote,
-    });
-  }
+  return name;
 }
 
 /**
@@ -2906,30 +2857,6 @@ async function fetchFirstAvailableRefAtRepositoryRoot(
   );
 }
 
-async function tryFetchWorktreeTrackingRemote(options: {
-  cwd: string;
-  remoteName: string;
-  headRef: string;
-}): Promise<{ name: string; headRef: string } | undefined> {
-  const result = await runGitCommand(
-    [
-      "fetch",
-      options.remoteName,
-      `+refs/heads/${options.headRef}:refs/remotes/${options.remoteName}/${options.headRef}`,
-    ],
-    {
-      cwd: options.cwd,
-      timeout: 120_000,
-      acceptExitCodes: [0, 1, 128],
-    },
-  );
-  if (result.exitCode !== 0) {
-    return undefined;
-  }
-  await ensureRemoteFetchesBranch(options);
-  return { name: options.remoteName, headRef: options.headRef };
-}
-
 async function ensureRemoteFetchesBranch(options: {
   cwd: string;
   remoteName: string;
@@ -2950,40 +2877,6 @@ async function ensureRemoteFetchesBranch(options: {
     return;
   }
   await runGitCommand(["config", "--add", configKey, `+${exactRefspec}`], { cwd: options.cwd });
-}
-
-async function getWorktreeRemotePushUrl(
-  cwd: string,
-  remoteName: string,
-): Promise<string | undefined> {
-  try {
-    const { stdout } = await runGitCommand(["remote", "get-url", "--push", remoteName], {
-      cwd,
-    });
-    const url = stdout.trim();
-    return url.length > 0 ? url : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-async function configureWorktreeTrackingRemote(options: {
-  cwd: string;
-  branchName: string;
-  remote: {
-    name: string;
-    headRef: string;
-  };
-}): Promise<void> {
-  await runGitCommand(
-    [
-      "branch",
-      "--set-upstream-to",
-      `${options.remote.name}/${options.remote.headRef}`,
-      options.branchName,
-    ],
-    { cwd: options.cwd },
-  );
 }
 
 async function validateGitBranchName(cwd: string, branchName: string): Promise<void> {
