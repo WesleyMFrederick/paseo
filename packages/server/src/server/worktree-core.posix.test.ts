@@ -2595,6 +2595,125 @@ exit 1
       },
     );
 
+    const pushDestinationCases = (["same-repo", "cross-repo"] as const).flatMap((prKind) =>
+      [false, true].flatMap((renamed) =>
+        [false, true].flatMap((headBranchDeleted) =>
+          [false, true].flatMap((pushDefaultOrigin) =>
+            (["built-in", "managed"] as const)
+              // A cross-repository checkout always prefixes the fork owner to the branch name.
+              .filter(() => prKind === "same-repo" || !renamed)
+              .map((checkoutKind) => ({
+                prKind,
+                renamed,
+                headBranchDeleted,
+                pushDefaultOrigin,
+                checkoutKind,
+              })),
+          ),
+        ),
+      ),
+    );
+
+    test.each(pushDestinationCases)(
+      "pushes a $checkoutKind $prKind PR checkout to the fork's head branch (renamed=$renamed, head branch deleted=$headBranchDeleted, pushDefault origin=$pushDefaultOrigin)",
+      async ({ prKind, renamed, headBranchDeleted, pushDefaultOrigin, checkoutKind }) => {
+        const { tempDir, repoDir, paseoHome } = createGitRepo();
+        cleanupPaths.push(tempDir);
+        const headRef = "feat/pr";
+        const baseDir = path.join(tempDir, "base.git");
+        const forkDir = path.join(tempDir, "fork.git");
+        const heads: Record<string, string> = {};
+        for (const name of ["base", "fork"]) {
+          heads[name] = git(
+            repoDir,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@test.com",
+            "commit-tree",
+            "main^{tree}",
+            "-p",
+            "main",
+            "-m",
+            `${name} ${headRef}`,
+          );
+        }
+        execFileSync("git", ["clone", "--bare", repoDir, baseDir], { stdio: "pipe" });
+        execFileSync("git", ["clone", "--bare", repoDir, forkDir], { stdio: "pipe" });
+        // The base repository has a branch with the head's name, so a push that falls back to
+        // origin lands there.
+        git(repoDir, "push", baseDir, `${heads.base}:refs/heads/${headRef}`);
+        if (!headBranchDeleted) {
+          git(repoDir, "push", forkDir, `${heads.fork}:refs/heads/${headRef}`);
+        }
+        // A same-repository PR lives in the fork; a cross-repository PR merges into the base.
+        const prRemote = prKind === "same-repo" ? "fork" : "origin";
+        git(
+          repoDir,
+          "push",
+          prKind === "same-repo" ? forkDir : baseDir,
+          `${heads.fork}:refs/pull/7/head`,
+        );
+        git(repoDir, "remote", "add", "origin", baseDir);
+        git(repoDir, "remote", "add", "fork", forkDir);
+        if (pushDefaultOrigin) {
+          git(repoDir, "config", "remote.pushDefault", "origin");
+        }
+        if (renamed) {
+          git(repoDir, "branch", headRef, "main");
+        }
+        const github = {
+          ...createGitHubServiceStub(),
+          getPullRequestCheckoutTarget: async () => ({
+            number: 7,
+            baseRefName: "main",
+            headRefName: headRef,
+            headOwnerLogin: "dev",
+            headRepositorySshUrl: forkDir,
+            headRepositoryUrl: forkDir,
+            isCrossRepository: prKind === "cross-repo",
+            checkoutRefs: [{ remoteName: prRemote, remoteRef: "refs/pull/7/head" }],
+          }),
+        };
+        const managedPath = path.join(tempDir, "managed-pr");
+
+        const result = await createCoreWorktree(
+          { cwd: repoDir, action: "checkout", githubPrNumber: 7, paseoHome },
+          checkoutKind === "managed"
+            ? {
+                ...createCoreDeps({ github }),
+                worktreeManagers: {
+                  hasWorktreeManager: () => true,
+                  createWorktree: async (request) => {
+                    // A manager names the branch its own way when the head's name is taken.
+                    const branch = renamed ? `${request.branch}-managed` : request.branch;
+                    git(repoDir, "worktree", "add", "-b", branch, managedPath, request.headSha!);
+                    return { pluginId: "pr-manager", path: managedPath };
+                  },
+                  removeWorktree: async () => null,
+                },
+              }
+            : createCoreDeps({ github }),
+        );
+        const worktreePath = result.worktree.worktreePath;
+        git(worktreePath, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "edit");
+        const pushedSha = git(worktreePath, "rev-parse", "HEAD");
+        const dryRun = git(worktreePath, "push", "--dry-run", "--porcelain");
+        await pushCurrentBranch(worktreePath);
+
+        expect(git(worktreePath, "rev-parse", "HEAD~1")).toBe(heads.fork);
+        expect(result.worktree.branchName === headRef).toBe(!renamed && prKind === "same-repo");
+        expect(dryRun).toContain(`To ${forkDir}`);
+        expect(dryRun).toContain(`:refs/heads/${headRef}\t`);
+        expect(git(tempDir, `--git-dir=${forkDir}`, "rev-parse", `refs/heads/${headRef}`)).toBe(
+          pushedSha,
+        );
+        expect(
+          git(tempDir, `--git-dir=${baseDir}`, "for-each-ref", "--format=%(objectname)"),
+        ).not.toContain(pushedSha);
+      },
+    );
+
     test("branches off a fork pull request's head without checking it out", async () => {
       const { tempDir, repoDir, headRemoteDir, paseoHome } = createForkGitHubPrRemoteRepo();
       cleanupPaths.push(tempDir);

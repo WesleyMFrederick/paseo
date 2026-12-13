@@ -2730,7 +2730,9 @@ async function resolveWorktreeSourcePlan({
 
 /**
  * `changeRequestRemote` is the remote the change request head was fetched from. A same-repository
- * change request's head branch lives in that repository, so it is tracked and pushed there.
+ * change request's head branch lives in that repository, so it is tracked and pushed there. When
+ * tracking is unavailable, as when the head branch was deleted, or the local branch has another
+ * name, a push remote still sends the branch to the head branch on that repository.
  */
 async function resolveChangeRequestRemotePlan(
   cwd: string,
@@ -2756,7 +2758,7 @@ async function resolveChangeRequestRemotePlan(
       headRef: source.headRef,
       track: true,
     };
-  } else if (shouldTrackOriginHead && localBranchName !== source.headRef) {
+  } else if (shouldTrackOriginHead && (localBranchName !== source.headRef || !trackingRemote)) {
     const remoteUrl = await getWorktreeRemotePushUrl(cwd, changeRequestRemote);
     if (remoteUrl) {
       remotePlan.pushRemote = {

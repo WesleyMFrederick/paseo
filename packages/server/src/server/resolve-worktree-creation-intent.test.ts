@@ -316,10 +316,63 @@ describe("resolveWorktreeCreationIntent", () => {
     expect(projectPaths).toEqual(["WesleyMFrederick/paseo"]);
   });
 
-  test.each(["checkout", "branch-off"] as const)(
-    "rejects a %s of a change request in a named repository on a forge that ignores the repository",
-    async (action) => {
-      const deps = createResolverHarness({ forge: "gitlab" });
+  const forgesIgnoringNamedRepository = ["gitlab", "gitea"] as const;
+  const changeRequestActions = ["checkout", "branch-off"] as const;
+
+  test.each(
+    forgesIgnoringNamedRepository.flatMap((forge) =>
+      changeRequestActions.map((action) => ({ forge, action })),
+    ),
+  )(
+    "accepts a $forge $action of a change request in the repository the forge resolves numbers in",
+    async ({ forge, action }) => {
+      const deps = createResolverHarness({
+        forge,
+        forgeService: { getChangeRequestRepository: async () => "Team/Sub/Repo" },
+      });
+      const lookups: number[] = [];
+      deps.forgeService.getPullRequestCheckoutTarget = async ({ number }) => {
+        lookups.push(number);
+        return {
+          number,
+          baseRefName: "main",
+          headRefName: "feature",
+          headOwnerLogin: null,
+          headRepositorySshUrl: null,
+          headRepositoryUrl: null,
+          isCrossRepository: false,
+        };
+      };
+
+      await expect(
+        resolveWorktreeCreationIntent(
+          {
+            action,
+            checkoutSource: { kind: "change_request", number: 4, projectPath: "team/sub/repo" },
+          },
+          repoRoot,
+          deps,
+        ),
+      ).resolves.toMatchObject(
+        action === "checkout"
+          ? { kind: "checkout-change-request", forge, changeRequestNumber: 4, headRef: "feature" }
+          : { kind: "branch-off", startPoint: "refs/paseo/change-requests/4" },
+      );
+      expect(lookups).toEqual([4]);
+    },
+  );
+
+  test.each(
+    forgesIgnoringNamedRepository.flatMap((forge) =>
+      changeRequestActions.map((action) => ({ forge, action })),
+    ),
+  )(
+    "rejects a $forge $action of a change request in another repository than the forge resolves numbers in",
+    async ({ forge, action }) => {
+      const deps = createResolverHarness({
+        forge,
+        forgeService: { getChangeRequestRepository: async () => "team/repo" },
+      });
       const calls: string[] = [];
       deps.forgeService.getPullRequestCheckoutTarget = async () => {
         calls.push("checkoutTarget");

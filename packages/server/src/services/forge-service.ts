@@ -493,6 +493,13 @@ export interface ForgeService {
    */
   supportsNamedChangeRequestCheckout?: boolean;
   /**
+   * Repository path the adapter looks change-request numbers up in when no
+   * repository is named, as the forge CLI resolves it from the checkout.
+   * Adapters without `supportsNamedChangeRequestCheckout` implement it so a
+   * request naming this same repository is accepted.
+   */
+  getChangeRequestRepository?(options: { cwd: string }): Promise<string>;
+  /**
    * Repository path that owns the issue and change-request numbers of the
    * checkout's origin repository when that is a different repository, such as a
    * fork's parent. Null when the origin owns its numbers. Adapters whose forge

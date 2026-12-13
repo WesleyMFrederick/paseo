@@ -81,7 +81,7 @@ export class UnsupportedNamedChangeRequestCheckoutError extends Error {
   readonly forge: string;
 
   constructor(forge: string) {
-    super(`${forge} cannot check out a change request from a named repository`);
+    super(`${forge} can only check out change requests from this checkout's own repository`);
     this.name = "UnsupportedNamedChangeRequestCheckoutError";
     this.forge = forge;
   }
@@ -272,8 +272,13 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
 > {
   const { deps } = params;
   const service = deps.forgeService;
-  if (params.changeRequest.projectPath && service.supportsNamedChangeRequestCheckout !== true) {
-    throw new UnsupportedNamedChangeRequestCheckoutError(deps.forge);
+  const { projectPath } = params.changeRequest;
+  if (projectPath && service.supportsNamedChangeRequestCheckout !== true) {
+    // The adapter ignores the name, so only the repository it resolves numbers in can be named.
+    const repository = await service.getChangeRequestRepository?.({ cwd: params.repoRoot });
+    if (repository?.toLowerCase() !== projectPath.toLowerCase()) {
+      throw new UnsupportedNamedChangeRequestCheckoutError(deps.forge);
+    }
   }
   const checkoutTarget = await service.getPullRequestCheckoutTarget(changeRequestLookup(params));
   const headRef = await resolvePrHeadRef({ ...params, checkoutTarget });

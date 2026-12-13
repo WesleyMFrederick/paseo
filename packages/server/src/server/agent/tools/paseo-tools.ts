@@ -1635,7 +1635,7 @@ function createToolCatalog(
           .min(1)
           .optional()
           .describe(
-            "Repository that owns the pull request in checkout-pr mode, as owner/name (from the PR URL). Required when the source checkout has GitHub remotes for more than one repository, such as a fork and its upstream.",
+            "Repository that owns the pull request in checkout-pr mode, as owner/name (from the PR URL). Required when the source checkout has GitHub remotes for more than one repository, such as a fork and its upstream. On GitLab and Gitea it must name the checkout's own project.",
           ),
         metadata: z
           .record(z.string(), z.unknown())
