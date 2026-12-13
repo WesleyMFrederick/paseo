@@ -1,4 +1,8 @@
-import type { ForgeService, PullRequestCheckoutTarget } from "../services/forge-service.js";
+import type {
+  ForgeService,
+  GetPullRequestOptions,
+  PullRequestCheckoutTarget,
+} from "../services/forge-service.js";
 import type { WorktreeCheckoutRef, WorktreeSource } from "../utils/worktree.js";
 import type { UntrustedWorkspaceSource } from "./workspace-automation-gate.js";
 
@@ -115,7 +119,7 @@ export async function resolveWorktreeCreationIntent(
       assertCheckoutSourceMatchesResolvedForge(changeRequest, deps);
       return resolvePrCheckoutIntent({
         refName: input.refName,
-        changeRequestNumber: changeRequest.number,
+        changeRequest,
         repoRoot,
         deps,
       });
@@ -137,7 +141,7 @@ export async function resolveWorktreeCreationIntent(
     assertCheckoutSourceMatchesResolvedForge(changeRequest, deps);
     return resolvePrCheckoutIntent({
       refName: input.refName,
-      changeRequestNumber: changeRequest.number,
+      changeRequest,
       repoRoot,
       deps,
     });
@@ -168,7 +172,7 @@ export async function resolveWorktreeCreationIntent(
  */
 async function fetchChangeRequestHead(params: {
   input: ResolveWorktreeCreationIntentInput;
-  changeRequest: { number: number; forge?: string };
+  changeRequest: InputChangeRequest;
   repoRoot: string;
   deps: ResolveWorktreeCreationIntentDeps;
 }): Promise<{
@@ -180,7 +184,7 @@ async function fetchChangeRequestHead(params: {
   assertCheckoutSourceMatchesResolvedForge(changeRequest, deps);
   const checkout = await resolvePrCheckoutIntent({
     refName: input.refName,
-    changeRequestNumber: changeRequest.number,
+    changeRequest,
     repoRoot,
     deps,
   });
@@ -207,16 +211,23 @@ async function fetchChangeRequestHead(params: {
   }
 }
 
+interface InputChangeRequest {
+  number: number;
+  forge?: string;
+  /** Repository that owns the change request (`owner/name`); defaults to the checkout's. */
+  projectPath?: string;
+}
+
 interface PrCheckoutIntentParams {
   refName?: string;
-  changeRequestNumber: number;
+  changeRequest: InputChangeRequest;
   repoRoot: string;
   deps: ResolveWorktreeCreationIntentDeps;
 }
 
 function resolveInputChangeRequest(
   input: ResolveWorktreeCreationIntentInput,
-): { number: number; forge?: string; projectPath?: string } | null {
+): InputChangeRequest | null {
   if (input.checkoutSource) {
     return {
       number: input.checkoutSource.number,
@@ -251,14 +262,8 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
 > {
   const { deps } = params;
   const service = deps.forgeService;
-  const checkoutTarget = await resolvePrCheckoutTarget(params);
-  const headRef = await resolvePrHeadRef({
-    refName: params.refName,
-    changeRequestNumber: params.changeRequestNumber,
-    checkoutTarget,
-    repoRoot: params.repoRoot,
-    deps,
-  });
+  const checkoutTarget = await service.getPullRequestCheckoutTarget(changeRequestLookup(params));
+  const headRef = await resolvePrHeadRef({ ...params, checkoutTarget });
 
   const canCrossRepo =
     hasCheckoutRefs(checkoutTarget) || service.supportsCrossRepoCheckoutWithoutRefs === true;
@@ -268,8 +273,9 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
 
   const baseRefName =
     checkoutTarget.baseRefName.trim() || (await resolveDefaultBranch(params.repoRoot, deps));
+  const changeRequestNumber = params.changeRequest.number;
   const defaultRefs = service.defaultCheckoutRefs?.({
-    changeRequestNumber: params.changeRequestNumber,
+    changeRequestNumber,
     headRef,
   }) ?? [{ remoteName: "origin", remoteRef: `refs/heads/${headRef}` }];
   const localBranchName = service.buildPrLocalBranchName?.({ headRef, checkoutTarget });
@@ -280,7 +286,7 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
   return {
     kind: "checkout-change-request",
     forge: deps.forge,
-    changeRequestNumber: params.changeRequestNumber,
+    changeRequestNumber,
     headRef,
     ...crossRepository,
     baseRefName,
@@ -322,15 +328,9 @@ function hasCheckoutRefs(target: PullRequestCheckoutTarget): boolean {
   return Array.isArray(target.checkoutRefs) && target.checkoutRefs.length > 0;
 }
 
-async function resolvePrCheckoutTarget(params: {
-  changeRequestNumber: number;
-  repoRoot: string;
-  deps: ResolveWorktreeCreationIntentDeps;
-}): Promise<PullRequestCheckoutTarget> {
-  return params.deps.forgeService.getPullRequestCheckoutTarget({
-    cwd: params.repoRoot,
-    number: params.changeRequestNumber,
-  });
+function changeRequestLookup(params: PrCheckoutIntentParams): GetPullRequestOptions {
+  const { number, projectPath } = params.changeRequest;
+  return { cwd: params.repoRoot, number, ...(projectPath ? { projectPath } : {}) };
 }
 
 async function resolveDefaultBranch(
@@ -344,13 +344,9 @@ async function resolveDefaultBranch(
   return baseBranch;
 }
 
-async function resolvePrHeadRef(params: {
-  refName?: string;
-  changeRequestNumber: number;
-  checkoutTarget: PullRequestCheckoutTarget;
-  repoRoot: string;
-  deps: ResolveWorktreeCreationIntentDeps;
-}): Promise<string> {
+async function resolvePrHeadRef(
+  params: PrCheckoutIntentParams & { checkoutTarget: PullRequestCheckoutTarget },
+): Promise<string> {
   const trimmedRefName = params.refName?.trim();
   if (trimmedRefName) {
     return trimmedRefName;
@@ -359,8 +355,5 @@ async function resolvePrHeadRef(params: {
   if (checkoutTargetHeadRef) {
     return checkoutTargetHeadRef;
   }
-  return params.deps.forgeService.getPullRequestHeadRef({
-    cwd: params.repoRoot,
-    number: params.changeRequestNumber,
-  });
+  return params.deps.forgeService.getPullRequestHeadRef(changeRequestLookup(params));
 }

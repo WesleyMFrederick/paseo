@@ -2737,10 +2737,13 @@ async function resolveChangeRequestRemotePlan(
   const changeRequestNumber =
     source.kind === "checkout-github-pr" ? source.githubPrNumber : source.changeRequestNumber;
   const shouldTrackOriginHead = source.trackOriginHead === true;
+  // A same-repository change request's head branch lives in the repository that owns it. The
+  // forge lists that repository's remote first (a fork remote in a fork clone, origin otherwise).
+  const changeRequestRemote = source.checkoutRefs?.[0]?.remoteName ?? "origin";
   const trackingRemote = shouldTrackOriginHead
     ? await tryFetchWorktreeTrackingRemote({
         cwd,
-        remoteName: "origin",
+        remoteName: changeRequestRemote,
         headRef: source.headRef,
       })
     : undefined;
@@ -2753,11 +2756,11 @@ async function resolveChangeRequestRemotePlan(
       track: true,
     };
   } else if (shouldTrackOriginHead && localBranchName !== source.headRef) {
-    const originUrl = await getWorktreeRemotePushUrl(cwd, "origin");
-    if (originUrl) {
+    const remoteUrl = await getWorktreeRemotePushUrl(cwd, changeRequestRemote);
+    if (remoteUrl) {
       remotePlan.pushRemote = {
         name: `paseo-pr-${changeRequestNumber}`,
-        url: originUrl,
+        url: remoteUrl,
         headRef: source.headRef,
         track: false,
       };

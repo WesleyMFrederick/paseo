@@ -231,6 +231,89 @@ describe("resolveWorktreeCreationIntent", () => {
     expect(deps.headRefLookups).toEqual([]);
   });
 
+  test("looks a change request up in the repository named by the checkout source", async () => {
+    const deps = createResolverHarness();
+    const lookups: Array<{ method: string; number: number; projectPath?: string }> = [];
+    deps.forgeService.getPullRequestCheckoutTarget = async ({ number, projectPath }) => {
+      lookups.push({ method: "checkoutTarget", number, projectPath });
+      return {
+        number,
+        baseRefName: "main",
+        headRefName: "",
+        checkoutRefs: [{ remoteName: "fork", remoteRef: `refs/pull/${number}/head` }],
+        headOwnerLogin: "WesleyMFrederick",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: false,
+      };
+    };
+    deps.forgeService.getPullRequestHeadRef = async ({ number, projectPath }) => {
+      lookups.push({ method: "headRef", number, projectPath });
+      return "feat/fork-pr";
+    };
+
+    await expect(
+      resolveWorktreeCreationIntent(
+        {
+          action: "checkout",
+          checkoutSource: {
+            kind: "change_request",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+        },
+        repoRoot,
+        deps,
+      ),
+    ).resolves.toEqual({
+      kind: "checkout-change-request",
+      forge: "github",
+      changeRequestNumber: 4,
+      headRef: "feat/fork-pr",
+      baseRefName: "main",
+      checkoutRefs: [{ remoteName: "fork", remoteRef: "refs/pull/4/head" }],
+      trackOriginHead: true,
+    });
+    expect(lookups).toEqual([
+      { method: "checkoutTarget", number: 4, projectPath: "WesleyMFrederick/paseo" },
+      { method: "headRef", number: 4, projectPath: "WesleyMFrederick/paseo" },
+    ]);
+  });
+
+  test("branches off a change request looked up in the repository named by the checkout source", async () => {
+    const deps = createResolverHarness();
+    const projectPaths: Array<string | undefined> = [];
+    deps.forgeService.getPullRequestCheckoutTarget = async ({ number, projectPath }) => {
+      projectPaths.push(projectPath);
+      return {
+        number,
+        baseRefName: "main",
+        headRefName: "feat/fork-pr",
+        checkoutRefs: [{ remoteName: "fork", remoteRef: `refs/pull/${number}/head` }],
+        headOwnerLogin: "WesleyMFrederick",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: false,
+      };
+    };
+
+    await resolveWorktreeCreationIntent(
+      {
+        action: "branch-off",
+        branchName: "stacked",
+        checkoutSource: {
+          kind: "change_request",
+          number: 4,
+          projectPath: "WesleyMFrederick/paseo",
+        },
+      },
+      repoRoot,
+      deps,
+    );
+
+    expect(projectPaths).toEqual(["WesleyMFrederick/paseo"]);
+  });
+
   test("prefixes the pr number when the fork was deleted", async () => {
     const deps = createResolverHarness();
     deps.forgeService.getPullRequestCheckoutTarget = async () => ({

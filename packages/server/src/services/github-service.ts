@@ -1075,6 +1075,20 @@ export class GitHubEnterpriseHostProbeError extends Error {
   }
 }
 
+export class ChangeRequestRepositoryRemoteMissingError extends Error {
+  readonly projectPath: string;
+  readonly cwd: string;
+
+  constructor(params: { projectPath: string; cwd: string }) {
+    super(
+      `No git remote in ${params.cwd} points at ${params.projectPath}. Add one (git remote add <name> <url>) and retry.`,
+    );
+    this.name = "ChangeRequestRepositoryRemoteMissingError";
+    this.projectPath = params.projectPath;
+    this.cwd = params.cwd;
+  }
+}
+
 interface CreateGitHubServiceOptions {
   ttlMs?: number;
   runner?: GitHubCommandRunner;
@@ -2370,7 +2384,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
       return cached({
         cwd: input.cwd,
         method: "getPullRequest",
-        args: { number: input.number },
+        args: { number: input.number, projectPath: input.projectPath },
         readOptions: input,
         load: async () => {
           const item = await runGhJson(
@@ -2378,6 +2392,7 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
               "pr",
               "view",
               String(input.number),
+              ...(input.projectPath ? ["--repo", input.projectPath] : []),
               "--json",
               "number,title,url,state,body,labels,baseRefName,headRefName,updatedAt",
             ],
@@ -2409,15 +2424,12 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
       return cached({
         cwd: input.cwd,
         method: "getPullRequestCheckoutTarget",
-        args: { number: input.number },
+        args: { number: input.number, projectPath: input.projectPath },
         readOptions: input,
         load: async () => {
-          const repo = await getGitHubRepoView({ cwd: input.cwd, run });
-          const owner = repo?.owner?.login;
-          const name = repo?.name;
-          if (!owner || !name) {
-            throw new Error("Unable to resolve GitHub repository for pull request checkout");
-          }
+          const { owner, name, remoteNames } = input.projectPath
+            ? await resolveNamedPullRequestRepository(input.cwd, input.projectPath)
+            : await resolveCheckoutPullRequestRepository(input.cwd, run);
 
           const parsed = await runGhJson(
             [
@@ -2436,7 +2448,6 @@ export function createGitHubService(options: CreateGitHubServiceOptions = {}): G
             PullRequestCheckoutTargetSchema,
             "{}",
           );
-          const remoteNames = await listRemotesForRepository(input.cwd, `${owner}/${name}`);
           return toPullRequestCheckoutTarget(parsed, remoteNames);
         },
       });
@@ -3603,7 +3614,15 @@ async function resolveOriginRepositoryPath(cwd: string): Promise<string | null> 
   return location ? (parseGitHubRemoteIdentity(location.path)?.repo ?? null) : null;
 }
 
-async function listRemotesForRepository(cwd: string, repo: string): Promise<string[]> {
+export interface RemoteRepository {
+  remoteName: string;
+  host: string;
+  /** `owner/name` */
+  repo: string;
+}
+
+/** Remotes in `cwd` whose URL names an `owner/name` repository, in git config order. */
+export async function listRemoteRepositories(cwd: string): Promise<RemoteRepository[]> {
   let stdout: string;
   try {
     ({ stdout } = await runGitCommand(["config", "--get-regexp", "^remote\\..+\\.url$"], {
@@ -3615,18 +3634,69 @@ async function listRemotesForRepository(cwd: string, repo: string): Promise<stri
   } catch {
     return [];
   }
-  const wanted = repo.toLowerCase();
-  const remoteNames: string[] = [];
+  const remotes: RemoteRepository[] = [];
   for (const line of stdout.split("\n")) {
     const [key, url] = line.trim().split(/\s+/u);
     if (!key || !url) continue;
     const location = parseGitRemoteLocation(url);
-    const remoteRepo = location ? parseGitHubRemoteIdentity(location.path)?.repo : undefined;
-    if (remoteRepo?.toLowerCase() === wanted) {
-      remoteNames.push(key.slice("remote.".length, -".url".length));
+    const repo = location ? parseGitHubRemoteIdentity(location.path)?.repo : undefined;
+    if (location && repo) {
+      remotes.push({
+        remoteName: key.slice("remote.".length, -".url".length),
+        host: location.host,
+        repo,
+      });
     }
   }
-  return remoteNames;
+  return remotes;
+}
+
+async function listRemotesForRepository(cwd: string, repo: string): Promise<string[]> {
+  const wanted = repo.toLowerCase();
+  return (await listRemoteRepositories(cwd))
+    .filter((remote) => remote.repo.toLowerCase() === wanted)
+    .map((remote) => remote.remoteName);
+}
+
+interface PullRequestRepository {
+  owner: string;
+  name: string;
+  /** Remotes that point at the repository; empty when none does. */
+  remoteNames: string[];
+}
+
+/** The repository `gh` picks for the checkout. */
+async function resolveCheckoutPullRequestRepository(
+  cwd: string,
+  run: GitHubRepoViewOptions["run"],
+): Promise<PullRequestRepository> {
+  const repo = await getGitHubRepoView({ cwd, run });
+  const owner = repo?.owner?.login;
+  const name = repo?.name;
+  if (!owner || !name) {
+    throw new Error("Unable to resolve GitHub repository for pull request checkout");
+  }
+  return { owner, name, remoteNames: await listRemotesForRepository(cwd, `${owner}/${name}`) };
+}
+
+/**
+ * The repository the caller named. A fork and its upstream number pull requests independently, so
+ * the pull request is fetched only from a remote that points at the named repository; falling back
+ * to origin would check out the other repository's pull request with the same number.
+ */
+async function resolveNamedPullRequestRepository(
+  cwd: string,
+  projectPath: string,
+): Promise<PullRequestRepository> {
+  const identity = parseGitHubRemoteIdentity(projectPath);
+  if (!identity) {
+    throw new Error(`Repository must be owner/name, got ${projectPath}`);
+  }
+  const remoteNames = await listRemotesForRepository(cwd, identity.repo);
+  if (remoteNames.length === 0) {
+    throw new ChangeRequestRepositoryRemoteMissingError({ projectPath, cwd });
+  }
+  return { owner: identity.owner, name: identity.name, remoteNames };
 }
 
 interface GitHubRepoViewOptions {

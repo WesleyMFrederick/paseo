@@ -2258,6 +2258,104 @@ exit 1
       expect(git(result.worktree.worktreePath, "rev-parse", "HEAD")).toBe(pullRequestHeads.base);
     });
 
+    test("checks out the fork's pull request when the checkout source names the fork", async () => {
+      const { tempDir, repoDir, paseoHome } = createGitRepo();
+      cleanupPaths.push(tempDir);
+      // A fork clone: origin is the base repository, fork is the user's fork, and both have a
+      // pull request #4 with different heads. The base repository also has a branch with the
+      // fork pull request's head name, so tracking it would point at the wrong commits.
+      const pullRequestHeads: Record<string, string> = {};
+      for (const name of ["base", "fork"]) {
+        const bareDir = path.join(tempDir, `${name}.git`);
+        execFileSync("git", ["clone", "--bare", repoDir, bareDir], { stdio: "pipe" });
+        pullRequestHeads[name] = execFileSync("git", [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@test.com",
+          `--git-dir=${bareDir}`,
+          "commit-tree",
+          "main^{tree}",
+          "-p",
+          "main",
+          "-m",
+          `${name} pull request 4`,
+        ])
+          .toString()
+          .trim();
+        for (const ref of ["refs/pull/4/head", "refs/heads/feat/fork-pr"]) {
+          execFileSync("git", [`--git-dir=${bareDir}`, "update-ref", ref, pullRequestHeads[name]]);
+        }
+      }
+      const remotes = [
+        { name: "origin", url: "https://github.com/getpaseo/paseo.git", dir: "base.git" },
+        { name: "fork", url: "git@github.com:WesleyMFrederick/paseo.git", dir: "fork.git" },
+      ];
+      for (const remote of remotes) {
+        execFileSync("git", ["remote", "add", remote.name, remote.url], { cwd: repoDir });
+        execFileSync(
+          "git",
+          ["config", `url.${path.join(tempDir, remote.dir)}.insteadOf`, remote.url],
+          { cwd: repoDir },
+        );
+      }
+      const checkoutTargetReply = (owner: string, headRefName: string) =>
+        JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                number: 4,
+                baseRefName: "main",
+                headRefName,
+                isCrossRepository: false,
+                headRepositoryOwner: { login: owner },
+                headRepository: {
+                  sshUrl: `git@github.com:${owner}/paseo.git`,
+                  url: `https://github.com/${owner}/paseo`,
+                },
+              },
+            },
+          },
+        });
+      const github = createGitHubService({
+        runner: async (args) => {
+          if (args[0] === "repo") {
+            return {
+              stdout: JSON.stringify({ owner: { login: "getpaseo" }, name: "paseo", parent: null }),
+              stderr: "",
+            };
+          }
+          if (args.includes("owner=WesleyMFrederick")) {
+            return { stdout: checkoutTargetReply("WesleyMFrederick", "feat/fork-pr"), stderr: "" };
+          }
+          if (args.includes("owner=getpaseo")) {
+            return { stdout: checkoutTargetReply("getpaseo", "test/upstream-pr"), stderr: "" };
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+        resolveGhPath: async () => "/usr/bin/gh",
+      });
+
+      const result = await createCoreWorktree(
+        {
+          cwd: repoDir,
+          action: "checkout",
+          checkoutSource: {
+            kind: "change_request",
+            forge: "github",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+          paseoHome,
+        },
+        createCoreDeps({ github }),
+      );
+
+      expect(result.worktree.branchName).toBe("feat/fork-pr");
+      expect(git(result.worktree.worktreePath, "rev-parse", "HEAD")).toBe(pullRequestHeads.fork);
+      expect(getBranchUpstream(result.worktree.worktreePath)).toBe("fork/feat/fork-pr");
+    });
+
     test("branches off a fork pull request's head without checking it out", async () => {
       const { tempDir, repoDir, headRemoteDir, paseoHome } = createForkGitHubPrRemoteRepo();
       cleanupPaths.push(tempDir);

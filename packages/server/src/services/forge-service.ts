@@ -254,6 +254,8 @@ export type ListIssuesOptions = {
 export type GetPullRequestOptions = {
   cwd: string;
   number: number;
+  /** Repository that owns the change request (`owner/name`); defaults to the checkout's repository. */
+  projectPath?: string;
 } & ForgeReadOptions;
 
 export type GetPullRequestTimelineOptions = {
