@@ -311,6 +311,7 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
     checkoutRefs: checkoutTarget.checkoutRefs ?? defaultRefs,
     ...(localBranchName && localBranchName !== headRef ? { localBranchName } : {}),
     ...(trackOriginHead ? { trackOriginHead } : {}),
+    ...(projectPath ? { namedRepository: projectPath } : {}),
   };
 }
 

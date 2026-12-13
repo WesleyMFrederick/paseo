@@ -151,7 +151,7 @@ export interface PaseoToolHostDependencies {
   github?: ForgeService;
   workspaceGitService?: Pick<
     WorkspaceGitService,
-    "getSnapshot" | "listWorktrees" | "resolveRepoRoot" | "invalidateWorktrees"
+    "getSnapshot" | "listWorktrees" | "resolveRepoRoot" | "invalidateWorktrees" | "resolveForge"
   >;
   findWorkspaceIdForCwd?: ArchiveDependencies["findWorkspaceIdForCwd"];
   worktreeManagers?: ArchiveDependencies["worktreeManagers"];
@@ -308,13 +308,21 @@ export class AmbiguousPullRequestRepositoryError extends PaseoToolInputError {
  * A fork and its upstream number pull requests independently, so a bare number is ambiguous when
  * the checkout has remotes for more than one repository on the GitHub host `gh` queries. The
  * remotes come from the same service the checkout fetches through, so both agree on the host,
- * Enterprise included, and on SSH aliases.
+ * Enterprise included, and on SSH aliases. Other forges resolve numbers in one repository, so the
+ * forge is resolved first and only GitHub checkouts are checked.
  */
 async function assertPullRequestRepositoryUnambiguous(
-  github: ForgeService | undefined,
+  options: Pick<PaseoToolHostDependencies, "github" | "workspaceGitService">,
   cwd: string,
   prNumber: number,
+  forge: string | undefined,
 ): Promise<void> {
+  const effectiveForge =
+    forge ?? (await options.workspaceGitService?.resolveForge(cwd))?.forge ?? "github";
+  if (effectiveForge !== "github") {
+    return;
+  }
+  const github = options.github;
   if (!github?.listCheckoutRemoteRepositories) {
     throw new Error("GitHub service is not configured for pull request checkout");
   }
@@ -1715,13 +1723,8 @@ function createToolCatalog(
           forge,
           repository,
         });
-        if (
-          mode === "checkout-pr" &&
-          prNumber !== undefined &&
-          !repository &&
-          (!forge || forge === "github")
-        ) {
-          await assertPullRequestRepositoryUnambiguous(options.github, cwd, prNumber);
+        if (mode === "checkout-pr" && prNumber !== undefined && !repository) {
+          await assertPullRequestRepositoryUnambiguous(options, cwd, prNumber, forge);
         }
         const result = await createPaseoWorktreeCommand(
           {

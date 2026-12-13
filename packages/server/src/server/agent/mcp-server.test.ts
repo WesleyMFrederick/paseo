@@ -25,7 +25,7 @@ import { z } from "zod";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createAgentMcpServer as createAgentMcpServerWithDependencies } from "./mcp-server.js";
 import { AmbiguousPullRequestRepositoryError } from "./tools/paseo-tools.js";
-import { createGitHubService } from "../../services/github-service.js";
+import { createGitHubService, GitHubAuthenticationError } from "../../services/github-service.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { ensureAgentLoaded } from "./agent-loading.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
@@ -2537,7 +2537,10 @@ describe("create_agent MCP tool", () => {
   });
 
   /** `repoHost` is the GitHub host `gh` uses for the checkout; null means github.com. */
-  async function createWorkspaceToolWithRecordedWorktrees(repoHost: string | null = null) {
+  async function createWorkspaceToolWithRecordedWorktrees(
+    repoHost: string | null = null,
+    serverOptions: Partial<Parameters<typeof createAgentMcpServer>[0]> = {},
+  ) {
     const { agentManager, agentStorage } = createTestDeps();
     const createPaseoWorktree = vi.fn(async (input: CreatePaseoWorktreeInput) => ({
       worktree: { branchName: "pr-4", worktreePath: "/tmp/worktrees/selected" },
@@ -2561,6 +2564,7 @@ describe("create_agent MCP tool", () => {
       createPaseoWorktree,
       github: createGitHubService({ resolveRepoHost: async () => repoHost }),
       logger,
+      ...serverOptions,
     });
     return { tool: registeredTool(server, "create_workspace"), createPaseoWorktree };
   }
@@ -2689,6 +2693,55 @@ describe("create_agent MCP tool", () => {
       );
     } finally {
       await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reaches the GitLab checkout for a bare number when the forge is omitted and gh is not authenticated", async () => {
+    const authError = () =>
+      new GitHubAuthenticationError({ stderr: "To authenticate, run: gh auth login" });
+    const tempDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-gitlab-origin-")));
+    const repoDir = join(tempDir, "repo");
+    const workspaceGitService = new WorkspaceGitServiceImpl({
+      logger: createTestLogger(),
+      paseoHome: join(tempDir, ".paseo"),
+      deps: { github: createGitHubServiceStub() },
+    });
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees(null, {
+      github: createGitHubService({
+        runner: async () => {
+          throw authError();
+        },
+        resolveGhPath: async () => "/usr/bin/gh",
+        resolveRepoHost: async () => {
+          throw authError();
+        },
+      }),
+      workspaceGitService,
+    });
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://gitlab.com/getpaseo/paseo.git"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+
+      await invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: repoDir,
+        mode: "checkout-pr",
+        prNumber: 4,
+      });
+
+      expect(createPaseoWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "checkout",
+          checkoutSource: { kind: "change_request", number: 4 },
+        }),
+      );
+    } finally {
+      await workspaceGitService.dispose();
+      await rm(tempDir, { recursive: true, force: true });
     }
   });
 

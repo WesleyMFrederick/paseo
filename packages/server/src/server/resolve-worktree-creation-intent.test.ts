@@ -275,6 +275,7 @@ describe("resolveWorktreeCreationIntent", () => {
       baseRefName: "main",
       checkoutRefs: [{ remoteName: "fork", remoteRef: "refs/pull/4/head" }],
       trackOriginHead: true,
+      namedRepository: "WesleyMFrederick/paseo",
     });
     expect(lookups).toEqual([
       { method: "checkoutTarget", number: 4, projectPath: "WesleyMFrederick/paseo" },
