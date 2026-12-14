@@ -3,7 +3,11 @@ import type { DaemonPermission } from "./index.js";
 
 type InboundOperation = SessionInboundMessage["type"];
 type OutboundOperation = SessionOutboundMessage["type"];
-export type PermissionRequirement = DaemonPermission | readonly DaemonPermission[] | null;
+export type PermissionRequirement =
+  | DaemonPermission
+  | readonly DaemonPermission[]
+  | { readonly all: readonly DaemonPermission[] }
+  | null;
 
 const INBOUND_PERMISSION = {
   "hosts.list.request": "daemon.read",
@@ -27,6 +31,7 @@ const INBOUND_PERMISSION = {
   "agent.background_work.list.request": "workspace.read",
   "agent.background_work.stop.request": ["workspace.write", "hub.execute"],
   "agent.queue.sync.request": "workspace.read",
+  "agent.archive.sync.request": "workspace.read",
   "agent.queue.withdraw.request": ["workspace.write", "hub.execute"],
   "agent.queue.promote.request": ["workspace.write", "hub.execute"],
   "agent.provider_subagents.timeline.get.request": "workspace.read",
@@ -87,6 +92,7 @@ const INBOUND_PERMISSION = {
   "creation.subscribe.request": "workspace.read",
   create_paseo_worktree_request: "workspace.manage",
   create_terminal_request: "workspace.write",
+  "daemon.auth.password.set.request": { all: ["daemon.manage", "access.manage"] },
   "daemon.clients.list.request": "access.manage",
   "daemon.config.reload.request": "daemon.manage",
   "daemon.get_pairing_offer.request": "access.manage",
@@ -105,6 +111,7 @@ const INBOUND_PERMISSION = {
   fetch_agent_timeline_request: ["workspace.read", "hub.execute"],
   fetch_agents_request: ["workspace.read", "hub.execute"],
   fetch_recent_provider_sessions_request: "workspace.read",
+  fetch_workspace_request: ["workspace.read", "hub.execute"],
   fetch_workspaces_request: ["workspace.read", "hub.execute"],
   "file.upload.request": "workspace.write",
   file_download_token_request: "workspace.read",
@@ -157,6 +164,7 @@ const INBOUND_PERMISSION = {
   "plugin.logs.get.request": "daemon.manage",
   "plugin.reload.request": "daemon.manage",
   "plugin.remove.request": "daemon.manage",
+  "plugin.set_required.request": "daemon.manage",
   "plugin.rpc.invoke.request": "daemon.manage",
   "plugin.rpc.subscribe.request": "daemon.manage",
   "plugin.source.install.request": "daemon.manage",
@@ -245,6 +253,8 @@ const INBOUND_PERMISSION = {
   "workspace.pin.set.request": "workspace.manage",
   "workspace.base_branch.set.request": "workspace.write",
   "workspace.recovery.inspect.request": ["workspace.read", "hub.execute"],
+  "workspace.archive.list.request": ["workspace.read", "hub.execute"],
+  "workspace.archive.sync.request": ["workspace.read", "hub.execute"],
   "workspace.recovery.restore.request": ["workspace.manage", "hub.execute"],
   "workspace.archive.undo.request": ["workspace.manage", "hub.execute"],
   "workspace.script.list.request": "workspace.read",
@@ -293,6 +303,8 @@ const OUTBOUND_PERMISSION = {
   "agent.queue.withdraw.response": ["workspace.write", "hub.execute"],
   "agent.queue.promote.response": ["workspace.write", "hub.execute"],
   "agent.queue.update": "workspace.read",
+  "agent.archive.sync.response": "workspace.read",
+  "agent.archive.update": "workspace.read",
   "agent.rewind.response": "workspace.write",
   "agent.skills.get_status.response": "daemon.read",
   "agent.skills.import_legacy_selection.response": "daemon.manage",
@@ -357,6 +369,7 @@ const OUTBOUND_PERMISSION = {
   close_items_response: "workspace.manage",
   create_paseo_worktree_response: "workspace.manage",
   create_terminal_response: "workspace.write",
+  "daemon.auth.password.set.response": { all: ["daemon.manage", "access.manage"] },
   "daemon.clients.list.response": "access.manage",
   "daemon.clients.changed": "access.manage",
   "daemon.config.reload.response": "daemon.manage",
@@ -377,6 +390,7 @@ const OUTBOUND_PERMISSION = {
   fetch_agent_timeline_response: ["workspace.read", "hub.execute"],
   fetch_agents_response: ["workspace.read", "hub.execute"],
   fetch_recent_provider_sessions_response: "workspace.read",
+  fetch_workspace_response: ["workspace.read", "hub.execute"],
   fetch_workspaces_response: ["workspace.read", "hub.execute"],
   "file.upload.response": "workspace.write",
   file_download_token_response: "workspace.read",
@@ -430,6 +444,7 @@ const OUTBOUND_PERMISSION = {
   "plugin.logs.get.response": "daemon.manage",
   "plugin.reload.response": "daemon.manage",
   "plugin.remove.response": "daemon.manage",
+  "plugin.set_required.response": "daemon.manage",
   "plugin.notification": "workspace.read",
   "plugin.rpc.invoke.response": "daemon.manage",
   "plugin.rpc.subscribe.response": "daemon.manage",
@@ -523,6 +538,9 @@ const OUTBOUND_PERMISSION = {
   "workspace.pin.set.response": "workspace.manage",
   "workspace.base_branch.set.response": "workspace.write",
   "workspace.recovery.inspect.response": ["workspace.read", "hub.execute"],
+  "workspace.archive.list.response": ["workspace.read", "hub.execute"],
+  "workspace.archive.sync.response": ["workspace.read", "hub.execute"],
+  "workspace.archive.update": ["workspace.read", "hub.execute"],
   "workspace.recovery.restore.response": ["workspace.manage", "hub.execute"],
   "workspace.archive.undo.response": ["workspace.manage", "hub.execute"],
   "workspace.script.list.response": "workspace.read",

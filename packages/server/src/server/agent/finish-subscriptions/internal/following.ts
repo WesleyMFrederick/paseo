@@ -32,6 +32,8 @@ interface Options {
   limitMs: number;
   /** Work that will start the child's next turn by itself, read when a turn ends. */
   pendingWork(): readonly PendingWork[];
+  /** Whether the child currently has an in-flight turn (including starting turns). */
+  isTurnRunning?: () => boolean;
   /** Fallback when an outcome did not carry its own stream-captured report snapshot. */
   reportedToCaller?: () => boolean;
   /**
@@ -111,7 +113,7 @@ export function createFollowing(options: Options) {
      * own ended without reporting back. Only a followed child is decided again.
      */
     recheck() {
-      if (!since) return;
+      if (!since || options.isTurnRunning?.()) return;
       stale = true;
       wake?.();
     },
@@ -132,10 +134,17 @@ export function createFollowing(options: Options) {
       const pendingWork = options.pendingWork();
       if (!pendingWork.length)
         return reported ? { done: true } : { notice: { reason, result: outcome }, done: true };
+      const wasFollowing = Boolean(since);
       if (!since) await follow();
-      // Work that changed, a turn that already reported via send_agent_prompt, or a turn only
-      // finish notices started needs no notice.
-      if (outcome.workChanged || reported || startedByNotices) return KEEP_WATCHING;
+      // Do not send an interim notice for changed work, a turn that already reported,
+      // or an automatic turn that would cause finish notices to bounce between agents.
+      if (
+        outcome.workChanged ||
+        reported ||
+        startedByNotices ||
+        (wasFollowing && outcome.notificationOnly)
+      )
+        return KEEP_WATCHING;
       return { notice: { reason, result: outcome, pendingWork }, done: false };
     },
   };

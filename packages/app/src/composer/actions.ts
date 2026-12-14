@@ -1,7 +1,8 @@
 import type { SelectedFile } from "@/attachments/selected-file";
-import { prepareImageAttachmentsForSend } from "@/attachments/service";
+import { prepareImageAttachmentsForSend, withRetainedAttachments } from "@/attachments/service";
 import { FILE_UPLOAD_MAX_BYTES } from "@/attachments/upload-limit";
 import type { AgentProvider, ProviderOptions } from "@getpaseo/protocol/agent-types";
+import { isLeadingSlashCommand } from "@getpaseo/protocol/timeline-turn";
 import { optimisticEnqueueAgentMessage } from "@/agent-queue";
 import type { SyncClient } from "@/sync";
 import type {
@@ -189,12 +190,11 @@ export interface CancelComposerAgentInput {
   client: ComposerCancelClient | null;
   agentId: string;
   isAgentRunning: boolean;
-  isCancellingAgent: boolean;
   isConnected: boolean;
 }
 
 export function cancelComposerAgent(input: CancelComposerAgentInput): Promise<void> | null {
-  if (!input.isAgentRunning || input.isCancellingAgent) return null;
+  if (!input.isAgentRunning) return null;
   if (!input.isConnected || !input.client) return null;
   try {
     return Promise.resolve(input.client.cancelAgent(input.agentId));
@@ -213,10 +213,12 @@ export interface DispatchComposerAgentMessageInput {
   submission: MessageSubmissionWriter;
   activeTurnBehavior?: ActiveTurnBehavior;
   activeTurnId?: string;
+  supportsActiveTurnSteering?: boolean;
   currentProvider?: AgentProvider | null;
   currentModel?: string | null;
   stagedProviderSwitch?: StagedProviderSwitch | null;
   onProviderSwitchCommitted?: (agent: AgentSnapshotPayload | undefined) => void | Promise<void>;
+  onProviderSwitchQueued?: () => void;
 }
 
 function buildPendingProviderSwitch(
@@ -242,6 +244,31 @@ function buildPendingProviderSwitch(
   });
 }
 
+function isQueuedDeliveryResult(result: unknown): boolean {
+  return (
+    typeof result === "object" &&
+    result !== null &&
+    "deliveryStatus" in result &&
+    result.deliveryStatus === "queued"
+  );
+}
+
+export function resolveOptimisticSteerTurnId(input: {
+  activeTurnBehavior?: ActiveTurnBehavior;
+  activeTurnId?: string;
+  stagedProviderSwitch?: StagedProviderSwitch | null;
+  supportsActiveTurnSteering?: boolean;
+  text: string;
+}): string | undefined {
+  if (input.activeTurnBehavior !== "steer") return undefined;
+  if (!input.activeTurnId) return undefined;
+  if (input.stagedProviderSwitch) return undefined;
+  // COMPAT(supportsActiveTurnSteering): added in v0.21.1, remove after 2027-06-12 once daemon floor >= v0.21.1.
+  if (input.supportsActiveTurnSteering === false) return undefined;
+  if (isLeadingSlashCommand(input.text)) return undefined;
+  return input.activeTurnId;
+}
+
 export async function dispatchComposerAgentMessage(
   input: DispatchComposerAgentMessageInput,
 ): Promise<void> {
@@ -251,15 +278,20 @@ export async function dispatchComposerAgentMessage(
   const clientMessageId = generateMessageId();
   const timestamp = new Date();
   const sent = separateUploadedImages(wirePayload.attachments);
+  const optimisticTurnId = resolveOptimisticSteerTurnId({
+    activeTurnBehavior: input.activeTurnBehavior,
+    activeTurnId: input.activeTurnId,
+    stagedProviderSwitch: input.stagedProviderSwitch,
+    supportsActiveTurnSteering: input.supportsActiveTurnSteering,
+    text: input.text,
+  });
   const userMessage = createUserMessage({
     clientMessageId,
     text: input.text,
     timestamp,
     images: [...wirePayload.images, ...sent.images],
     attachments: sent.attachments,
-    ...(input.activeTurnBehavior === "steer" && input.activeTurnId && !input.stagedProviderSwitch
-      ? { turnId: input.activeTurnId }
-      : {}),
+    ...(optimisticTurnId ? { turnId: optimisticTurnId } : {}),
   });
   const pendingProviderSwitch = buildPendingProviderSwitch(input, clientMessageId, timestamp);
   input.submission.begin(
@@ -281,16 +313,25 @@ export async function dispatchComposerAgentMessage(
         ...(imagePayload.images ? { images: imagePayload.images } : {}),
         attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
       });
+      if (isQueuedDeliveryResult(result)) {
+        input.submission.reject(input.agentId, clientMessageId);
+        input.onProviderSwitchQueued?.();
+        return;
+      }
       input.submission.accept(input.agentId, clientMessageId);
       await input.onProviderSwitchCommitted?.(result.agent);
       return;
     }
-    await input.client.sendAgentMessage(input.agentId, input.text, {
+    const result = await input.client.sendAgentMessage(input.agentId, input.text, {
       messageId: clientMessageId,
       ...(input.activeTurnBehavior ? { activeTurnBehavior: input.activeTurnBehavior } : {}),
       ...(imagePayload.images ? { images: imagePayload.images } : {}),
       attachments: [...wirePayload.attachments, ...(imagePayload.attachments ?? [])],
     });
+    if (isQueuedDeliveryResult(result)) {
+      input.submission.reject(input.agentId, clientMessageId);
+      return;
+    }
     input.submission.accept(input.agentId, clientMessageId);
   } catch (error) {
     input.submission.reject(input.agentId, clientMessageId);
@@ -305,8 +346,10 @@ async function prepareImagePayload(
   input: Pick<DispatchComposerAgentMessageInput, "client" | "uploadImages">,
   images: AttachmentMetadata[],
 ) {
-  if (input.uploadImages) return { attachments: await input.uploadImages(images) };
-  return await prepareImageAttachmentsForSend({ client: input.client, images });
+  return await withRetainedAttachments(images, async () => {
+    if (input.uploadImages) return { attachments: await input.uploadImages(images) };
+    return await prepareImageAttachmentsForSend({ client: input.client, images });
+  });
 }
 
 /** Images the host already holds render as images, the way its timeline echo does. */
@@ -383,7 +426,11 @@ function buildOptimisticQueueItem(input: {
 export async function enqueueComposerAgentMessage(
   input: Omit<
     DispatchComposerAgentMessageInput,
-    "submission" | "activeTurnBehavior" | "activeTurnId" | "onProviderSwitchCommitted"
+    | "submission"
+    | "activeTurnBehavior"
+    | "activeTurnId"
+    | "supportsActiveTurnSteering"
+    | "onProviderSwitchCommitted"
   > & { onProviderSwitchQueued?: () => void },
 ): Promise<void> {
   const text = input.text.trim();
