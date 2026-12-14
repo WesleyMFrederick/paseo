@@ -646,26 +646,27 @@ test("fills collapsed history before revealing a fresh chat", async ({ page }) =
   try {
     const history = await holdOlderHistoryPages(page, agent);
     await openAgentRoute(page, agent);
-    await history.expectRequestedPages(1);
-    await expectInitialFillIsConcealed(page);
-    history.releasePage(1);
-    await history.expectRequestedPages(2);
-    await expectInitialFillIsConcealed(page);
-    history.releasePage(2);
+    // The 120-command turn arrives in parts: the tail and pages 1 and 2 carry it, and the
+    // collapsed chat still needs the older long turn and the short turns to fill the viewport.
+    for (const pageNumber of [1, 2, 3, 4]) {
+      await history.expectRequestedPages(pageNumber);
+      await expectInitialFillIsConcealed(page);
+      history.releasePage(pageNumber);
+    }
     await expectFilledChatAtBottom(page);
     await page.setViewportSize({ width: 1280, height: 8000 });
-    await history.expectRequestedPages(3);
+    await history.expectRequestedPages(5);
     await expect(page.getByTestId("agent-chat-scroll")).toHaveCSS("opacity", "1");
     await expect(page.getByTestId("agent-initial-fill")).toBeHidden();
-    history.releasePage(3);
-    await history.expectSettledWithRequestedPages(3);
+    history.releasePage(5);
+    await history.expectSettledWithRequestedPages(5);
     history.expectNoRepeatedEntries();
   } finally {
     await agent.cleanup();
   }
 });
 
-test("loads complete long turns and preserves expansion while revealing older history", async ({
+test("loads long turns in parts and preserves expansion while revealing older history", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -675,15 +676,22 @@ test("loads complete long turns and preserves expansion while revealing older hi
   try {
     const history = await holdOlderHistoryPages(page, agent);
     await openAgentRoute(page, agent);
-    await history.expectRequestedPages(1);
-    history.releasePage(1);
-    await history.expectRequestedPages(2);
-    history.releasePage(2);
-    await expectFilledChatAtBottom(page);
-    await expectComposerVisible(page);
     const latest = page
       .getByTestId("turn-summary")
       .getByRole("button", { name: "Ran 120 commands", exact: true });
+    await history.expectRequestedPages(1);
+    history.releasePage(1);
+    await history.expectRequestedPages(2);
+    // The tail and page 1 hold only the end of the long turn, so it has no summary yet.
+    await expect(latest).toHaveCount(0);
+    history.releasePage(2);
+    await history.expectRequestedPages(3);
+    await expect(latest).toHaveCount(1);
+    history.releasePage(3);
+    await history.expectRequestedPages(4);
+    history.releasePage(4);
+    await expectFilledChatAtBottom(page);
+    await expectComposerVisible(page);
     await expect(latest).toBeVisible();
     await expect(
       page
@@ -694,8 +702,8 @@ test("loads complete long turns and preserves expansion while revealing older hi
     await latest.click();
     await expectExpandedCommandsReadable(page, 120);
     await userScrollsTimelineToHistoryStart(page);
-    await history.expectRequestedPages(3);
-    history.releasePage(3);
+    await history.expectRequestedPages(5);
+    history.releasePage(5);
     await expectTimelinePromptVisible(page, "Short 4: emit 1 coalesced agent stream updates");
     await expectExpandedCommandsReadable(page, 120);
     history.expectNoRepeatedEntries();
