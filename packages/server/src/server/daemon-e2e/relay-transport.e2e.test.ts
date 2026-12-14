@@ -658,11 +658,16 @@ async function waitForCapturedLog(
               images,
             },
           });
+          // With drain the frame crosses the relay; the daemon then refuses the
+          // placeholder bytes because it cannot clamp them into a provider image.
           if (supportsDrain)
-            await withTimeout(creation, 30000, "Chunked workspace creation did not settle");
+            expect(
+              (await withTimeout(creation, 30000, "Chunked workspace creation did not settle"))
+                .error,
+            ).toMatch(/Image attachment rejected/);
           else await expect(creation).rejects.toThrow(/too large.*32\.0 MiB/);
         }
-        expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 2 : 0);
+        expect((await client.fetchAgents()).entries).toHaveLength(0);
         await expect(
           client.createWorkspace({
             source: { kind: "directory", path: daemon.workDir },
@@ -674,12 +679,12 @@ async function waitForCapturedLog(
             },
           }),
         ).rejects.toThrow(/too large.*100\.0 MiB/);
-        expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 2 : 0);
+        expect((await client.fetchAgents()).entries).toHaveLength(0);
         const agent = await client.createAgent({ provider: "claude", cwd: daemon.workDir });
         const attachment = client.sendMessage(agent.id, "Describe these screens.", {
           images: [{ data: "A".repeat(40 * 1024 * 1024), mimeType: "image/png" }],
         });
-        if (supportsDrain) await attachment;
+        if (supportsDrain) await expect(attachment).rejects.toThrow(/Image attachment rejected/);
         else await expect(attachment).rejects.toThrow(/too large.*32\.0 MiB/);
         await expect(
           client.sendMessage(agent.id, "Describe these screens.", {
@@ -687,7 +692,7 @@ async function waitForCapturedLog(
           }),
         ).rejects.toThrow(/too large.*100\.0 MiB/);
         await client.sendMessage(agent.id, "A small follow-up still works.");
-        expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 3 : 1);
+        expect((await client.fetchAgents()).entries).toHaveLength(1);
         // Respect the per-item content budget while exceeding the relay frame limit.
         const text = "x".repeat(240 * 1024);
         for (let row = 0; row < 220; row++)
@@ -758,7 +763,7 @@ async function waitForCapturedLog(
       await client.connect();
       const statuses: string[] = [];
       client.subscribeConnectionStatus((state) => statuses.push(state.status));
-      const agent = await client.createAgent({ provider: "claude", cwd: daemon.staticDir });
+      const agent = await client.createAgent({ provider: "claude", cwd: daemon.workDir });
       // Respect the per-item content budget while the page exceeds 1 MiB.
       const text = "x".repeat(128 * 1024);
       for (let row = 0; row < 8; row++)
