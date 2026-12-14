@@ -622,6 +622,7 @@ export const OmpRpcCommandSchema = z.discriminatedUnion("type", [
     type: z.literal("steer"),
     message: z.string(),
     images: z.array(OmpImageContentSchema).optional(),
+    onlyWhileAwaitingBackgroundWork: z.literal(true).optional(),
   }),
   z.object({ ...OmpCommandBase, type: z.literal("set_fast_mode"), enabled: z.boolean() }),
   z.object({ ...OmpCommandBase, type: z.literal("get_messages") }),
@@ -677,6 +678,12 @@ export const OmpHostToolsResultSchema = z
 export const OmpBranchResultSchema = z
   .object({ text: z.string().optional(), cancelled: z.boolean().optional() })
   .passthrough();
+// OMP's answer to a steer sent with onlyWhileAwaitingBackgroundWork. Older or unexpected shapes
+// fail to parse and count as not queued.
+export const OmpConditionalSteerResultSchema = z.union([
+  z.object({ queued: z.literal(true) }).passthrough(),
+  z.object({ queued: z.literal(false), reason: z.string() }).passthrough(),
+]);
 export const OmpBranchMessagesResultSchema = z
   .object({
     messages: z.array(z.object({ entryId: z.string(), text: z.string() }).passthrough()).optional(),

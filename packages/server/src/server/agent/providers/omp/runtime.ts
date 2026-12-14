@@ -55,6 +55,13 @@ export interface OmpPromptInput {
   streamingBehavior?: "steer" | "followUp";
 }
 
+/**
+ * OMP's answer to a conditional steer. `handled_locally`: an OMP input extension consumed the
+ * message, so it counts as delivered but OMP echoes nothing. `not_queued`: nothing was queued,
+ * including any reply OMP sends that Paseo does not recognize.
+ */
+export type OmpConditionalSteerOutcome = "queued" | "handled_locally" | "not_queued";
+
 export interface OmpRuntimeSession {
   readonly environment: Record<string, string>;
   onEvent(callback: (event: OmpRuntimeEvent) => void): () => void;
@@ -83,6 +90,16 @@ export interface OmpRuntimeSession {
     message: string,
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<void>;
+  /** True when OMP's ready frame advertised `supportsConditionalSteer: true`. */
+  readonly supportsConditionalSteer: boolean;
+  /**
+   * Contract: OMP queues the steer only while its turn still awaits background work, checked
+   * atomically with the enqueue. Call only when {@link supportsConditionalSteer} is true.
+   */
+  steerWhileAwaitingBackgroundWork(
+    message: string,
+    images?: Array<{ type: "image"; data: string; mimeType: string }>,
+  ): Promise<OmpConditionalSteerOutcome>;
   handoff(customInstructions?: string): Promise<void>;
   respondToExtensionUiRequest(id: string, response: OmpExtensionUiResponse): void;
   cancelExtensionUiRequest(id: string): void;

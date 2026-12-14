@@ -43,7 +43,12 @@ import {
   createAgentMessageDelivery,
   createMemoryAgentMessageQueueStore,
 } from "./agent-messages/index.js";
-import { AgentTurnBusyError, sendPreparedPromptToAgent, startAgentRun } from "./agent-prompt.js";
+import {
+  AgentSteerNotAdmittedError,
+  AgentTurnBusyError,
+  sendPreparedPromptToAgent,
+  startAgentRun,
+} from "./agent-prompt.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import { ensureAgentLoaded, ensureUnarchivedAgentLoaded } from "./agent-loading.js";
 import type { StoredAgentRecord } from "./agent-storage.js";
@@ -68,6 +73,8 @@ import type {
   ImportProviderSessionInput,
   ImportProviderSessionContext,
   ResolveAgentDefaultModeInput,
+  SteerActiveTurnOptions,
+  SteerResult,
 } from "./agent-sdk-types.js";
 import type { PaseoToolCatalog } from "./tools/types.js";
 import { buildProviderRegistry, type ProviderDefinition } from "./provider-registry.js";
@@ -1631,6 +1638,168 @@ test("orders buffered pre-steer output before an immediately accepted steer", as
     ]);
   } finally {
     if (agentId) await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+class BackgroundWorkSteeringSession extends SteeringTestSession {
+  awaitingBackgroundWork = true;
+  steerOptions: SteerActiveTurnOptions[] = [];
+
+  isAwaitingBackgroundWork(): boolean {
+    return this.awaitingBackgroundWork;
+  }
+
+  override async steerActiveTurn(
+    prompt: AgentPromptInput,
+    options: SteerActiveTurnOptions,
+  ): Promise<SteerResult> {
+    this.steerOptions.push(options);
+    return super.steerActiveTurn(prompt, options);
+  }
+}
+
+async function startBackgroundWorkSteeringAgent(
+  session: BackgroundWorkSteeringSession,
+  workdir: string,
+) {
+  const manager = new AgentManager({
+    clients: {
+      codex: new (class extends TestAgentClient {
+        override async createSession(): Promise<AgentSession> {
+          return session;
+        }
+      })(),
+    },
+    logger,
+  });
+  const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+  const run = manager.streamAgent(agent.id, "initial");
+  void (async () => {
+    for await (const _event of run) {
+    }
+  })();
+  await manager.waitForAgentRunStart(agent.id);
+  return { manager, agentId: agent.id };
+}
+
+test("Given a turn kept open only for background work, When a guarded steer is admitted, Then the provider takes it into the running turn", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  try {
+    // When
+    await manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    expect(session.steerCount).toBe(1);
+    expect(session.steerOptions).toEqual([
+      expect.objectContaining({ onlyWhileAwaitingBackgroundWork: true }),
+    ]);
+    expect(session.startCount).toBe(1);
+    expect(session.interruptCount).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("Given a session that no longer awaits background work at admission, When a guarded steer is sent, Then it throws AgentSteerNotAdmittedError without steering or replacing the run", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-ended-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  session.awaitingBackgroundWork = false;
+  try {
+    // When
+    const steer = manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    await expect(steer).rejects.toBeInstanceOf(AgentSteerNotAdmittedError);
+    expect(session.steerCount).toBe(0);
+    expect(session.startCount).toBe(1);
+    expect(session.interruptCount).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("Given a turn kept open only for background work, When the provider answers a guarded steer as unavailable, Then it throws AgentSteerNotAdmittedError without replacing the run", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  session.steerResult = "unavailable";
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-unavailable-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  try {
+    // When
+    const steer = manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    await expect(steer).rejects.toBeInstanceOf(AgentSteerNotAdmittedError);
+    expect(session.steerCount).toBe(1);
+    expect(session.startCount).toBe(1);
+    expect(session.interruptCount).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("Given a turn kept open only for background work, When the provider steer fails in transport, Then it throws AgentSteerNotAdmittedError and does not replace the run", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const timeout = new Error("OMP RPC request timed out phase=steer");
+  session.steerResult = timeout;
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-transport-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  try {
+    // When
+    const steer = manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    await expect(steer).rejects.toSatisfy(
+      (error: unknown) => error instanceof AgentSteerNotAdmittedError && error.cause === timeout,
+    );
+    expect(session.steerCount).toBe(1);
+    expect(session.startCount).toBe(1);
+    expect(session.interruptCount).toBe(0);
+  } finally {
+    await manager.closeAgent(agentId).catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("Given an agent whose session is gone, When a guarded steer is sent, Then it throws AgentSteerNotAdmittedError", async () => {
+  // Given
+  const session = new BackgroundWorkSteeringSession({ provider: "codex", cwd: process.cwd() });
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-background-steer-gone-"));
+  const { manager, agentId } = await startBackgroundWorkSteeringAgent(session, workdir);
+  await manager.closeAgent(agentId);
+  try {
+    // When
+    const steer = manager.steerWhileAwaitingBackgroundWork(agentId, "report", {
+      clientMessageId: "report-client",
+    });
+
+    // Then
+    await expect(steer).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof AgentSteerNotAdmittedError && error.cause instanceof Error,
+    );
+    expect(session.steerCount).toBe(0);
+  } finally {
     rmSync(workdir, { recursive: true, force: true });
   }
 });
