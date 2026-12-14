@@ -151,7 +151,7 @@ export interface PaseoToolHostDependencies {
   github?: ForgeService;
   workspaceGitService?: Pick<
     WorkspaceGitService,
-    "getSnapshot" | "listWorktrees" | "resolveRepoRoot" | "invalidateWorktrees"
+    "getSnapshot" | "listWorktrees" | "resolveRepoRoot" | "invalidateWorktrees" | "resolveForge"
   >;
   findWorkspaceIdForCwd?: ArchiveDependencies["findWorkspaceIdForCwd"];
   worktreeManagers?: ArchiveDependencies["worktreeManagers"];
@@ -282,6 +282,63 @@ interface WorkspaceWorktreeOptions {
   branch?: string;
   prNumber?: number;
   forge?: string;
+  repository?: string;
+}
+
+export class AmbiguousPullRequestRepositoryError extends PaseoToolInputError {
+  readonly prNumber: number;
+  readonly repositories: Array<{ repo: string; remoteName: string }>;
+
+  constructor(params: {
+    prNumber: number;
+    repositories: Array<{ repo: string; remoteName: string }>;
+  }) {
+    super(
+      `Pull request #${params.prNumber} is ambiguous: this checkout has GitHub remotes for ${params.repositories
+        .map(({ repo, remoteName }) => `${repo} (${remoteName})`)
+        .join(", ")}. Pass repository as owner/name.`,
+    );
+    this.name = "AmbiguousPullRequestRepositoryError";
+    this.prNumber = params.prNumber;
+    this.repositories = params.repositories;
+  }
+}
+
+/**
+ * A fork and its upstream number pull requests independently, so a bare number is ambiguous when
+ * the checkout has remotes for more than one repository on the GitHub host `gh` queries. The
+ * remotes come from the same service the checkout fetches through, so both agree on the host,
+ * Enterprise included, and on SSH aliases. Other forges resolve numbers in one repository, so the
+ * forge is resolved first and only GitHub checkouts are checked.
+ */
+async function assertPullRequestRepositoryUnambiguous(
+  options: Pick<PaseoToolHostDependencies, "github" | "workspaceGitService">,
+  cwd: string,
+  prNumber: number,
+  forge: string | undefined,
+): Promise<void> {
+  const effectiveForge =
+    forge ?? (await options.workspaceGitService?.resolveForge(cwd))?.forge ?? "github";
+  if (effectiveForge !== "github") {
+    return;
+  }
+  const github = options.github;
+  if (!github?.listCheckoutRemoteRepositories) {
+    throw new Error("GitHub service is not configured for pull request checkout");
+  }
+  const repositories = new Map<string, { repo: string; remoteName: string }>();
+  for (const remote of await github.listCheckoutRemoteRepositories({ cwd })) {
+    const key = remote.repo.toLowerCase();
+    if (!repositories.has(key)) {
+      repositories.set(key, { repo: remote.repo, remoteName: remote.remoteName });
+    }
+  }
+  if (repositories.size > 1) {
+    throw new AmbiguousPullRequestRepositoryError({
+      prNumber,
+      repositories: Array.from(repositories.values()),
+    });
+  }
 }
 
 type WorkspaceWorktreeTarget = Pick<
@@ -320,8 +377,9 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           ["branch", input.branch],
           ["prNumber", input.prNumber],
           ["forge", input.forge],
+          ["repository", input.repository],
         ],
-        "branch, prNumber, and forge require a checkout mode",
+        "branch, prNumber, forge, and repository require a checkout mode",
       );
       return {
         action: "branch-off",
@@ -338,8 +396,9 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           ["baseBranch", input.baseBranch],
           ["prNumber", input.prNumber],
           ["forge", input.forge],
+          ["repository", input.repository],
         ],
-        "branchName, baseBranch, prNumber, and forge are not valid for checkout-branch mode",
+        "branchName, baseBranch, prNumber, forge, and repository are not valid for checkout-branch mode",
       );
       return { action: "checkout", refName: input.branch };
     case "checkout-pr":
@@ -360,6 +419,7 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           kind: "change_request",
           ...(input.forge ? { forge: input.forge } : {}),
           number: input.prNumber,
+          ...(input.repository ? { projectPath: input.repository } : {}),
         },
       };
   }
@@ -1581,6 +1641,14 @@ function createToolCatalog(
           .min(1)
           .optional()
           .describe("Forge for checkout-pr mode. Defaults to the source checkout."),
+        repository: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe(
+            "Repository that owns the pull request in checkout-pr mode, as owner/name (from the PR URL). Required when the source checkout has GitHub remotes for more than one repository, such as a fork and its upstream. On GitLab and Gitea it must name the checkout's own project.",
+          ),
         metadata: z
           .record(z.string(), z.unknown())
           .optional()
@@ -1603,6 +1671,7 @@ function createToolCatalog(
       branch,
       prNumber,
       forge,
+      repository,
       metadata,
     }) => {
       const initialMetadata =
@@ -1624,6 +1693,7 @@ function createToolCatalog(
             ["branch", branch],
             ["prNumber", prNumber],
             ["forge", forge],
+            ["repository", repository],
           ],
           "Worktree options require isolation worktree",
         );
@@ -1651,7 +1721,11 @@ function createToolCatalog(
           branch,
           prNumber,
           forge,
+          repository,
         });
+        if (mode === "checkout-pr" && prNumber !== undefined && !repository) {
+          await assertPullRequestRepositoryUnambiguous(options, cwd, prNumber, forge);
+        }
         const result = await createPaseoWorktreeCommand(
           {
             paseoHome: options.paseoHome,

@@ -1872,6 +1872,12 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       }
     },
 
+    async getChangeRequestRepository(input): Promise<string> {
+      // The placeholders resolve the repository the way `tea pr <index>` does.
+      const repository = await readRepository(input.cwd, repositoryApiPath(null));
+      return repository.full_name;
+    },
+
     async getReferenceRepository(input): Promise<string | null> {
       const repo = await resolveCurrentRepoIdentity(input.cwd);
       if (!repo) {

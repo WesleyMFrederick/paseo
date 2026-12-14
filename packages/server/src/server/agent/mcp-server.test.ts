@@ -24,6 +24,8 @@ import { z } from "zod";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createAgentMcpServer as createAgentMcpServerWithDependencies } from "./mcp-server.js";
+import { AmbiguousPullRequestRepositoryError } from "./tools/paseo-tools.js";
+import { createGitHubService, GitHubAuthenticationError } from "../../services/github-service.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { ensureAgentLoaded } from "./agent-loading.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
@@ -92,6 +94,17 @@ import type { BrowserToolsBroker, BrowserToolsExecuteInput } from "../browser-to
 import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
 import { createWorkspaceProvisioningService } from "../session/workspace-provisioning/workspace-provisioning-service.js";
 import { createNoopWorkspaceGitService } from "../test-utils/workspace-git-service-stub.js";
+import type * as SshHostname from "../../utils/ssh-hostname.js";
+
+// `ssh -G` reads the user's real ~/.ssh/config, so the alias fixture resolves here.
+vi.mock("../../utils/ssh-hostname.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SshHostname>();
+  return {
+    ...actual,
+    resolveSshHostname: async (host: string) =>
+      host === "github-fork-alias" ? "github.com" : actual.resolveSshHostname(host),
+  };
+});
 
 const REPO_CWD = resolvePath("/tmp/repo");
 const TARGET_CWD = resolvePath("/tmp/target");
@@ -2466,6 +2479,7 @@ describe("create_agent MCP tool", () => {
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
       createPaseoWorktree,
+      github: createGitHubService({ resolveRepoHost: async () => null }),
       logger,
     });
     const tool = registeredTool(server, "create_workspace");
@@ -2520,6 +2534,237 @@ describe("create_agent MCP tool", () => {
         },
       }),
     );
+  });
+
+  /** `repoHost` is the GitHub host `gh` uses for the checkout; null means github.com. */
+  async function createWorkspaceToolWithRecordedWorktrees(
+    repoHost: string | null = null,
+    serverOptions: Partial<Parameters<typeof createAgentMcpServer>[0]> = {},
+  ) {
+    const { agentManager, agentStorage } = createTestDeps();
+    const createPaseoWorktree = vi.fn(async (input: CreatePaseoWorktreeInput) => ({
+      worktree: { branchName: "pr-4", worktreePath: "/tmp/worktrees/selected" },
+      intent: { kind: "checkout-branch" as const, branchName: "pr-4" },
+      workspace: createPersistedWorkspaceRecord({
+        workspaceId: "ws-selected",
+        projectId: "project-1",
+        cwd: "/tmp/worktrees/selected",
+        kind: "worktree",
+        displayName: "selected",
+        createdAt: "2026-07-18T00:00:00.000Z",
+        updatedAt: "2026-07-18T00:00:00.000Z",
+      }),
+      repoRoot: input.cwd,
+      created: true,
+    }));
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      createPaseoWorktree,
+      github: createGitHubService({ resolveRepoHost: async () => repoHost }),
+      logger,
+      ...serverOptions,
+    });
+    return { tool: registeredTool(server, "create_workspace"), createPaseoWorktree };
+  }
+
+  it("checks out a pull request from the repository named by the caller", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+
+    await invokeToolWithParsedInput(tool, {
+      isolation: "worktree",
+      path: REPO_CWD,
+      mode: "checkout-pr",
+      prNumber: 4,
+      repository: " WesleyMFrederick/paseo ",
+    });
+
+    expect(createPaseoWorktree).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "checkout",
+        checkoutSource: {
+          kind: "change_request",
+          number: 4,
+          projectPath: "WesleyMFrederick/paseo",
+        },
+      }),
+    );
+  });
+
+  it("rejects a pull request number that GitHub remotes for several repositories make ambiguous", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-fork-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "https://github.com/WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+
+      const invocation = invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: repoDir,
+        mode: "checkout-pr",
+        prNumber: 4,
+      });
+      await expect(invocation).rejects.toBeInstanceOf(AmbiguousPullRequestRepositoryError);
+      await expect(invocation).rejects.toThrow("getpaseo/paseo (origin)");
+      await expect(invocation).rejects.toThrow("WesleyMFrederick/paseo (fork)");
+      await expect(invocation).rejects.toThrow("Pass repository as owner/name.");
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a pull request number when a fork is reachable only through a GitHub SSH alias", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-alias-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "git@github-fork-alias:WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+
+      await expect(
+        invokeToolWithParsedInput(tool, {
+          isolation: "worktree",
+          path: repoDir,
+          mode: "checkout-pr",
+          prNumber: 4,
+        }),
+      ).rejects.toThrow("WesleyMFrederick/paseo (fork)");
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an ambiguous pull request number on GitHub Enterprise and accepts a named repository", async () => {
+    const { tool, createPaseoWorktree } =
+      await createWorkspaceToolWithRecordedWorktrees("ghe.example.com");
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-ghe-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://ghe.example.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "git@ghe.example.com:WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+      const checkoutPr4 = (repository?: string) =>
+        invokeToolWithParsedInput(tool, {
+          isolation: "worktree",
+          path: repoDir,
+          mode: "checkout-pr",
+          prNumber: 4,
+          ...(repository ? { repository } : {}),
+        });
+
+      await expect(checkoutPr4()).rejects.toBeInstanceOf(AmbiguousPullRequestRepositoryError);
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+      await checkoutPr4("WesleyMFrederick/paseo");
+      expect(createPaseoWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          checkoutSource: {
+            kind: "change_request",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+        }),
+      );
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reaches the GitLab checkout for a bare number when the forge is omitted and gh is not authenticated", async () => {
+    const authError = () =>
+      new GitHubAuthenticationError({ stderr: "To authenticate, run: gh auth login" });
+    const tempDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-gitlab-origin-")));
+    const repoDir = join(tempDir, "repo");
+    const workspaceGitService = new WorkspaceGitServiceImpl({
+      logger: createTestLogger(),
+      paseoHome: join(tempDir, ".paseo"),
+      deps: { github: createGitHubServiceStub() },
+    });
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees(null, {
+      github: createGitHubService({
+        runner: async () => {
+          throw authError();
+        },
+        resolveGhPath: async () => "/usr/bin/gh",
+        resolveRepoHost: async () => {
+          throw authError();
+        },
+      }),
+      workspaceGitService,
+    });
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://gitlab.com/getpaseo/paseo.git"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+
+      await invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: repoDir,
+        mode: "checkout-pr",
+        prNumber: 4,
+      });
+
+      expect(createPaseoWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "checkout",
+          checkoutSource: { kind: "change_request", number: 4 },
+        }),
+      );
+    } finally {
+      await workspaceGitService.dispose();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["branch-off", {}, "branch, prNumber, forge, and repository require a checkout mode"],
+    [
+      "checkout-branch",
+      { branch: "existing-work" },
+      "branchName, baseBranch, prNumber, forge, and repository are not valid for checkout-branch mode",
+    ],
+  ] as const)("rejects a repository in %s mode", async (mode, modeInput, message) => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+
+    await expect(
+      invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: REPO_CWD,
+        mode,
+        ...modeInput,
+        repository: "WesleyMFrederick/paseo",
+      }),
+    ).rejects.toThrow(message);
+    expect(createPaseoWorktree).not.toHaveBeenCalled();
   });
 
   it("archives a worktree-isolated workspace by workspace id", async () => {

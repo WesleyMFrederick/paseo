@@ -81,6 +81,7 @@ const worktreeRequestSchema = z.discriminatedUnion("kind", [
       forge: z.string(),
       changeRequestNumber: z.number().int().positive(),
       headRepository: z.string().optional(),
+      namedRepository: z.string().optional(),
     })
     .strict(),
   z
