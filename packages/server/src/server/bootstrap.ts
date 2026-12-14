@@ -13,6 +13,7 @@ import {
   agentMessageQueueSchema,
   createSqliteAgentMessageQueueStore,
   importLegacyJsonAgentQueues,
+  legacyAgentQueueImportsSchema,
   type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./agent/agent-messages/index.js";
@@ -632,7 +633,8 @@ export async function createPaseoDaemon(
   await mkdir(config.paseoHome, { recursive: true });
   const database = openDaemonDatabase({
     path: path.join(config.paseoHome, "paseo.db"),
-    modules: [timelineSchema, agentMessageQueueSchema],
+    // COMPAT(jsonAgentQueues): legacyAgentQueueImportsSchema goes with importLegacyJsonAgentQueues.
+    modules: [timelineSchema, agentMessageQueueSchema, legacyAgentQueueImportsSchema],
     logger: rootLogger.child({ module: "database" }),
   });
   const timeline = createStoredAgentTimeline(database);

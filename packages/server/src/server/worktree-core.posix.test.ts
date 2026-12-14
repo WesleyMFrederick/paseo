@@ -1,5 +1,6 @@
 // POSIX-only: git worktree reuse fixtures
 /* eslint-disable max-nested-callbacks */
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdirSync,
@@ -403,7 +404,18 @@ function getGitConfigValue(cwd: string, key: string): string | null {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
-const PR_PUSH_REMOTE_NAME = (prNumber: number) => new RegExp(`^paseo-pr-${prNumber}-[0-9a-z]{8}$`);
+const PR_PUSH_REMOTE_NAME = (prNumber: number) =>
+  new RegExp(`^paseo-pr-${prNumber}(-same)?-[0-9a-z]{8}$`);
+
+/** The head-destination hash a pre-provenance release used to name `paseo-pr-<N>-<hash>`. */
+function legacyHeadRemoteHash(url: string, headRef: string): string {
+  const digest = createHash("sha256").update(`${url}\n${headRef}`).digest();
+  let value = 0n;
+  for (let index = 0; index < 8; index += 1) {
+    value = (value << 8n) | BigInt(digest[index] ?? 0);
+  }
+  return value.toString(36).padStart(13, "0").slice(0, 8);
+}
 
 describe.skipIf(isPlatform("win32"))("worktree-core POSIX-only", () => {
   describe("createWorktreeCore", () => {
@@ -2765,6 +2777,72 @@ exit 1
         expect(statusAfterPush.upstreamRef).not.toBeNull();
       },
     );
+
+    test("keeps a legacy unmarked PR remote untrusted when a same-repo checkout shares its destination", async () => {
+      const { tempDir, repoDir, paseoHome } = createGitRepo();
+      cleanupPaths.push(tempDir);
+      const headRef = "feat/pr";
+      const baseDir = path.join(tempDir, "base.git");
+      const forkDir = path.join(tempDir, "fork.git");
+      execFileSync("git", ["clone", "--bare", repoDir, baseDir], { stdio: "pipe" });
+      execFileSync("git", ["clone", "--bare", repoDir, forkDir], { stdio: "pipe" });
+      git(repoDir, "push", forkDir, `main:refs/heads/${headRef}`);
+      git(repoDir, "push", forkDir, "main:refs/pull/7/head");
+      git(repoDir, "remote", "add", "origin", baseDir);
+      git(repoDir, "remote", "add", "fork", forkDir);
+      // A cross-repository checkout from before provenance was recorded left this fetching
+      // remote, named after the same head destination, with no marker.
+      const legacyRemote = `paseo-pr-7-${legacyHeadRemoteHash(forkDir, headRef)}`;
+      git(repoDir, "config", `remote.${legacyRemote}.url`, forkDir);
+      git(
+        repoDir,
+        "config",
+        `remote.${legacyRemote}.fetch`,
+        `+refs/heads/${headRef}:refs/remotes/${legacyRemote}/${headRef}`,
+      );
+      git(repoDir, "update-ref", `refs/remotes/${legacyRemote}/${headRef}`, "main");
+      const github = {
+        ...createGitHubServiceStub(),
+        getPullRequestCheckoutTarget: async () => ({
+          number: 7,
+          baseRefName: "main",
+          headRefName: headRef,
+          headOwnerLogin: "dev",
+          headRepositorySshUrl: forkDir,
+          headRepositoryUrl: forkDir,
+          isCrossRepository: false,
+          checkoutRefs: [{ remoteName: "fork", remoteRef: "refs/pull/7/head" }],
+        }),
+      };
+      const legacyUntrusted = { kind: "change_request", forge: "github", number: 7 };
+
+      const result = await createCoreWorktree(
+        { cwd: repoDir, action: "checkout", githubPrNumber: 7, paseoHome },
+        createCoreDeps({ github }),
+      );
+      const pushRemote = getGitConfigValue(
+        repoDir,
+        `branch.${result.worktree.branchName}.pushRemote`,
+      );
+
+      expect(result.untrustedSource).toBeUndefined();
+      expect(pushRemote).toMatch(PR_PUSH_REMOTE_NAME(7));
+      expect(pushRemote).not.toBe(legacyRemote);
+      expect(
+        getGitConfigValue(repoDir, `remote.${legacyRemote}.paseoTrustedSameRepository`),
+      ).toBeNull();
+      await expect(
+        resolveGitRefUntrustedSource({ cwd: repoDir, ref: `${pushRemote}/${headRef}` }),
+      ).resolves.toBeUndefined();
+      await expect(
+        resolveGitRefUntrustedSource({ cwd: repoDir, ref: `${legacyRemote}/${headRef}` }),
+      ).resolves.toMatchObject(legacyUntrusted);
+      // A marker key on a legacy remote does not make it trusted either.
+      git(repoDir, "config", `remote.${legacyRemote}.paseoTrustedSameRepository`, "true");
+      await expect(
+        resolveGitRefUntrustedSource({ cwd: repoDir, ref: `${legacyRemote}/${headRef}` }),
+      ).resolves.toMatchObject(legacyUntrusted);
+    });
 
     test("branches off a fork pull request's head without checking it out", async () => {
       const { tempDir, repoDir, headRemoteDir, paseoHome } = createForkGitHubPrRemoteRepo();

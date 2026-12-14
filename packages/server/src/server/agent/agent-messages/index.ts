@@ -30,4 +30,7 @@ export {
   agentMessageQueueSchema,
   createSqliteAgentMessageQueueStore,
 } from "./internal/sqlite-store.js";
-export { importLegacyJsonAgentQueues } from "./legacy-json-queues.js";
+export {
+  importLegacyJsonAgentQueues,
+  legacyAgentQueueImportsSchema,
+} from "./legacy-json-queues.js";

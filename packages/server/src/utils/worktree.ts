@@ -2964,12 +2964,18 @@ async function configureChangeRequestBranch(
  * is shared by every worktree of the repository, so the name carries a hash of the destination:
  * checkouts of the same destination write identical config to one remote, and a checkout never
  * redirects another worktree's pushes, even when they overlap.
+ *
+ * A verified same-repository head gets its own `-same-` remote, a name no earlier release
+ * created, so its trust marker never lands on a legacy remote that may serve a fork.
  */
 async function configureHeadBranchRemote(
   cwd: string,
   plan: ChangeRequestBranchPlan,
 ): Promise<string> {
-  const name = `paseo-pr-${plan.changeRequestNumber}-${deriveShortAlphanumericHash(`${plan.url}\n${plan.headRef}`)}`;
+  const hash = deriveShortAlphanumericHash(`${plan.url}\n${plan.headRef}`);
+  const name = plan.trustedSameRepository
+    ? `paseo-pr-${plan.changeRequestNumber}-same-${hash}`
+    : `paseo-pr-${plan.changeRequestNumber}-${hash}`;
   await runGitCommand(["config", `remote.${name}.url`, plan.url], { cwd });
   await runGitCommand(
     [
@@ -3201,8 +3207,12 @@ async function uniqueRemoteTrackingBranch(cwd: string, branchName: string): Prom
 }
 
 const UNTRUSTED_SOURCE_GIT_CONFIG_KEY = "paseoUntrustedSource";
-/** Marks a change request head remote created for a same-repository change request. */
+/**
+ * Marks a change request head remote created for a same-repository change request. Honored only
+ * on a `paseo-pr-<N>-same-<hash>` remote; legacy `paseo-pr-*` remotes never gain trust from it.
+ */
 const TRUSTED_SAME_REPOSITORY_GIT_CONFIG_KEY = "paseoTrustedSameRepository";
+const SAME_REPOSITORY_PR_REMOTE_PATTERN = /^paseo-pr-\d+-same-[0-9a-z]{8}$/;
 
 function hasControlChars(value: string): boolean {
   return value.includes("\r") || value.includes("\n") || value.includes("\0");
@@ -3315,6 +3325,7 @@ async function readRemoteUntrustedSource(
   );
   if (configured) return configured;
   if (
+    SAME_REPOSITORY_PR_REMOTE_PATTERN.test(remoteName) &&
     (await readGitConfigString(
       cwd,
       `remote.${remoteName}.${TRUSTED_SAME_REPOSITORY_GIT_CONFIG_KEY}`,
@@ -3327,7 +3338,7 @@ async function readRemoteUntrustedSource(
   // Change request remotes created before provenance was recorded carry no marker. Any of them
   // with a tracking fetch refspec may serve a fork, so it stays untrusted; only same-repo
   // synthetic push remotes, which never fetch, stay trusted.
-  const prMatch = /^paseo-pr-(\d+)(-[0-9a-z]{8})?$/.exec(remoteName);
+  const prMatch = /^paseo-pr-(\d+)(-same)?(-[0-9a-z]{8})?$/.exec(remoteName);
   if (!prMatch) return undefined;
   const fetchSpec = await readGitConfigString(cwd, `remote.${remoteName}.fetch`);
   if (!fetchSpec) return undefined;

@@ -1,13 +1,14 @@
 import { access, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../../database/index.js";
 import {
   agentMessageQueueSchema,
   createSqliteAgentMessageQueueStore,
   importLegacyJsonAgentQueues,
+  legacyAgentQueueImportsSchema,
   type PersistedQueuedMessage,
 } from "./index.js";
 
@@ -18,6 +19,7 @@ afterEach(async () => {
   for (const database of openDatabases.splice(0)) {
     database.close();
   }
+  vi.restoreAllMocks();
   await Promise.all(
     temporaryHomes.splice(0).map((home) => rm(home, { recursive: true, force: true })),
   );
@@ -28,7 +30,7 @@ async function createHome(): Promise<{ home: string; database: DaemonDatabase }>
   temporaryHomes.push(home);
   const database = openDaemonDatabase({
     path: join(home, "paseo.db"),
-    modules: [agentMessageQueueSchema],
+    modules: [agentMessageQueueSchema, legacyAgentQueueImportsSchema],
     logger: createTestLogger(),
   });
   openDatabases.push(database);
@@ -114,4 +116,31 @@ test("moves each imported file out so a restart never requeues delivered message
   await expect(importLegacyJsonAgentQueues({ paseoHome: home, database, logger })).resolves.toBe(0);
   await expect(store.listByRecipient("agent-1")).resolves.toEqual([]);
   await expect(access(join(home, "agent-queues", "agent-2.json"))).resolves.toBeUndefined();
+});
+
+test("never imports a recorded file again when its archive move failed", async () => {
+  const { home, database } = await createHome();
+  const item = legacyItem({ id: "msg" });
+  await writeLegacyQueue(
+    home,
+    "agent-1",
+    JSON.stringify({ version: 1, nextSeq: 2, items: [item] }),
+  );
+  const now = 1_800_000_000_000;
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  // A directory where the archived file would land makes the move fail with EISDIR.
+  const blockedDestination = join(home, `agent-queues.imported-${now}`, "agent-1.json");
+  await mkdir(blockedDestination, { recursive: true });
+  await writeFile(join(blockedDestination, "keep"), "");
+  const logger = createTestLogger();
+  const store = createSqliteAgentMessageQueueStore(database);
+
+  await expect(importLegacyJsonAgentQueues({ paseoHome: home, database, logger })).resolves.toBe(1);
+  await expect(access(join(home, "agent-queues", "agent-1.json"))).resolves.toBeUndefined();
+
+  // Delivery removes the message from the store before the next daemon start.
+  await store.remove("agent-1", [item.id]);
+
+  await expect(importLegacyJsonAgentQueues({ paseoHome: home, database, logger })).resolves.toBe(0);
+  await expect(store.listByRecipient("agent-1")).resolves.toEqual([]);
 });
