@@ -2525,6 +2525,11 @@ exit 1
           ).not.toContain(pushedSha);
         }
         expect(git(worktreePath, "rev-parse", "@{upstream}")).toBe(pushedSha);
+        // The head remote of a same-repository pull request stays trusted.
+        expect(result.untrustedSource).toBeUndefined();
+        await expect(
+          resolveGitRefUntrustedSource({ cwd: repoDir, ref: `${pushRemote}/feat/fork-pr` }),
+        ).resolves.toBeUndefined();
       },
     );
 
@@ -3366,7 +3371,7 @@ exit 1
       expect(fromPrRemote.untrustedSource).toEqual(expectedSource);
     });
 
-    test("recovers change request provenance for unmarked hashed fork PR remotes only", async () => {
+    test("recovers change request provenance for every unmarked fetching PR remote", async () => {
       const { tempDir, repoDir } = createGitRepo();
       cleanupPaths.push(tempDir);
       const originUrl = "https://github.com/getpaseo/paseo.git";
@@ -3385,7 +3390,7 @@ exit 1
       };
       // A fork's head remote created before provenance was recorded.
       addPrRemote("paseo-pr-526-abc12345", "git@github.com:contributor/paseo.git", true);
-      // A same-repository head remote copies the URL of the remote that served the PR.
+      // An unmarked head remote whose URL matches origin is not trusted on its URL alone.
       addPrRemote("paseo-pr-527-def67890", originUrl, true);
       // A same-repository synthetic push remote has no fetch refspec.
       addPrRemote("paseo-pr-528", originUrl, false);
@@ -3400,7 +3405,12 @@ exit 1
       });
       await expect(
         resolveGitRefUntrustedSource({ cwd: repoDir, ref: "paseo-pr-527-def67890/feat" }),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({
+        kind: "change_request",
+        forge: "github",
+        number: 527,
+        headRepository: "getpaseo/paseo",
+      });
       await expect(
         resolveGitRefUntrustedSource({ cwd: repoDir, ref: "paseo-pr-528/feat" }),
       ).resolves.toBeUndefined();

@@ -1,5 +1,5 @@
 // COMPAT(jsonAgentQueues): added in fork 0.21.2 merge, remove after 2027-06-13.
-import { readdir, readFile, rename } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { AgentAttachmentSchema, QueuedProviderSwitchSchema } from "@getpaseo/protocol/messages";
 import type { Logger } from "pino";
@@ -35,10 +35,11 @@ const LegacyRecipientQueueFileSchema = z.object({
 
 /**
  * Moves the queues an earlier fork daemon kept as `$PASEO_HOME/agent-queues/<recipientId>.json`
- * into the SQLite queue store. Run it before delivery restores queues. Once every file imports,
- * the directory is renamed to `agent-queues.imported-<timestamp>` so it is never read again. A
- * file that cannot be imported is logged and the directory stays, so the next start retries it;
- * messages already imported are skipped. Returns the number of messages imported.
+ * into the SQLite queue store. Run it before delivery restores queues. Each file that imports is
+ * moved to `agent-queues.imported-<timestamp>/` at once, so a later start never reads it again
+ * and never requeues messages delivered or withdrawn since. A file that cannot be imported is
+ * logged and stays, so the next start retries it. The directory is removed once it is empty.
+ * Returns the number of messages imported.
  */
 export async function importLegacyJsonAgentQueues(input: {
   paseoHome: string;
@@ -57,8 +58,9 @@ export async function importLegacyJsonAgentQueues(input: {
     throw error;
   }
 
+  const importedDir = `${queuesDir}.imported-${Date.now()}`;
   let imported = 0;
-  let failed = false;
+  let movedFiles = 0;
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name.startsWith(".")) {
       continue;
@@ -70,17 +72,25 @@ export async function importLegacyJsonAgentQueues(input: {
         JSON.parse(await readFile(filePath, "utf8")),
       );
       imported += importQueuedMessages(database, { recipientId, ...file });
+      if (movedFiles === 0) {
+        await mkdir(importedDir, { recursive: true });
+      }
+      await rename(filePath, join(importedDir, entry.name));
+      movedFiles += 1;
     } catch (error) {
-      failed = true;
       logger.warn({ err: error, path: filePath }, "Failed to import legacy agent message queue");
     }
   }
 
-  if (failed) {
-    return imported;
+  try {
+    await rmdir(queuesDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") {
+      throw error;
+    }
   }
-  const importedDir = `${queuesDir}.imported-${Date.now()}`;
-  await rename(queuesDir, importedDir);
-  logger.info({ imported, path: importedDir }, "Imported legacy agent message queues");
+  if (movedFiles > 0) {
+    logger.info({ imported, path: importedDir }, "Imported legacy agent message queues");
+  }
   return imported;
 }

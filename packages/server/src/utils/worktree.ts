@@ -2763,6 +2763,7 @@ async function resolveChangeRequestRemoteSetup(
     return resolveChangeRequestRemotePlan(cwd, source, localBranchName);
   }
   let url: string;
+  let trustedSameRepository = false;
   if (source.pushRemoteUrl) {
     url = source.pushRemoteUrl;
   } else if (source.trackOriginHead === true) {
@@ -2771,6 +2772,7 @@ async function resolveChangeRequestRemoteSetup(
       { cwd },
     );
     url = stdout.split("\n")[0].trim();
+    trustedSameRepository = true;
   } else {
     return {};
   }
@@ -2782,6 +2784,7 @@ async function resolveChangeRequestRemoteSetup(
       headRef: source.headRef,
       url,
       ...(untrustedSource ? { untrustedSource } : {}),
+      ...(trustedSameRepository && !untrustedSource ? { trustedSameRepository } : {}),
     },
   };
 }
@@ -2925,6 +2928,8 @@ interface ChangeRequestBranchPlan {
   /** The only URL of the remote the branch tracks and pushes through. */
   url: string;
   untrustedSource?: PaseoWorktreeUntrustedSource;
+  /** The head branch lives in a repository the user configured as a remote. */
+  trustedSameRepository?: boolean;
 }
 
 /**
@@ -2983,6 +2988,11 @@ async function configureHeadBranchRemote(
       remoteName: name,
       untrustedSource: plan.untrustedSource,
     });
+  } else if (plan.trustedSameRepository) {
+    await runGitCommand(
+      ["config", `remote.${name}.${TRUSTED_SAME_REPOSITORY_GIT_CONFIG_KEY}`, "true"],
+      { cwd },
+    );
   }
   return name;
 }
@@ -3191,6 +3201,8 @@ async function uniqueRemoteTrackingBranch(cwd: string, branchName: string): Prom
 }
 
 const UNTRUSTED_SOURCE_GIT_CONFIG_KEY = "paseoUntrustedSource";
+/** Marks a change request head remote created for a same-repository change request. */
+const TRUSTED_SAME_REPOSITORY_GIT_CONFIG_KEY = "paseoTrustedSameRepository";
 
 function hasControlChars(value: string): boolean {
   return value.includes("\r") || value.includes("\n") || value.includes("\0");
@@ -3302,41 +3314,31 @@ async function readRemoteUntrustedSource(
     `remote.${remoteName}.${UNTRUSTED_SOURCE_GIT_CONFIG_KEY}`,
   );
   if (configured) return configured;
+  if (
+    (await readGitConfigString(
+      cwd,
+      `remote.${remoteName}.${TRUSTED_SAME_REPOSITORY_GIT_CONFIG_KEY}`,
+    )) === "true"
+  ) {
+    return undefined;
+  }
 
   // COMPAT(unmarkedForkPrRemote): added after v0.20.3, remove after 2027-06-10.
-  // Cross-repository fork PR remotes configure a tracking fetch refspec, whereas same-repo
-  // synthetic push remotes do not.
+  // Change request remotes created before provenance was recorded carry no marker. Any of them
+  // with a tracking fetch refspec may serve a fork, so it stays untrusted; only same-repo
+  // synthetic push remotes, which never fetch, stay trusted.
   const prMatch = /^paseo-pr-(\d+)(-[0-9a-z]{8})?$/.exec(remoteName);
   if (!prMatch) return undefined;
   const fetchSpec = await readGitConfigString(cwd, `remote.${remoteName}.fetch`);
   if (!fetchSpec) return undefined;
 
   const remoteUrl = await readGitConfigString(cwd, `remote.${remoteName}.url`);
-  // COMPAT(unmarkedForkPrRemote): hashed change request remotes always fetch, and the fork
-  // created cross-repository ones before recording provenance. A same-repository one copies the
-  // URL of the configured remote that served the change request, so that URL marks it trusted.
-  if (prMatch[2] && remoteUrl && (await isUrlOfUserConfiguredRemote(cwd, remoteUrl))) {
-    return undefined;
-  }
   return {
     kind: "change_request",
     forge: "github",
     number: Number(prMatch[1]),
     headRepository: parseRepositoryNameFromRemoteUrl(remoteUrl) ?? "unknown repository",
   };
-}
-
-async function isUrlOfUserConfiguredRemote(cwd: string, url: string): Promise<boolean> {
-  const result = await runGitCommand(["config", "--get-regexp", "^remote\\..*\\.url$"], {
-    cwd,
-    envOverlay: READ_ONLY_GIT_ENV,
-    acceptExitCodes: [0, 1, 128],
-  });
-  return result.stdout.split("\n").some((line) => {
-    const separator = line.indexOf(" ");
-    const key = line.slice(0, separator);
-    return !key.startsWith("remote.paseo-pr-") && line.slice(separator + 1) === url;
-  });
 }
 
 async function readBranchUntrustedSource(

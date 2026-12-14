@@ -89,9 +89,9 @@ test("imports held and dispatching legacy messages with their state and sequence
   await expect(store.listByRecipient("agent-1")).resolves.toHaveLength(3);
 });
 
-test("skips already imported messages and leaves a corrupt file in place", async () => {
+test("moves each imported file out so a restart never requeues delivered messages", async () => {
   const { home, database } = await createHome();
-  const item = legacyItem({ id: "kept" });
+  const item = legacyItem({ id: "delivered" });
   await writeLegacyQueue(
     home,
     "agent-1",
@@ -99,11 +99,19 @@ test("skips already imported messages and leaves a corrupt file in place", async
   );
   await writeLegacyQueue(home, "agent-2", "{not json");
   const logger = createTestLogger();
+  const store = createSqliteAgentMessageQueueStore(database);
 
   await expect(importLegacyJsonAgentQueues({ paseoHome: home, database, logger })).resolves.toBe(1);
+  await expect(store.listByRecipient("agent-1")).resolves.toEqual([item]);
+  await expect(access(join(home, "agent-queues", "agent-1.json"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
   await expect(access(join(home, "agent-queues", "agent-2.json"))).resolves.toBeUndefined();
+
+  // Delivery removes the message from the store before the next daemon start.
+  await store.remove("agent-1", [item.id]);
+
   await expect(importLegacyJsonAgentQueues({ paseoHome: home, database, logger })).resolves.toBe(0);
-  await expect(
-    createSqliteAgentMessageQueueStore(database).listByRecipient("agent-1"),
-  ).resolves.toEqual([item]);
+  await expect(store.listByRecipient("agent-1")).resolves.toEqual([]);
+  await expect(access(join(home, "agent-queues", "agent-2.json"))).resolves.toBeUndefined();
 });
