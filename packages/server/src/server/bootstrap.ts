@@ -12,6 +12,7 @@ import {
 import {
   agentMessageQueueSchema,
   createSqliteAgentMessageQueueStore,
+  importLegacyJsonAgentQueues,
   type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./agent/agent-messages/index.js";
@@ -637,6 +638,8 @@ export async function createPaseoDaemon(
   const timeline = createStoredAgentTimeline(database);
   const agentMessageQueueStore = createSqliteAgentMessageQueueStore(database);
   try {
+    // COMPAT(jsonAgentQueues): added in fork 0.21.2 merge, remove after 2027-06-13.
+    await importLegacyJsonAgentQueues({ paseoHome: config.paseoHome, database, logger });
     return await assemblePaseoDaemon({
       config,
       logger,

@@ -2774,14 +2774,30 @@ async function resolveChangeRequestRemoteSetup(
   } else {
     return {};
   }
+  const untrustedSource = changeRequestUntrustedSource(source);
   return {
     changeRequestBranch: {
       changeRequestNumber:
         source.kind === "checkout-github-pr" ? source.githubPrNumber : source.changeRequestNumber,
       headRef: source.headRef,
       url,
+      ...(untrustedSource ? { untrustedSource } : {}),
     },
   };
+}
+
+/** A cross-repository change request checkout comes from an untrusted head repository. */
+function changeRequestUntrustedSource(
+  source: Extract<WorktreeSource, { kind: "checkout-change-request" | "checkout-github-pr" }>,
+): PaseoWorktreeUntrustedSource | undefined {
+  return source.kind === "checkout-change-request" && source.headRepository
+    ? {
+        kind: "change_request",
+        forge: source.forge,
+        number: source.changeRequestNumber,
+        headRepository: source.headRepository,
+      }
+    : undefined;
 }
 
 async function resolveChangeRequestRemotePlan(
@@ -2801,15 +2817,7 @@ async function resolveChangeRequestRemotePlan(
     : undefined;
   const remotePlan: Pick<WorktreeSourcePlan, "pushRemote" | "trackingRemote"> = {};
   if (source.pushRemoteUrl) {
-    const untrustedSource: PaseoWorktreeUntrustedSource | undefined =
-      source.kind === "checkout-change-request" && source.headRepository
-        ? {
-            kind: "change_request",
-            forge: source.forge,
-            number: source.changeRequestNumber,
-            headRepository: source.headRepository,
-          }
-        : undefined;
+    const untrustedSource = changeRequestUntrustedSource(source);
     remotePlan.pushRemote = {
       name: `paseo-pr-${changeRequestNumber}`,
       url: source.pushRemoteUrl,
@@ -2916,6 +2924,7 @@ interface ChangeRequestBranchPlan {
   headRef: string;
   /** The only URL of the remote the branch tracks and pushes through. */
   url: string;
+  untrustedSource?: PaseoWorktreeUntrustedSource;
 }
 
 /**
@@ -2968,6 +2977,13 @@ async function configureHeadBranchRemote(
   await runGitCommand(["config", `remote.${name}.push`, `HEAD:refs/heads/${plan.headRef}`], {
     cwd,
   });
+  if (plan.untrustedSource) {
+    await setRemoteUntrustedSource({
+      cwd,
+      remoteName: name,
+      untrustedSource: plan.untrustedSource,
+    });
+  }
   return name;
 }
 
@@ -3290,18 +3306,37 @@ async function readRemoteUntrustedSource(
   // COMPAT(unmarkedForkPrRemote): added after v0.20.3, remove after 2027-06-10.
   // Cross-repository fork PR remotes configure a tracking fetch refspec, whereas same-repo
   // synthetic push remotes do not.
-  const prMatch = /^paseo-pr-(\d+)$/.exec(remoteName);
+  const prMatch = /^paseo-pr-(\d+)(-[0-9a-z]{8})?$/.exec(remoteName);
   if (!prMatch) return undefined;
   const fetchSpec = await readGitConfigString(cwd, `remote.${remoteName}.fetch`);
   if (!fetchSpec) return undefined;
 
   const remoteUrl = await readGitConfigString(cwd, `remote.${remoteName}.url`);
+  // COMPAT(unmarkedForkPrRemote): hashed change request remotes always fetch, and the fork
+  // created cross-repository ones before recording provenance. A same-repository one copies the
+  // URL of the configured remote that served the change request, so that URL marks it trusted.
+  if (prMatch[2] && remoteUrl && (await isUrlOfUserConfiguredRemote(cwd, remoteUrl))) {
+    return undefined;
+  }
   return {
     kind: "change_request",
     forge: "github",
     number: Number(prMatch[1]),
     headRepository: parseRepositoryNameFromRemoteUrl(remoteUrl) ?? "unknown repository",
   };
+}
+
+async function isUrlOfUserConfiguredRemote(cwd: string, url: string): Promise<boolean> {
+  const result = await runGitCommand(["config", "--get-regexp", "^remote\\..*\\.url$"], {
+    cwd,
+    envOverlay: READ_ONLY_GIT_ENV,
+    acceptExitCodes: [0, 1, 128],
+  });
+  return result.stdout.split("\n").some((line) => {
+    const separator = line.indexOf(" ");
+    const key = line.slice(0, separator);
+    return !key.startsWith("remote.paseo-pr-") && line.slice(separator + 1) === url;
+  });
 }
 
 async function readBranchUntrustedSource(

@@ -33,6 +33,7 @@ import {
   isPaseoOwnedWorktreeCwd,
   listGitWorktrees,
   listPaseoWorktrees,
+  resolveGitRefUntrustedSource,
   UnknownBranchError,
 } from "../utils/worktree.js";
 import { MissingCheckoutTargetError } from "./resolve-worktree-creation-intent.js";
@@ -3310,6 +3311,99 @@ exit 1
       expect(
         getGitConfigValue(repoDir, "branch.daemon-shutdown-diagnostics.paseoUntrustedSource"),
       ).toBeNull();
+    });
+
+    test("records untrusted provenance on the named remote of a fork PR checkout", async () => {
+      const { tempDir, repoDir, headRemoteDir, paseoHome } = createForkGitHubPrRemoteRepo();
+      cleanupPaths.push(tempDir);
+      // Serving the pull request from a remote other than origin routes the checkout through
+      // one Paseo-owned remote named after the head destination.
+      git(repoDir, "remote", "add", "upstream", path.join(tempDir, "base.git"));
+      git(tempDir, `--git-dir=${headRemoteDir}`, "update-ref", "refs/heads/fork-feature", "main");
+      const github = {
+        ...createGitHubServiceStub(),
+        getPullRequestCheckoutTarget: async () => ({
+          number: 526,
+          baseRefName: "main",
+          headRefName: "fork-feature",
+          headOwnerLogin: "therainisme",
+          headRepositorySshUrl: headRemoteDir,
+          headRepositoryUrl: headRemoteDir,
+          isCrossRepository: true,
+          checkoutRefs: [{ remoteName: "upstream", remoteRef: "refs/pull/526/head" }],
+        }),
+      };
+      const expectedSource = {
+        kind: "change_request" as const,
+        forge: "github",
+        number: 526,
+        headRepository: "therainisme/therainisme",
+      };
+
+      const prWorktree = await createCoreWorktree(
+        { cwd: repoDir, action: "checkout", githubPrNumber: 526, paseoHome },
+        createCoreDeps({ github }),
+      );
+      const remoteName = getGitConfigValue(
+        repoDir,
+        `branch.${prWorktree.worktree.branchName}.pushRemote`,
+      );
+      expect(remoteName).toMatch(PR_PUSH_REMOTE_NAME(526));
+      const remoteConfig = getGitConfigValue(repoDir, `remote.${remoteName}.paseoUntrustedSource`);
+      expect(remoteConfig ? JSON.parse(remoteConfig) : null).toEqual(expectedSource);
+
+      const fromPrRemote = await createCoreWorktree(
+        {
+          cwd: repoDir,
+          action: "branch-off",
+          refName: `${remoteName}/fork-feature`,
+          branchName: "from-named-pr-remote",
+          worktreeSlug: "from-named-pr-remote",
+          paseoHome,
+        },
+        createCoreDeps({ github }),
+      );
+      expect(fromPrRemote.untrustedSource).toEqual(expectedSource);
+    });
+
+    test("recovers change request provenance for unmarked hashed fork PR remotes only", async () => {
+      const { tempDir, repoDir } = createGitRepo();
+      cleanupPaths.push(tempDir);
+      const originUrl = "https://github.com/getpaseo/paseo.git";
+      git(repoDir, "remote", "add", "origin", originUrl);
+      const addPrRemote = (name: string, url: string, fetch: boolean) => {
+        git(repoDir, "config", `remote.${name}.url`, url);
+        if (fetch) {
+          git(
+            repoDir,
+            "config",
+            `remote.${name}.fetch`,
+            `+refs/heads/feat:refs/remotes/${name}/feat`,
+          );
+        }
+        git(repoDir, "update-ref", `refs/remotes/${name}/feat`, "main");
+      };
+      // A fork's head remote created before provenance was recorded.
+      addPrRemote("paseo-pr-526-abc12345", "git@github.com:contributor/paseo.git", true);
+      // A same-repository head remote copies the URL of the remote that served the PR.
+      addPrRemote("paseo-pr-527-def67890", originUrl, true);
+      // A same-repository synthetic push remote has no fetch refspec.
+      addPrRemote("paseo-pr-528", originUrl, false);
+
+      await expect(
+        resolveGitRefUntrustedSource({ cwd: repoDir, ref: "paseo-pr-526-abc12345/feat" }),
+      ).resolves.toEqual({
+        kind: "change_request",
+        forge: "github",
+        number: 526,
+        headRepository: "contributor/paseo",
+      });
+      await expect(
+        resolveGitRefUntrustedSource({ cwd: repoDir, ref: "paseo-pr-527-def67890/feat" }),
+      ).resolves.toBeUndefined();
+      await expect(
+        resolveGitRefUntrustedSource({ cwd: repoDir, ref: "paseo-pr-528/feat" }),
+      ).resolves.toBeUndefined();
     });
   });
 });

@@ -226,7 +226,7 @@ function insertQueueRow(input: { sql: WriteSql; record: PersistedQueuedMessage }
     record.urgency,
     record.held ? 1 : 0,
     record.state,
-    null,
+    record.dispatchAttemptedAt ?? null,
     record.fingerprint === undefined ? null : encodeText(record.fingerprint),
   );
 }
@@ -273,6 +273,47 @@ function enqueueInTransaction(input: {
   const record = buildInsertedRecord({ message, seq });
   insertQueueRow({ sql, record });
   return { status: "inserted", record };
+}
+
+/**
+ * Writes a recipient's messages as they are, keeping their ids, sequence numbers, states and
+ * dispatch attempts, and raises the recipient's `next_seq` to at least `nextSeq`. Messages whose
+ * id is already stored are skipped, so importing the same queue twice adds nothing. Returns the
+ * number of messages written.
+ */
+export function importQueuedMessages(
+  database: DaemonDatabase,
+  input: { recipientId: string; nextSeq: number; items: readonly PersistedQueuedMessage[] },
+): number {
+  const { recipientId, items } = input;
+  assertValidRecipientId(recipientId);
+  const nextSeq = items.reduce((max, item) => Math.max(max, item.seq + 1), input.nextSeq);
+  return database.write((sql) => {
+    sql.run(
+      "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) VALUES (?, ?) " +
+        "ON CONFLICT (recipient_id) DO UPDATE SET next_seq = MAX(next_seq, excluded.next_seq)",
+      recipientId,
+      nextSeq,
+    );
+    let imported = 0;
+    for (const record of items) {
+      if (record.recipientId !== recipientId) {
+        throw new Error(
+          `Queued message ${record.id} belongs to ${record.recipientId}, not ${recipientId}`,
+        );
+      }
+      const existing = sql.get<{ present: number }>(
+        "SELECT 1 AS present FROM agent_message_queue_items WHERE recipient_id = ? AND id_json = ?",
+        recipientId,
+        encodeText(record.id),
+      );
+      if (!existing) {
+        insertQueueRow({ sql, record });
+        imported += 1;
+      }
+    }
+    return imported;
+  });
 }
 
 /**
