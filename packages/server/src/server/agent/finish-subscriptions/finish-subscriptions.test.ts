@@ -1,9 +1,14 @@
-import { createIdleRuntimeCleanup } from "../idle-runtime-cleanup/index.js";
+import {
+  createIdleRuntimeCleanup,
+  type RuntimeCleanupCandidate,
+} from "../idle-runtime-cleanup/index.js";
+import type { ThreadQueueMode } from "../thread-queue/decide.js";
+import { createThreadQueue } from "../thread-queue/index.js";
 import { HostObservationError } from "../host-operations/index.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, onTestFinished, test } from "vitest";
 import {
   formatAgentMessage,
   parseAgentMessage,
@@ -1202,5 +1207,233 @@ describe("suppressing redundant finished notices after an explicit child report"
     state.observation.waits[0]!.result.resolve(outcome("idle", "remote-child", "Done after bash"));
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Done after bash");
+  });
+});
+
+async function decisionRows(queueDir: string): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(join(queueDir, "decisions.jsonl"), "utf8").catch(() => "");
+  return text
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function threadQueueDir(
+  home: string,
+  mode: ThreadQueueMode,
+  idleCap: number,
+  ranks: Record<string, number>,
+  writtenAt: number,
+): Promise<string> {
+  const queueDir = join(home, "thread-queue");
+  await mkdir(queueDir, { recursive: true });
+  await writeFile(
+    join(queueDir, "settings.json"),
+    JSON.stringify({ version: 1, mode, workingCap: 4, idleCap }),
+  );
+  await writeFile(
+    join(queueDir, "order.json"),
+    JSON.stringify({
+      version: 1,
+      writtenAt: new Date(writtenAt).toISOString(),
+      exemptAgentIds: [],
+      ranks,
+    }),
+  );
+  return queueDir;
+}
+
+// The idle cap must never close a child whose parent is still owed its finish notice (plan: "Idle
+// cap", first row of "Tests still to be written"). These use the real finish subscriptions, so the
+// protection comes from `hasPendingForChild`, not from a faked check.
+describe("the idle cap and a child whose parent is still owed its finish notice", () => {
+  const MINUTE = 60_000;
+  const BASE = Date.parse("2026-12-16T12:00:00.000Z");
+
+  /**
+   * An idle unranked child the parent waits on, and an idle ranked agent, over an idle cap of one
+   * in mode `both`: the child is the cap's next pick. Closing the child ends its observation as
+   * closed, as the daemon's real close does.
+   */
+  async function capScenario(sweepAt: number) {
+    const s = await scenario();
+    const queueDir = await threadQueueDir(s.home, "both", 1, { other: 1 }, sweepAt);
+    let time = sweepAt;
+    const threadQueue = createThreadQueue({
+      dir: queueDir,
+      now: () => time,
+      workingAgents: () => [],
+    });
+    const closed: string[] = [];
+    const identities = new Map<string, object>();
+    function capture(agentId: string, parentAgentId?: string): RuntimeCleanupCandidate {
+      const identity = identities.get(agentId) ?? {};
+      identities.set(agentId, identity);
+      return {
+        identity,
+        agentId,
+        parentAgentId,
+        provider: "test",
+        sessionId: agentId,
+        lastActivityAt: BASE,
+        isEligible: () => !closed.includes(agentId),
+        closeIfEligible: async (revalidate) => {
+          if (!revalidate()) return false;
+          closed.push(agentId);
+          for (const wait of s.observation.waitsFor(agentId))
+            wait.result.resolve(outcome("closed", agentId));
+          return true;
+        },
+      };
+    }
+    const cleanup = createIdleRuntimeCleanup({
+      enabled: true,
+      logger: createTestLogger(),
+      now: () => time,
+      runtimes: () =>
+        [capture("child", "parent"), capture("other")].filter(
+          (runtime) => !closed.includes(runtime.agentId),
+        ),
+      isProtected: (agentId) => s.service.hasPendingForCaller(agentId),
+      hasPendingForChild: (agentId) => s.service.hasPendingForChild(agentId),
+      schedule: () => () => {},
+      threadQueue,
+    });
+    onTestFinished(() => cleanup.close());
+    return {
+      ...s,
+      queueDir,
+      closed,
+      sweep: async () => {
+        await cleanup.sweep();
+        time += 1_000;
+      },
+    };
+  }
+
+  test("Given a parent registered for an idle child that is the idle cap's next pick, When the cleaner sweeps in mode both, Then the child stays open and the parent hears no was closed before the child's notice", async () => {
+    // Given
+    const s = await capScenario(BASE + 10 * MINUTE);
+    await s.service.register(intent);
+    await until(() => s.observation.waitsFor("child").length === 1);
+
+    // When
+    await s.sweep();
+    await s.sweep();
+
+    // Then
+    expect(s.closed).not.toContain("child");
+    expect(await decisionRows(s.queueDir)).not.toContainEqual(
+      expect.objectContaining({ event: "idle-close", agentId: "child" }),
+    );
+    expect(s.delivery.prompts.filter((prompt) => prompt.includes("was closed"))).toEqual([]);
+    s.observation.waitsFor("child")[0]!.result.resolve(outcome("idle", "child", "Report ready"));
+    await until(() => s.delivery.prompts.length === 1);
+    expect(s.delivery.prompts[0]).toContain("Report ready");
+    expect(s.delivery.prompts.filter((prompt) => prompt.includes("was closed"))).toEqual([]);
+  });
+
+  test("Given a parent registered for a child idle past 60 minutes, When the cleaner sweeps in mode both, Then the 60-minute sweep still closes the child as it does today", async () => {
+    // Given
+    const s = await capScenario(BASE + 61 * MINUTE);
+    await s.service.register(intent);
+    await until(() => s.observation.waitsFor("child").length === 1);
+
+    // When
+    await s.sweep();
+
+    // Then
+    expect(s.closed).toContain("child");
+    await until(() => s.delivery.prompts.length === 1);
+    expect(s.delivery.prompts[0]).toContain("was closed");
+  });
+});
+
+// A "was closed" notice to a parent is the logged input of the stop condition "any false notice"
+// (plan: "Decision log", fifth Paseo row of "Tests still to be written").
+describe("closed-notice decision rows", () => {
+  const NOW = Date.parse("2026-12-16T12:00:00.000Z");
+
+  async function noticeScenario(mode: ThreadQueueMode) {
+    const home = await mkdtemp(join(tmpdir(), "finish-closed-notice-"));
+    homes.push(home);
+    const queueDir = await threadQueueDir(home, mode, 10, {}, NOW);
+    const threadQueue = createThreadQueue({
+      dir: queueDir,
+      now: () => NOW,
+      workingAgents: () => [],
+    });
+    const observation = new Observation();
+    const delivery = new Delivery();
+    const service = createFinishSubscriptions({
+      store: createJsonFinishSubscriptionStore(home),
+      messages: () => delivery,
+      open: observation.open.bind(observation),
+      pendingWork: observation.pendingWork.bind(observation),
+      callerIsActive: async () => true,
+      serverId: "origin",
+      logger: createTestLogger(),
+      retryDelayMs: 1,
+      threadQueue,
+    });
+    services.push(service);
+    await service.start();
+    return { queueDir, observation, delivery, service };
+  }
+
+  async function closedNoticeRows(queueDir: string) {
+    return (await decisionRows(queueDir)).filter((row) => row.event === "closed-notice");
+  }
+
+  test.each(["shadow", "working", "both"] as const)(
+    "Given mode %s, When a parent is sent a was closed notice, Then one closed-notice row names the child",
+    async (mode) => {
+      // Given
+      const s = await noticeScenario(mode);
+      await s.service.register(intent);
+      await until(() => s.observation.waits.length === 1);
+
+      // When
+      s.observation.waits[0]!.result.resolve(outcome("closed"));
+      await until(() => s.delivery.prompts.length === 1);
+      expect(s.delivery.prompts[0]).toContain("was closed");
+
+      // Then
+      await expect
+        .poll(() => closedNoticeRows(s.queueDir))
+        .toEqual([expect.objectContaining({ event: "closed-notice", agentId: "child" })]);
+    },
+  );
+
+  test("Given mode off, When a parent is sent a was closed notice, Then no closed-notice row is written", async () => {
+    // Given
+    const s = await noticeScenario("off");
+    await s.service.register(intent);
+    await until(() => s.observation.waits.length === 1);
+
+    // When
+    s.observation.waits[0]!.result.resolve(outcome("closed"));
+    await until(() => s.delivery.prompts.length === 1);
+    s.delivery.acknowledgments[0]!.resolve("steered");
+    await until(() => !s.service.hasPendingForCaller("parent"));
+
+    // Then
+    expect(await closedNoticeRows(s.queueDir)).toEqual([]);
+  });
+
+  test("Given mode working, When a parent is sent a finished notice, Then no closed-notice row is written", async () => {
+    // Given
+    const s = await noticeScenario("working");
+    await s.service.register(intent);
+    await until(() => s.observation.waits.length === 1);
+
+    // When
+    s.observation.waits[0]!.result.resolve(outcome("idle", "child", "All done"));
+    await until(() => s.delivery.prompts.length === 1);
+    s.delivery.acknowledgments[0]!.resolve("steered");
+    await until(() => !s.service.hasPendingForCaller("parent"));
+
+    // Then
+    expect(await closedNoticeRows(s.queueDir)).toEqual([]);
   });
 });

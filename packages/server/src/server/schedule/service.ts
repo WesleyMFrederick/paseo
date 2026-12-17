@@ -1,4 +1,5 @@
 import { formatSystemNotificationPrompt } from "../agent/agent-messages/index.js";
+import type { ThreadQueue } from "../agent/thread-queue/index.js";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -270,6 +271,7 @@ interface ScheduleWorkspaceCreateInput {
 }
 
 export interface ScheduleServiceOptions {
+  threadQueue?: Pick<ThreadQueue, "noteUnaskedStart">;
   paseoHome: string;
   logger: Logger;
   agentManager: ScheduleAgentManager;
@@ -290,6 +292,7 @@ export class ScheduleService {
   private readonly store: ScheduleStore;
   private readonly logger: Logger;
   private readonly agentManager: ScheduleAgentManager;
+  private readonly threadQueue: ScheduleServiceOptions["threadQueue"];
   private readonly agentStorage: AgentStorage;
   private readonly createAgent: BoundCreateAgentCommand;
   private readonly createDirectoryWorkspace: (
@@ -312,6 +315,7 @@ export class ScheduleService {
   constructor(options: ScheduleServiceOptions) {
     this.logger = options.logger.child({ module: "schedule-service" });
     this.agentManager = options.agentManager;
+    this.threadQueue = options.threadQueue;
     this.store = new ScheduleStore(
       join(options.paseoHome, "schedules"),
       this.logger,
@@ -1003,28 +1007,28 @@ export class ScheduleService {
     requireSchedule(updatedSchedule, params.scheduleId);
   }
 
+  private async loadScheduleTarget(agentId: string) {
+    const record = await this.agentStorage.get(agentId);
+    if (!record) throw new ScheduleTargetGoneError(`Agent ${agentId} no longer exists`);
+    if (record.archivedAt) throw new ScheduleTargetGoneError(`Agent ${agentId} is archived`);
+    return ensureAgentLoaded(agentId, {
+      agentManager: this.agentManager,
+      agentStorage: this.agentStorage,
+      logger: this.logger,
+    });
+  }
+
   private async executeSchedule(
     schedule: StoredSchedule,
     runId: string,
   ): Promise<ScheduleExecutionResult> {
     if (schedule.target.type === "agent") {
       const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
-      const record = await this.agentStorage.get(schedule.target.agentId);
-      if (!record) {
-        throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} no longer exists`);
-      }
-      if (record.archivedAt) {
-        throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} is archived`);
-      }
-
-      const agent = await ensureAgentLoaded(schedule.target.agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        logger: this.logger,
-      });
+      const agent = await this.loadScheduleTarget(schedule.target.agentId);
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
+      this.threadQueue?.noteUnaskedStart(agent.id, "ungated", "schedule");
       await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
         replaceRunning: true,
         activeTurnBehavior: "steer",
