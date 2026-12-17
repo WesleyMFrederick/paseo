@@ -5,6 +5,7 @@ import type { FinishSubscriptions, FinishRegistration } from "../finish-subscrip
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import type { AgentMessageReceipt } from "../agent-messages/delivery.js";
 import { TOP_LEVEL_QUEUED_PROMPT_GUIDANCE } from "../agent-messages/guidance.js";
+import type { ThreadQueue } from "../thread-queue/index.js";
 import {
   createHostResolver,
   HostOperationRejectedError,
@@ -157,6 +158,7 @@ export interface PaseoToolHostDependencies {
     targets: { provider: string; model?: string }[],
   ) => Promise<TargetUsageReport[][]>;
   agentMessages?: () => AgentMessageDelivery;
+  threadQueue?: ThreadQueue;
   changeRequestWatches?: ChangeRequestWatches;
   finishSubscriptions?: () => FinishSubscriptions;
   serverId?: string;
@@ -2181,54 +2183,59 @@ function createToolCatalog(
         reportCreatedAfterCancel(createdAgentId, created?.config.title ?? undefined);
         return true;
       };
-      const { snapshot, initialPromptStarted } = await createAgentCommand(
-        {
-          agentManager,
-          agentStorage,
-          finishSubscriptions: options.finishSubscriptions?.(),
-          logger: childLogger,
-          paseoHome: options.paseoHome,
-          worktreesRoot: options.worktreesRoot,
-          terminalManager,
-          providerSnapshotManager,
-          createPaseoWorktree: options.createPaseoWorktree,
-          ...(options.ensureWorkspaceForCreate
-            ? { ensureWorkspaceForCreate: options.ensureWorkspaceForCreate }
-            : {}),
-        },
-        {
-          kind: "mcp",
-          provider: parsedArgs.provider,
-          title: parsedArgs.title,
-          initialPrompt: parsedArgs.initialPrompt,
-          config: createConfig,
-          cwd: resolvedArgs.cwd,
-          workspaceId: resolvedArgs.workspaceId,
-          createWorkspace: resolvedArgs.createWorkspace,
-          thinking: settings.thinkingOptionId,
-          providerOptions: settings.features,
-          labels: {
-            ...parsedArgs.labels,
-            ...(callerAgentId && !resolvedArgs.detached && options.serverId
-              ? { "paseo.parent-server-id": options.serverId }
+      const { snapshot, initialPromptStarted, initialPromptHeld, heldNotice } =
+        await createAgentCommand(
+          {
+            agentManager,
+            agentStorage,
+            threadQueue: options.threadQueue,
+            get agentMessages() {
+              return agentMessages();
+            },
+            finishSubscriptions: options.finishSubscriptions?.(),
+            logger: childLogger,
+            paseoHome: options.paseoHome,
+            worktreesRoot: options.worktreesRoot,
+            terminalManager,
+            providerSnapshotManager,
+            createPaseoWorktree: options.createPaseoWorktree,
+            ...(options.ensureWorkspaceForCreate
+              ? { ensureWorkspaceForCreate: options.ensureWorkspaceForCreate }
               : {}),
           },
-          mode: settings.modeId,
-          promptFailure: "throw",
-          notifyOnFinish,
-          background: parsedArgs.background,
-          detached: resolvedArgs.detached,
-          callerAgentId,
-          callerContext,
-          signal: context.signal,
-          onCreated: ({ agentId }) => {
-            createdAgentId = agentId;
+          {
+            kind: "mcp",
+            provider: parsedArgs.provider,
+            title: parsedArgs.title,
+            initialPrompt: parsedArgs.initialPrompt,
+            config: createConfig,
+            cwd: resolvedArgs.cwd,
+            workspaceId: resolvedArgs.workspaceId,
+            createWorkspace: resolvedArgs.createWorkspace,
+            thinking: settings.thinkingOptionId,
+            providerOptions: settings.features,
+            labels: {
+              ...parsedArgs.labels,
+              ...(callerAgentId && !resolvedArgs.detached && options.serverId
+                ? { "paseo.parent-server-id": options.serverId }
+                : {}),
+            },
+            mode: settings.modeId,
+            promptFailure: "throw",
+            notifyOnFinish,
+            background: parsedArgs.background,
+            detached: resolvedArgs.detached,
+            callerAgentId,
+            callerContext,
+            signal: context.signal,
+            onCreated: ({ agentId }) => {
+              createdAgentId = agentId;
+            },
           },
-        },
-      ).catch((error: unknown) => {
-        reportIfCancelledAfterCreate();
-        throw error;
-      });
+        ).catch((error: unknown) => {
+          reportIfCancelledAfterCreate();
+          throw error;
+        });
 
       // Return immediately for async creation.
       const currentSnapshot = agentManager.getAgent(snapshot.id) ?? snapshot;
@@ -2238,6 +2245,8 @@ function createToolCatalog(
         cancelledAfterCreate,
         notifyOnFinish,
         initialPromptStarted,
+        initialPromptHeld,
+        heldNotice,
       });
       const response = {
         content: [],
@@ -2261,13 +2270,23 @@ function createToolCatalog(
     cancelledAfterCreate: boolean;
     notifyOnFinish: boolean;
     initialPromptStarted: boolean;
+    initialPromptHeld: boolean;
+    heldNotice?: string;
   }): string {
     if (input.cancelledAfterCreate) {
       return `This create_agent call was cancelled after it had already created agent ${input.agentId}. The agent exists; archive it with archive_agent if you do not want it.`;
     }
-    if (callerAgentId && input.notifyOnFinish && input.initialPromptStarted) {
-      return "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
+    const held = input.heldNotice;
+    if (
+      callerAgentId &&
+      input.notifyOnFinish &&
+      (input.initialPromptStarted || input.initialPromptHeld)
+    ) {
+      const notice =
+        "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
+      return held ? `${held} ${notice}` : notice;
     }
+    if (held) return held;
     return "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
   }
 
@@ -2630,6 +2649,7 @@ function createToolCatalog(
           rejectNotification();
         });
         const guidance = callerAgentId ? receipt.guidance : TOP_LEVEL_QUEUED_PROMPT_GUIDANCE;
+        const status = agentManager.getAgent(agentId)?.lifecycle ?? "idle";
         return {
           content: [],
           structuredContent: {
@@ -2637,7 +2657,7 @@ function createToolCatalog(
             deliveryStatus: receipt.status,
             messageId: receipt.messageId,
             activeTurnBehavior: receipt.activeTurnBehavior,
-            status: agentManager.getAgent(agentId)?.lifecycle ?? "idle",
+            status,
             guidance: notifying ? `${guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}` : guidance,
           },
         };
@@ -2668,6 +2688,7 @@ function createToolCatalog(
       }
 
       const dispatch = await sendPromptToAgent({
+        threadQueue: options.threadQueue,
         agentMessages: agentMessages(),
         agentManager,
         agentStorage,

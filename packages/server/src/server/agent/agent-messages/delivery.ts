@@ -19,6 +19,7 @@ import type {
   AgentTimelineItem,
 } from "../agent-sdk-types.js";
 import { resolveAgentPrompt, type ResolvedAgentPrompt } from "../prompt-attachments.js";
+import type { ThreadQueueDoor } from "../thread-queue/decide.js";
 import { envelopeMessage, prepareAgentMessage, type AgentPromptSource } from "./envelope.js";
 import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 import { findSubmitted } from "./internal/submitted.js";
@@ -60,6 +61,7 @@ export interface AgentMessageReceipt {
   activeTurnBehavior: AgentMessageBehavior;
   /** What happens to the message, and how the sender can change it. */
   guidance: string;
+  heldNotice?: string;
   dispatched: Promise<PromptDispatchDisposition>;
 }
 export type DirectSendResult<Result extends PromptDispatchResult> =
@@ -177,6 +179,10 @@ interface JoinedPrompt {
 /** The messages an error concerns. */
 type ErrorContext = Pick<DispatchRequest, "recipientId" | "messageIds">;
 interface Dependencies {
+  requestTurnStart?(recipientId: string, door: ThreadQueueDoor, waitingSince: number): boolean;
+  noteUnaskedStart?(recipientId: string, event: "direct" | "ungated", door: ThreadQueueDoor): void;
+  heldNotice?(recipientId: string): string | undefined;
+  onDiscard?(recipientId: string, messageIds: string[]): void;
   /** Holds every admitted message until the provider takes it. */
   store: AgentMessageQueueStore;
   /** Where uploaded image attachments are read from at dispatch. */
@@ -230,12 +236,14 @@ export interface AgentMessageDelivery {
     /** Resolves once the recipient's restart resume was sent or abandoned. */
     waitForResume?: (recipientId: string) => Promise<void>;
   }): Promise<void>;
+  /** An allowed first prompt stays with its creator for immediate dispatch. */
+  enqueue(message: Message, door: "first-prompt"): Promise<AgentMessageReceipt | undefined>;
   /**
    * Admit a message and resolve once it is saved. A queued one waits for the running turn to
    * end; a steer or an interrupt releases at once, and human or promoted ones take queued items
    * ahead of them.
    */
-  enqueue(message: Message): Promise<AgentMessageReceipt>;
+  enqueue(message: Message, door?: "message"): Promise<AgentMessageReceipt>;
   /**
    * Send a prompt directly without sweeping queued messages. Queued messages remain in the queue
    * and dispatch once the turn settles. A non-command prompt that starts after a Stop reopens any
@@ -537,6 +545,21 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     dependencies.onError(error, { recipientId, messageIds });
   }
 
+  function mayStartTurn(recipientId: string, door: "message" | "first-prompt", since: number) {
+    try {
+      return dependencies.requestTurnStart?.(recipientId, door, since) ?? true;
+    } catch (error) {
+      report(error, recipientId);
+      return true;
+    }
+  }
+
+  function mayStartBatch(recipientId: string, messages: Admitted[]): boolean {
+    const first = messages.find(isQueued);
+    if (!first || messages.some((message) => isQueued(message) && !message.source)) return true;
+    return mayStartTurn(recipientId, "message", Date.parse(first.enqueuedAt));
+  }
+
   function changed(recipientId: string): void {
     for (const listener of changeListeners) listener(recipientId);
   }
@@ -625,6 +648,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       idleOnly,
       admit() {
         if (messages.some(isWithdrawn) || stopped()) return false;
+        if ((idleOnly || !isRunning(recipientId)) && messages.some((message) => !message.source))
+          dependencies.noteUnaskedStart?.(recipientId, "direct", "user");
         for (const message of messages) message.state = "claimed";
         return true;
       },
@@ -750,6 +775,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     for (const message of messages) fail(message, error);
     report(error, recipientId, ids);
     await removed;
+    try {
+      dependencies.onDiscard?.(recipientId, ids);
+    } catch (discardError) {
+      report(discardError, recipientId, ids);
+    }
   }
 
   /** The saved messages of a batch that are still queued, as the prompts they become. */
@@ -1042,11 +1072,17 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   ): Promise<void> {
     await Promise.allSettled(ahead.map((message) => message.saved));
     if (stopped()) return;
+    let allowed: boolean | undefined;
+    const mayStart = () => (allowed ??= mayStartBatch(recipientId, ahead));
     const urgent = ahead.filter(isUrgent);
     if (urgent.length) {
       // A command the provider runs beside the turn replaces nothing, so it takes nothing along.
       await offerOutOfBand(recipientId, beforeSwitch(urgent), stopped, () => true, onDispatched);
-      if (await release(recipientId, ahead, stopped, onDispatched)) return;
+      if (
+        (isRunning(recipientId) || mayStart()) &&
+        (await release(recipientId, ahead, stopped, onDispatched))
+      )
+        return;
     }
     const waiting = (): boolean => inbox.phase === "waiting" && !inbox.restoring;
     if (!waiting()) return;
@@ -1055,8 +1091,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running, onDispatched);
     // Later mode groups stay queued for the turn ends that follow.
     const [next = []] = modeGroups(ahead.filter(isQueued));
-    if (waiting() && !isRunning(recipientId))
-      await deliver(recipientId, next, stopped, { idleOnly: true, onDispatched });
+    if (waiting() && !isRunning(recipientId)) {
+      if (next.length && mayStart())
+        await deliver(recipientId, next, stopped, { idleOnly: true, onDispatched });
+    }
     // A turn kept open only for background work would hold the queue until the work ends, so the
     // group's leading ordinary messages go in as a steer, steer-only. A provider switch, a mode
     // change or a command waits, with everything queued after it.
@@ -1401,16 +1439,46 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     await Promise.all(writes);
   }
 
+  /** A message from an agent that must wait for a slot says so in its receipt. */
+  function markHeld(item: Admitted, firstPrompt: boolean): void {
+    const { recipientId } = item;
+    if (!isQueued(item) || isRunning(recipientId)) return;
+    if (!firstPrompt && mayStartBatch(recipientId, inboxes.get(recipientId)!.messages)) return;
+    const notice = dependencies.heldNotice?.(recipientId);
+    if (!notice) return;
+    item.receipt.heldNotice = notice;
+    item.receipt.guidance = notice;
+  }
+
+  function enqueue(message: Message, door: "first-prompt"): Promise<AgentMessageReceipt | undefined>;
+  function enqueue(message: Message, door?: "message"): Promise<AgentMessageReceipt>;
+  function enqueue(message: Message, door: "message" | "first-prompt" = "message") {
+    return door === "first-prompt"
+      ? enqueueMessage(message, { door })
+      : enqueueMessage(message, { door });
+  }
+
+  interface EnqueueOptions {
+    insertBeforeId?: string;
+    resolveAttachments?: () => Promise<AgentAttachment[]>;
+  }
+
+  /** A first prompt the thread queue allows returns nothing: its creator dispatches it at once. */
+  function enqueueMessage(
+    message: Message,
+    options: EnqueueOptions & { door: "first-prompt" },
+  ): Promise<AgentMessageReceipt | undefined>;
+  function enqueueMessage(
+    message: Message,
+    options?: EnqueueOptions & { door?: "message" },
+  ): Promise<AgentMessageReceipt>;
   async function enqueueMessage(
     message: Message,
-    options: {
-      insertBeforeId?: string;
-      resolveAttachments?: () => Promise<AgentAttachment[]>;
-    } = {},
-  ): Promise<AgentMessageReceipt> {
+    options: EnqueueOptions & { door?: "message" | "first-prompt" } = {},
+  ): Promise<AgentMessageReceipt | undefined> {
     if (closed) throw new Error("Agent message delivery is closed");
     const { recipientId, fingerprint } = message;
-    const { insertBeforeId, resolveAttachments } = options;
+    const { door = "message", insertBeforeId, resolveAttachments } = options;
     const attachments = [...(message.attachments ?? [])];
     if (!message.text.trim() && !attachments.length && !resolveAttachments) {
       throw new Error("Agent message is empty");
@@ -1422,6 +1490,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       await queued.saved;
       return queued.receipt;
     }
+    const now = Date.now();
+    const firstPrompt = door === "first-prompt";
+    if (firstPrompt && mayStartTurn(recipientId, door, now)) return;
     const requestedBehavior = message.activeTurnBehavior ?? "queue";
     const activeTurnBehavior: AgentMessageBehavior =
       requestedBehavior === "steer" && isRunning(recipientId) && !canSteer(recipientId)
@@ -1432,7 +1503,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       {
         recipientId,
         id,
-        enqueuedAt: new Date().toISOString(),
+        enqueuedAt: new Date(now).toISOString(),
         text: message.text,
         attachments,
         source,
@@ -1452,6 +1523,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     item.saved = save(item, insertBeforeId, resolveAttachments);
     item.saved.catch(() => undefined);
     await item.saved;
+    if (source) markHeld(item, firstPrompt);
     announceEnqueued(recipientId, id, source);
     return item.receipt;
   }
@@ -1508,9 +1580,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         );
       }
     },
-    enqueue(message) {
-      return enqueueMessage(message);
-    },
+    enqueue,
     async sendDirect<Result extends PromptDispatchResult>(
       direct: DirectPrompt,
       send: (joined: JoinedPrompt) => Promise<Result>,

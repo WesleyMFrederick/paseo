@@ -103,6 +103,11 @@ export async function returnFromRelayToWaysToConnect(page: Page): Promise<void> 
   await expect(page.getByRole("switch", { name: "Tailscale", exact: true })).toBeVisible();
 }
 
+export async function closePairDeviceWaysSheet(page: Page): Promise<void> {
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("devices-relay")).toHaveCount(0);
+}
+
 export async function openPairDeviceWaysSheet(page: Page): Promise<void> {
   await expect(page.getByTestId("devices-pair-button")).toBeVisible();
   await page.getByTestId("devices-pair-button").click();

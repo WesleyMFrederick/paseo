@@ -4,6 +4,7 @@ import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { sendPromptToAgent, unarchiveAgentState } from "./agent/agent-prompt.js";
 import { createChangeRequestWatches } from "./agent/change-request-watches/index.js";
 import { createIdleRuntimeCleanup } from "./agent/idle-runtime-cleanup/index.js";
+import { createThreadQueue } from "./agent/thread-queue/index.js";
 import {
   createFinishSubscriptions,
   createFinishObservation,
@@ -1378,7 +1379,28 @@ async function assemblePaseoDaemon({
     );
   };
 
+  const threadQueue = createThreadQueue({
+    dir: path.join(config.paseoHome, "thread-queue"),
+    now: Date.now,
+    workingAgents: () =>
+      agentManager
+        .listAgents({ includeInternal: true })
+        .filter(({ id }) => agentManager.hasInFlightRun(id))
+        .map(({ id }) => ({
+          agentId: id,
+          awaitingPermission: agentManager.hasPendingPermissions(id),
+        })),
+    onError: (err) => logger.warn({ err }, "Thread queue file operation failed"),
+  });
+  function getAgentMessages(): AgentMessageDelivery {
+    if (!wsServer) throw new Error("Daemon is not accepting agent messages");
+    return wsServer.agentMessages;
+  }
   const createAgentCommandDependencies: CreateAgentCommandDependencies = {
+    threadQueue,
+    get agentMessages() {
+      return getAgentMessages();
+    },
     agentManager,
     agentStorage,
     logger,
@@ -1568,6 +1590,7 @@ async function assemblePaseoDaemon({
     );
   };
   const scheduleService = new ScheduleService({
+    threadQueue,
     paseoHome: config.paseoHome,
     logger,
     agentManager,
@@ -1630,6 +1653,7 @@ async function assemblePaseoDaemon({
   logger.info({ elapsed: elapsed() }, "Preparing voice and MCP runtime");
 
   const finishSubscriptions = createFinishSubscriptions({
+    threadQueue,
     store: createJsonFinishSubscriptionStore(config.paseoHome),
     serverId,
     logger,
@@ -1669,7 +1693,15 @@ async function assemblePaseoDaemon({
   ): void {
     agentManager.subscribe(
       (event) => {
+        if (event.type === "agent_state") {
+          const { id } = event.agent;
+          threadQueue.noteAgentState(id, {
+            working: agentManager.hasInFlightRun(id),
+            awaitingPermission: agentManager.hasPendingPermissions(id),
+          });
+        }
         if (event.type !== "agent_removed") return;
+        threadQueue.noteAgentState(event.agentId, { working: false, awaitingPermission: false });
         void agentMessages
           .clearRecipient(event.agentId)
           .catch((err) =>
@@ -1684,8 +1716,10 @@ async function assemblePaseoDaemon({
   }
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
+    threadQueue,
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
+    hasPendingForChild: (agentId) => finishSubscriptions.hasPendingForChild(agentId),
     isProtected: (agentId) =>
       finishSubscriptions.hasPendingForCaller(agentId) ||
       (wsServer?.agentMessages.hasPending(agentId) ?? false),
@@ -1702,10 +1736,8 @@ async function assemblePaseoDaemon({
   ): PaseoToolHostDependencies => ({
     changeRequestWatches,
     finishSubscriptions: () => finishSubscriptions,
-    agentMessages: () => {
-      if (!wsServer) throw new Error("Daemon is not accepting agent messages");
-      return wsServer.agentMessages;
-    },
+    threadQueue,
+    agentMessages: getAgentMessages,
     serverId,
     hosts: () => {
       if (!wsServer) throw new Error("Daemon is not accepting host operations");
@@ -2073,6 +2105,7 @@ async function assemblePaseoDaemon({
               daemonConfigStore,
               mcpBaseUrl,
               {
+                threadQueue,
                 getAllowedOrigins: () => allowedOrigins,
                 getHostnames: () => configuredHostnames,
                 daemonStatusRpc: dependencies.serverFeatureOverrides?.daemonStatusRpc,

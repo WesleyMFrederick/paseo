@@ -1,3 +1,4 @@
+import type { ThreadQueue } from "./thread-queue/index.js";
 import {
   prepareAgentMessage,
   type AgentMessageDelivery,
@@ -408,6 +409,7 @@ export interface SendPromptToAgentParams {
 
 /** A prompt that does not wait its turn. */
 export interface SendDirectPromptParams extends SendPromptToAgentParams {
+  threadQueue?: Pick<ThreadQueue, "noteUnaskedStart">;
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
   /** Raw message text when the caller has it, used if queueing behind a boundary. */
   text?: string;
@@ -537,6 +539,7 @@ export async function sendPromptToAgent(
     resolveAttachments,
     fingerprint,
     resumesTurn,
+    threadQueue,
     ...send
   } = params;
   return agentMessages.sendDirect(
@@ -557,8 +560,9 @@ export async function sendPromptToAgent(
       onDispatch: params.onDispatch,
       resumesTurn,
     },
-    (joined) =>
-      sendPreparedPromptToAgent({
+    (joined) => {
+      threadQueue?.noteUnaskedStart(params.agentId, "direct", "user");
+      return sendPreparedPromptToAgent({
         ...send,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
@@ -567,7 +571,8 @@ export async function sendPromptToAgent(
         runOptions: joined.messageId
           ? { ...send.runOptions, clientMessageId: joined.messageId }
           : send.runOptions,
-      }),
+      });
+    },
   );
 }
 

@@ -1,6 +1,7 @@
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
+import type { ThreadQueue } from "./agent/thread-queue/index.js";
 import {
   AgentDirectory,
   agentQueryMatchClass,
@@ -584,6 +585,7 @@ export interface SessionOptions {
   agentStorage: AgentStorage;
   messageReceipts: Pick<MessageReceipts, "send" | "accept">;
   agentMessages: AgentMessageDelivery;
+  threadQueue?: ThreadQueue;
   agentQueue?: AgentQueueBackend;
   /** The daemon's archive heads, shared by every session. A session without them builds its own. */
   archiveHeads?: ArchiveHeads;
@@ -1021,6 +1023,7 @@ export class Session {
   private readonly workspaceScripts: WorkspaceScriptsService;
   private readonly messageReceipts: Pick<MessageReceipts, "send" | "accept">;
   private readonly agentMessages: AgentMessageDelivery;
+  private readonly threadQueue?: ThreadQueue;
   private readonly agentQueue: AgentQueueBackend;
   private readonly ownsAgentQueue: boolean;
   private readonly archiveHeads: ArchiveHeads;
@@ -1115,6 +1118,7 @@ export class Session {
     this.paseoHome = paseoHome;
     this.messageReceipts = options.messageReceipts;
     this.agentMessages = options.agentMessages;
+    this.threadQueue = options.threadQueue;
     this.ownsAgentQueue = !options.agentQueue;
     this.agentQueue = this.resolveAgentQueue(options);
     this.ownsArchiveHeads = !options.archiveHeads;
@@ -4997,6 +5001,7 @@ export class Session {
 
     try {
       await sendPromptToAgent({
+        threadQueue: this.threadQueue,
         agentMessages: this.agentMessages,
         agentManager: this.agentManager,
         agentStorage: this.agentStorage,
@@ -5421,6 +5426,8 @@ export class Session {
 
       const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
         {
+          agentMessages: this.agentMessages,
+          threadQueue: this.threadQueue,
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,
           logger: this.sessionLogger,
@@ -10499,7 +10506,13 @@ export class Session {
           sessionMode: msg.sessionMode,
           clearPendingPermissions: false,
         });
-        queuedReceipt = receipt;
+        queuedReceipt = receipt.heldNotice
+          ? {
+              messageId: receipt.messageId,
+              activeTurnBehavior: receipt.activeTurnBehavior,
+              guidance: "Queued for delivery.",
+            }
+          : receipt;
         void receipt.dispatched.catch((error) => {
           if (error instanceof Error && error.name === "AbortError") return;
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
@@ -10508,6 +10521,7 @@ export class Session {
       const send = async (beforeDispatch: () => Promise<void>): Promise<"queued" | void> => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
         const result = await sendPromptToAgent({
+          threadQueue: this.threadQueue,
           agentMessages: this.agentMessages,
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,

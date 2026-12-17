@@ -12,6 +12,7 @@ import {
   type AgentMessageDelivery,
   type AgentMessageQueueStore,
 } from "./agent/agent-messages/index.js";
+import type { ThreadQueue } from "./agent/thread-queue/index.js";
 import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import { createArchiveHeads, type ArchiveHeads } from "./archive/index.js";
 import {
@@ -251,6 +252,7 @@ interface WebSocketConnectionIdentity {
 }
 
 interface WebSocketServerConfig {
+  threadQueue?: ThreadQueue;
   allowedOrigins?: Set<string>;
   hostnames?: HostnamesConfig;
   getAllowedOrigins?: () => Set<string>;
@@ -762,6 +764,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly agentStorage: AgentStorage;
   public readonly messageReceipts: MessageReceipts;
   readonly agentMessages: AgentMessageDelivery;
+  private readonly threadQueue?: ThreadQueue;
   /** Synced agent queues. Callers evict an agent's partition when it is archived or deleted. */
   readonly agentQueue: AgentQueueBackend;
   private readonly archiveHeads: ArchiveHeads;
@@ -934,7 +937,13 @@ export class VoiceAssistantWebSocketServer {
     this.orchestrationSkills = orchestrationSkills;
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
+    this.threadQueue = wsConfig.threadQueue;
     this.agentMessages = createAgentMessageDelivery({
+      requestTurnStart: (id, door, since) =>
+        this.threadQueue?.requestTurnStart(id, door, since) ?? true,
+      noteUnaskedStart: (id, event, door) => this.threadQueue?.noteUnaskedStart(id, event, door),
+      heldNotice: (id) => this.threadQueue?.heldNotice(id),
+      onDiscard: (id, ids) => this.threadQueue?.noteDiscard(id, ids),
       store: resolveAgentMessageQueueStore(agentMessageQueueStore),
       paseoHome,
       recipientStatus: async (agentId) => {
@@ -2090,6 +2099,7 @@ export class VoiceAssistantWebSocketServer {
       agentStorage: this.agentStorage,
       messageReceipts: this.messageReceipts,
       agentMessages: this.agentMessages,
+      threadQueue: this.threadQueue,
       agentQueue: this.agentQueue,
       archiveHeads: this.archiveHeads,
       creationService: this.creationService,

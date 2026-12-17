@@ -11,6 +11,7 @@ import { startTailscaleTestDaemon } from "../support/helpers/tailscale-daemon";
 import { startIsolatedHostDaemon } from "../support/helpers/isolated-host-daemon";
 import {
   expectPairingOffer,
+  closePairDeviceWaysSheet,
   cancelTailscaleTurnOff,
   confirmTailscaleTurnOff,
   connectThroughTailscale,
@@ -69,7 +70,7 @@ test("lists connected clients with scopes and navigates Pair a device → Relay 
     await returnFromRelayToWaysToConnect(page);
 
     await test.step("keeps the pairing QR code inside its compact tile", async () => {
-      await page.keyboard.press("Escape");
+      await closePairDeviceWaysSheet(page);
       await page.setViewportSize({ width: 320, height: 568 });
       await openPairDeviceModal(page);
       await expectPairingOffer(page);
