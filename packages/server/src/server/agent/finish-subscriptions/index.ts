@@ -66,6 +66,7 @@ export interface FinishObservation {
   pendingWork(subscription: FinishSubscription): readonly PendingWork[];
 }
 interface Dependencies extends FinishObservation {
+  threadQueue?: { noteClosedNotice(agentId: string): void };
   store: FinishSubscriptionStore;
   messages(): FinishMessages;
   callerIsActive(agentId: string): Promise<boolean>;
@@ -85,6 +86,7 @@ export interface FinishSubscriptions {
   start(): Promise<void>;
   /** Pending notification intent, including registration, recovery and unacknowledged delivery. */
   hasPendingForCaller(agentId: string): boolean;
+  hasPendingForChild(agentId: string): boolean;
   register(
     input: Omit<FinishSubscription, "id">,
     pendingDispatch?: boolean,
@@ -121,6 +123,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
   /** Agents whose running turn only finish notices started. */
   const noticeTurns = new Set<string>();
   const registering = new Map<string, number>();
+  const registeringChildren = new Set<Omit<FinishSubscription, "id">>();
   let mutations = Promise.resolve();
   function normalizeServerId(serverId: string | undefined): string | undefined {
     return serverId === deps.serverId ? undefined : serverId;
@@ -309,6 +312,12 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     if (permissionId) return `${record.id}:permission:${permissionId}`;
     return notice.pendingWork ? undefined : `${record.id}:final`;
   }
+  function currentPermissions(result: Notice["result"], permissions: Set<string>) {
+    const requests = result?.final?.pendingPermissions ?? [];
+    for (const id of permissions)
+      if (!requests.some((request) => request.id === id)) permissions.delete(id);
+    return requests;
+  }
   async function deliver(
     record: FinishSubscription,
     notice: Notice,
@@ -316,9 +325,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     signal: AbortSignal,
   ): Promise<void> {
     const { reason, result } = notice;
-    const requests = result?.final?.pendingPermissions ?? [];
-    for (const id of permissions)
-      if (!requests.some((request) => request.id === id)) permissions.delete(id);
+    const requests = currentPermissions(result, permissions);
     const acknowledgments: Promise<unknown>[] = [];
     for (const request of reason === "needs permission" ? requests : [undefined]) {
       if (signal.aborted) return;
@@ -350,6 +357,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         activeTurnBehavior: "queue",
         unarchive: false,
       });
+      if (reason === "was closed") deps.threadQueue?.noteClosedNotice(record.childAgentId);
       const acknowledge = () => {
         if (request) permissions.add(request.id);
       };
@@ -524,6 +532,17 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     hasPendingForCaller(agentId) {
       return recovering || delegates(agentId);
     },
+    hasPendingForChild(agentId) {
+      if (recovering) return true;
+      for (const record of registeringChildren)
+        if (record.childAgentId === agentId && !normalizeServerId(record.serverId)) return true;
+      for (const group of watches.values())
+        for (const watch of group) {
+          const record = watch.records[0]!;
+          if (record.childAgentId === agentId && !normalizeServerId(record.serverId)) return true;
+        }
+      return false;
+    },
     start: () =>
       serialize(async () => {
         ensureMessageSubscription();
@@ -538,6 +557,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }),
     register: (input, pendingDispatch = false) => {
       registering.set(input.callerAgentId, (registering.get(input.callerAgentId) ?? 0) + 1);
+      registeringChildren.add(input);
       return serialize(async () => {
         if (closed) throw new Error("Finish subscriptions are closed");
         ensureMessageSubscription();
@@ -551,6 +571,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         if (!pendingDispatch) registration.accept();
         return registration;
       }).finally(() => {
+        registeringChildren.delete(input);
         const remaining = registering.get(input.callerAgentId)! - 1;
         if (remaining) registering.set(input.callerAgentId, remaining);
         else registering.delete(input.callerAgentId);

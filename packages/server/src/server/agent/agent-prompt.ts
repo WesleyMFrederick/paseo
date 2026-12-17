@@ -1,3 +1,4 @@
+import type { ThreadQueue } from "./thread-queue/index.js";
 import {
   prepareAgentMessage,
   type AgentMessageDelivery,
@@ -369,6 +370,7 @@ export interface SendPromptToAgentParams {
 
 /** A prompt that does not wait its turn. Messages queued for the agent go with it. */
 export interface SendDirectPromptParams extends SendPromptToAgentParams {
+  threadQueue?: Pick<ThreadQueue, "noteUnaskedStart">;
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
   /** Resumes a turn the daemon's restart cut off, so queued messages stay behind it. */
   resumesTurn?: boolean;
@@ -479,7 +481,7 @@ async function resolvePromptSource(
 export async function sendPromptToAgent(
   params: SendDirectPromptParams,
 ): Promise<PromptDispatchResult> {
-  const { agentMessages, source, messageId, resumesTurn, ...send } = params;
+  const { agentMessages, source, messageId, resumesTurn, threadQueue, ...send } = params;
   return agentMessages.sendDirect(
     {
       recipientId: params.agentId,
@@ -491,8 +493,9 @@ export async function sendPromptToAgent(
       unarchive: params.unarchive,
       resumesTurn,
     },
-    (joined) =>
-      sendPreparedPromptToAgent({
+    (joined) => {
+      threadQueue?.noteUnaskedStart(params.agentId, "direct", "user");
+      return sendPreparedPromptToAgent({
         ...send,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
@@ -501,7 +504,8 @@ export async function sendPromptToAgent(
         runOptions: joined.messageId
           ? { ...send.runOptions, clientMessageId: joined.messageId }
           : send.runOptions,
-      }),
+      });
+    },
   );
 }
 
