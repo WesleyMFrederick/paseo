@@ -171,6 +171,19 @@ describe("order file", () => {
     expect(rowsOf("order-fresh")).toEqual([]);
   });
 
+  test("Given a stale order ranking A before B and B waiting longer, When one slot frees, Then A is let in first and exactly one order-stale row is written", () => {
+    writeSettings("working", 1);
+    writeOrder({ A: 1, B: 2 }, clock - ORDER_STALE_MS - 1_000);
+    working = busy("w1");
+    expect(queue.requestTurnStart("B", "message", clock - 60_000)).toBe(false);
+    expect(queue.requestTurnStart("A", "message", clock - 1_000)).toBe(false);
+    working = [];
+    expect(queue.requestTurnStart("B", "message", clock - 60_000)).toBe(false);
+    expect(queue.placeInLine("B")).toBe(2);
+    expect(queue.requestTurnStart("A", "message", clock - 1_000)).toBe(true);
+    expect(rowsOf("order-stale")).toHaveLength(1);
+  });
+
   test("Given a stale order, When the order is rewritten, Then an order-fresh row is written and its ranks decide the line", () => {
     writeSettings("working", 1);
     working = busy("w1");
