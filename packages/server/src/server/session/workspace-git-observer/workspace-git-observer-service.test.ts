@@ -259,7 +259,17 @@ describe("workspace watch selection", () => {
     expect(h.service.getMetrics().watchedDirectoryCount).toBe(0);
   });
 
-  test("only timer attachments replay the cached branch, workspace and status once", () => {
+  test("Given a filtered target leaves demand, when it returns as new demand, then it does not replay", () => {
+    const h = buildHarness({ snapshot: makeSnapshot(WS1, "latest") });
+    const workspace = makeDescriptor({ id: "a", workspaceDirectory: WS1 });
+    h.service.reconcileObservers([workspace], () => false);
+    h.service.removeForWorkspaceId("a");
+    h.service.syncObservers([workspace]);
+    expect(h.registerCalls).toEqual([WS1]);
+    expect(h.statusCalls).toEqual([]);
+  });
+
+  test("Given a filtered target, when a timer restores it, then the cached branch, workspace and status replay once", () => {
     const h = buildHarness({ snapshot: makeSnapshot(WS1, "latest") });
     const workspace = makeDescriptor({ id: "a", workspaceDirectory: WS1 });
     h.service.syncObservers([workspace]);

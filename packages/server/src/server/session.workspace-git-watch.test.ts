@@ -483,16 +483,90 @@ describe("workspace git watch in-use filter", () => {
     });
   });
 
-  test("Given an unavailable prompt index, when off, then registration and counts need no lookup", async () => {
-    const cwd = seed("a");
-    readPrompts.mockRejectedValue(new Error("Prompt index unavailable"));
+  test("Given recent and focused archived agents, when switching off to in-use and back, then both targets count and stay watched", async () => {
+    seed("recent");
+    seed("focused");
+    prompts.set("ws-recent", new Date(Date.now() - 3_600_000).toISOString());
+    prompts.set("ws-focused", new Date(Date.now() - 48 * 3_600_000).toISOString());
+    storedAgent.mockResolvedValue({
+      id: "archived",
+      workspaceId: "ws-focused",
+      archivedAt: "2025-01-01T00:00:00Z",
+    });
+    await fixture.session.handleMessage({
+      type: "client_heartbeat",
+      deviceType: "mobile",
+      focusedAgentId: "archived",
+      lastActivityAt: new Date().toISOString(),
+      appVisible: true,
+    });
     await subscribe();
-    expect(readPrompts).not.toHaveBeenCalled();
-    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
-    expect(fixture.session.getWorkspaceGitWatchPlan()?.targetCount).toBe(1);
+    for (const mode of ["off", "in-use", "off"] as const) {
+      if (mode !== cache.settings.mode) {
+        setMode(mode);
+        await cache.refresh();
+        await fixture.session.refreshWorkspaceGitWatch();
+      }
+      expect(fixture.session.getWorkspaceGitWatchPlan()).toMatchObject({
+        mode,
+        targetCount: 2,
+        inUseTargetCount: 2,
+      });
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(2);
+    }
   });
 
-  test("Given auto archive, when idle, then open PRs and unknown checkouts stay watched", async () => {
+  test("Given an unavailable prompt index, when switching off, then full demand returns without an estimate", async () => {
+    setMode("in-use");
+    const cwd = seed("a");
+    await subscribe();
+    expect(fixture.subscriptions).toHaveLength(0);
+    readPrompts.mockRejectedValue(new Error("Prompt index unavailable"));
+    setMode("off");
+    await cache.refresh();
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toMatchObject({
+      mode: "off",
+      targetCount: 1,
+      inUseTargetCount: null,
+    });
+  });
+
+  test("Given a failed initial prompt lookup, when in-use is requested, then registration keeps the previous full policy until recovery", async () => {
+    setMode("in-use");
+    seed("idle");
+    readPrompts.mockRejectedValueOnce(new Error("Prompt index unavailable"));
+    await subscribe();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBeNull();
+    await cache.refresh();
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBe(0);
+  });
+
+  test("Given an unloaded agent lookup fails, when in-use and then off, then watches hold and then restore without stale estimates", async () => {
+    setMode("in-use");
+    seed("idle");
+    await subscribe();
+    await fixture.session.handleMessage({
+      type: "agent.timeline.set_subscription.request",
+      requestId: "timeline",
+      agentIds: ["unloaded"],
+    });
+    storedAgent.mockRejectedValue(new Error("Agent unavailable"));
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBeNull();
+    setMode("off");
+    await cache.refresh();
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBeNull();
+  });
+
+  test("Given auto archive, when an idle checkout has no pull request, then all demand stays watched", async () => {
     autoArchive = true;
     setMode("in-use");
     const open = seed("a");
@@ -507,72 +581,106 @@ describe("workspace git watch in-use filter", () => {
     snapshots.set(open, createWorkspaceRuntimeSnapshot(open, { forge: { pullRequest } }));
     snapshots.set(none, createWorkspaceRuntimeSnapshot(none));
     await subscribe();
-    expect(fixture.subscriptions.map(({ params }) => params.cwd).sort()).toEqual([open, unknown]);
-    expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBe(2);
-    snapshots.set(unknown, createWorkspaceRuntimeSnapshot(unknown));
-    await fixture.session.refreshWorkspaceGitWatch();
-    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+    expect(fixture.subscriptions.map(({ params }) => params.cwd).sort()).toEqual([
+      open,
+      unknown,
+      none,
+    ]);
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toMatchObject({
+      targetCount: 3,
+      inUseTargetCount: 3,
+      reason: "autoArchiveAfterMerge",
+    });
     autoArchive = false;
     await fixture.session.refreshWorkspaceGitWatch();
     expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
   });
 
-  test("Given two clients sharing a target, when focus restores a watch, then only that client receives the current snapshot once", async () => {
-    setMode("in-use");
+  test("Given a warm snapshot, when registering from cold start with filtering off, then nothing replays", async () => {
     const cwd = seed("a");
-    storedAgent.mockResolvedValue({
-      id: "archived",
-      workspaceId: "ws-a",
-      archivedAt: "2025-01-01T00:00:00Z",
-    });
-    const other = createSessionForWorkspaceGitWatchTests({
-      paseoHome,
-      clientId: "other",
-      cache,
-      sharedGitService: fixture.workspaceGitService,
-      storedAgent,
-    });
-    try {
-      seedGitWorkspace({
-        projects: other.projects,
-        workspaces: other.workspaces,
-        projectId: "project-a",
-        workspaceId: "ws-a",
-        name: "a",
-        cwd,
-      });
-      await other.session.handleMessage({
-        type: "agent.timeline.set_subscription.request",
-        requestId: "timeline",
-        agentIds: ["archived"],
-      });
-      await subscribe(other.session);
-      await subscribe();
-      expect(other.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
-      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
-      const latest = createWorkspaceRuntimeSnapshot(cwd, { git: { currentBranch: "latest" } });
-      snapshots.set(cwd, latest);
-      fixture.subscriptions[0]?.listener(latest);
-      other.emitted.length = 0;
-      fixture.emitted.length = 0;
-      await fixture.session.handleMessage({
-        type: "client_heartbeat",
-        deviceType: "mobile",
-        focusedAgentId: "archived",
-        lastActivityAt: new Date().toISOString(),
-        appVisible: true,
-      });
-      await fixture.session.refreshWorkspaceGitWatch();
-      await fixture.session.refreshWorkspaceGitWatch();
-      await other.session.refreshWorkspaceGitWatch();
-      expect(fixture.emitted.filter((msg) => msg.type === "checkout_status_update")).toMatchObject([
-        { payload: { cwd, currentBranch: "latest" } },
-      ]);
-      expect(other.emitted.filter((msg) => msg.type === "checkout_status_update")).toEqual([]);
-    } finally {
-      await other.session.cleanup();
-    }
+    snapshots.set(cwd, createWorkspaceRuntimeSnapshot(cwd, { git: { currentBranch: "warm" } }));
+    await subscribe();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+    expect(fixture.emitted.filter((msg) => msg.type === "checkout_status_update")).toEqual([]);
   });
+
+  test.each(["focus tick", "full reconcile", "single sync"] as const)(
+    "Given B keeps a checkout warm and A misses a branch change, when A returns via %s, then only A catches up once",
+    async (trigger) => {
+      setMode("in-use");
+      const cwd = seed("a");
+      storedAgent.mockResolvedValue({
+        id: "archived",
+        workspaceId: "ws-a",
+        archivedAt: "2025-01-01T00:00:00Z",
+      });
+      const other = createSessionForWorkspaceGitWatchTests({
+        paseoHome,
+        clientId: "other",
+        cache,
+        sharedGitService: fixture.workspaceGitService,
+        storedAgent,
+      });
+      try {
+        seedGitWorkspace({
+          projects: other.projects,
+          workspaces: other.workspaces,
+          projectId: "project-a",
+          workspaceId: "ws-a",
+          name: "a",
+          cwd,
+        });
+        await other.session.handleMessage({
+          type: "agent.timeline.set_subscription.request",
+          requestId: "timeline",
+          agentIds: ["archived"],
+        });
+        await subscribe(other.session);
+        await subscribe();
+        expect(other.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+        expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+        const latest = createWorkspaceRuntimeSnapshot(cwd, { git: { currentBranch: "latest" } });
+        snapshots.set(cwd, latest);
+        fixture.subscriptions[0]?.listener(latest);
+        other.emitted.length = 0;
+        fixture.emitted.length = 0;
+        if (trigger === "focus tick") {
+          await fixture.session.handleMessage({
+            type: "client_heartbeat",
+            deviceType: "mobile",
+            focusedAgentId: "archived",
+            lastActivityAt: new Date().toISOString(),
+            appVisible: true,
+          });
+          await fixture.session.refreshWorkspaceGitWatch();
+        } else {
+          agents.push({ id: "loaded", workspaceId: "ws-a" });
+          if (trigger === "full reconcile") {
+            await fixture.session.handleMessage({
+              type: "session.events.set_subscription.request",
+              requestId: "observe-active",
+              events: ["checkout_status_update"],
+            });
+          } else {
+            await fixture.session.syncWorkspaceGitObserverForWorkspace(
+              fixture.workspaces.get("ws-a")!,
+            );
+          }
+        }
+        expect(
+          fixture.emitted.filter((msg) => msg.type === "checkout_status_update"),
+        ).toMatchObject([{ payload: { cwd, currentBranch: "latest" } }]);
+        await fixture.session.refreshWorkspaceGitWatch();
+        await other.session.refreshWorkspaceGitWatch();
+        expect(
+          fixture.emitted.filter((msg) => msg.type === "checkout_status_update"),
+        ).toMatchObject([{ payload: { cwd, currentBranch: "latest" } }]);
+        expect(other.emitted.filter((msg) => msg.type === "checkout_status_update")).toEqual([]);
+      } finally {
+        await other.session.cleanup();
+      }
+    },
+  );
 
   test("Given a stalled settings read, when subscribing and syncing, then registration proceeds without it", async () => {
     const cwd = seed("a");

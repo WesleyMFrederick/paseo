@@ -71,16 +71,33 @@ export function createWorkspaceGitWatchSettingsReader({
 export class WorkspaceGitWatchCache {
   settings = OFF;
   promptTimes: ReadonlyMap<string, string> = new Map();
+  promptTimesAvailable = false;
+  private previousSettings = OFF;
+
+  // A failed read must not enable a filter without its index, or prevent switching it off.
+  get filterSettings(): WorkspaceGitWatchSettings {
+    return this.promptTimesAvailable || this.settings.mode === "off"
+      ? this.settings
+      : this.previousSettings;
+  }
 
   constructor(
     private readonly readSettings: () => Promise<WorkspaceGitWatchSettings>,
     private readonly readPromptTimes: () => Promise<ReadonlyMap<string, string>>,
+    private readonly onPromptError?: (error: unknown) => void,
   ) {}
 
   async refresh(): Promise<void> {
     const settings = await this.readSettings();
-    // Publish the settings and prompt index together so a watch never sees a half-ready rule.
-    if (settings.mode === "in-use") this.promptTimes = await this.readPromptTimes();
+    this.previousSettings = this.filterSettings;
+    try {
+      this.promptTimes = await this.readPromptTimes();
+      this.promptTimesAvailable = true;
+    } catch (error) {
+      // Keep the previous index for synchronous registrations, never for estimates.
+      this.promptTimesAvailable = false;
+      this.onPromptError?.(error);
+    }
     this.settings = settings;
   }
 }

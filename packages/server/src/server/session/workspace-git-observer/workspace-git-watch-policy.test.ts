@@ -50,6 +50,15 @@ describe("workspace git watch settings", () => {
     expect(onError).toHaveBeenCalledTimes(2);
   });
 
+  test("Given a one-year limit, when recentHours rises from 8760 to 8760.5, then filtering switches off", async () => {
+    const { read, file, onError } = setup();
+    writeFileSync(file, JSON.stringify({ mode: "in-use", recentHours: 8760 }));
+    expect(await read()).toEqual({ mode: "in-use", recentHours: 8760 });
+    writeFileSync(file, JSON.stringify({ mode: "in-use", recentHours: 8760.5 }));
+    expect((await read()).mode).toBe("off");
+    expect(onError).toHaveBeenCalledOnce();
+  });
+
   test.each(["1e10", "0", "-1", '"24"', "1e999", "Infinity"])(
     "Given recentHours %s, when settings are read twice, then filtering is off and reported once",
     async (hours) => {

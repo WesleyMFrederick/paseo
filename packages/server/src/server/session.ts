@@ -436,7 +436,8 @@ export interface WorkspaceGitWatchPlanMetrics {
   clientId: string;
   mode: "off" | "in-use";
   targetCount: number;
-  inUseTargetCount: number;
+  inUseTargetCount: number | null;
+  reason?: "autoArchiveAfterMerge";
 }
 
 export interface SessionRuntimeMetrics {
@@ -8017,22 +8018,43 @@ export class Session {
   }
 
   /** Only the server timer may look up unloaded agents. Re-read live demand after those awaits. */
-  public async refreshWorkspaceGitWatch(): Promise<void> {
+  public async refreshWorkspaceGitWatch(
+    lookups = new Map<string, Promise<string | null>>(),
+  ): Promise<void> {
     const cache = this.workspaceGitWatchCache;
     if (this.isCleanedUp || !cache) return;
     const { mode } = cache.settings;
-    if (mode === "in-use") {
+    let available = cache.promptTimesAvailable;
+    try {
       const resolved = new Map<string, string>();
       for (const id of this.openAgentIds()) {
         if (this.agentManager.getAgent(id)) continue;
-        const workspaceId = (await this.agentStorage.get(id))?.workspaceId;
+        let lookup = lookups.get(id);
+        if (!lookup) {
+          lookup = this.agentStorage.get(id).then((agent) => agent?.workspaceId ?? null);
+          lookups.set(id, lookup);
+        }
+        const workspaceId = await lookup;
         if (this.isCleanedUp) return;
         if (workspaceId) resolved.set(id, workspaceId);
       }
       this.openAgentWorkspaceIds = resolved;
+    } catch (err) {
+      if (this.isCleanedUp) return;
+      available = false;
+      this.sessionLogger.warn({ err }, "Workspace git watch agent lookup failed");
     }
-    const counts = this.workspaceGitObserver.refreshObservers(mode, this.gitInUseRule(cache));
-    this.workspaceGitWatchPlan = { mode, ...counts };
+    const autoArchive = this.daemonConfigStore.get().autoArchiveAfterMerge === true;
+    const counts = this.workspaceGitObserver.refreshObservers(
+      mode,
+      available || autoArchive ? this.gitInUseRule(cache, autoArchive) : null,
+    );
+    this.workspaceGitWatchPlan = {
+      mode,
+      targetCount: counts.targetCount,
+      inUseTargetCount: available ? counts.inUseTargetCount : null,
+      ...(autoArchive ? { reason: "autoArchiveAfterMerge" } : {}),
+    };
   }
 
   private openAgentIds(): Set<string> {
@@ -8048,10 +8070,13 @@ export class Session {
 
   private gitWatchFilter() {
     const cache = this.workspaceGitWatchCache;
-    return cache?.settings.mode === "in-use" ? this.gitInUseRule(cache) : undefined;
+    if (cache?.filterSettings.mode !== "in-use") return undefined;
+    return this.gitInUseRule(cache, this.daemonConfigStore.get().autoArchiveAfterMerge === true);
   }
 
-  private gitInUseRule(cache: WorkspaceGitWatchCache) {
+  private gitInUseRule(cache: WorkspaceGitWatchCache, autoArchive: boolean) {
+    // Archival must see a PR open before it can act on the merge.
+    if (autoArchive) return () => true;
     const ids = new Set<string>();
     for (const agent of this.agentManager.listAgents()) {
       if (agent.workspaceId) ids.add(agent.workspaceId);
@@ -8061,17 +8086,11 @@ export class Session {
       const workspaceId = loaded ? loaded.workspaceId : this.openAgentWorkspaceIds.get(id);
       if (workspaceId) ids.add(workspaceId);
     }
-    const cutoff = Date.now() - cache.settings.recentHours * 3_600_000;
-    const autoArchive = this.daemonConfigStore.get().autoArchiveAfterMerge === true;
-    return (id: string, cwd: string): boolean => {
+    const cutoff = Date.now() - cache.filterSettings.recentHours * 3_600_000;
+    return (id: string): boolean => {
       if (ids.has(id)) return true;
       const prompt = cache.promptTimes.get(id);
-      if (prompt && Date.parse(prompt) >= cutoff) return true;
-      if (!autoArchive) return false;
-      const snapshot = this.workspaceGitService.peekSnapshot(cwd);
-      if (!snapshot) return true;
-      const pr = snapshot.forge.pullRequest;
-      return pr?.state.toLowerCase() === "open" && !pr.isMerged;
+      return prompt !== undefined && Date.parse(prompt) >= cutoff;
     };
   }
 

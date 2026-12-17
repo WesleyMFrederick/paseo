@@ -951,6 +951,7 @@ export class VoiceAssistantWebSocketServer {
         onError: (err) => this.logger.warn({ err }, "Workspace git watch settings read failed"),
       }),
       () => this.agentStorage.lastUserMessageAtByWorkspace(),
+      (err) => this.logger.warn({ err }, "Workspace git watch prompt lookup failed"),
     );
     this.connectedHosts = new ConnectedHosts(paseoHome, {
       serverId,
@@ -987,7 +988,20 @@ export class VoiceAssistantWebSocketServer {
       providerSnapshotManager: this.providerSnapshotManager,
       updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
     });
+    let autoArchive = false;
+    const logWatchOverride = (enabled: boolean) => {
+      if (autoArchive === enabled) return;
+      autoArchive = enabled;
+      this.logger.info(
+        { autoArchiveAfterMerge: enabled },
+        enabled
+          ? "Automatic archive after merge keeps all requested workspace git watches active"
+          : "Automatic archive after merge no longer overrides workspace git filtering",
+      );
+    };
+    logWatchOverride(this.daemonConfigStore.get().autoArchiveAfterMerge === true);
     const unsubscribeChange = this.daemonConfigStore.onChange((config) => {
+      logWatchOverride(config.autoArchiveAfterMerge === true);
       this.broadcastDaemonConfigChanged(config);
     });
     this.unsubscribeDaemonConfigChange = () => {
@@ -3249,9 +3263,10 @@ export class VoiceAssistantWebSocketServer {
     try {
       await this.workspaceGitWatchCache.refresh();
       const connections = new Set(this.externalSessionsByKey.values());
+      const agentWorkspaces = new Map<string, Promise<string | null>>();
       await Promise.all(
         Array.from(connections, ({ session }) =>
-          session.refreshWorkspaceGitWatch().catch((err) => {
+          session.refreshWorkspaceGitWatch(agentWorkspaces).catch((err) => {
             this.logger.warn({ err }, "Failed to refresh workspace git watch");
           }),
         ),
