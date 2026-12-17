@@ -1878,7 +1878,9 @@ function createToolCatalog(
             agentManager,
             agentStorage,
             threadQueue: options.threadQueue,
-            agentMessages: { enqueue: (message) => agentMessages().enqueue(message) },
+            get agentMessages() {
+              return agentMessages();
+            },
             finishSubscriptions: options.finishSubscriptions?.(),
             logger: childLogger,
             paseoHome: options.paseoHome,

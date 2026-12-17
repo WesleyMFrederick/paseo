@@ -11,6 +11,7 @@ const ORDER_STALE_MS = 5 * 60_000;
 interface Row {
   ts: string;
   event: string;
+  mode?: string;
   agentId?: string;
   door?: string;
   messageIds?: string[];
@@ -138,6 +139,42 @@ describe("settings file", () => {
     clock += 2_000;
     expect(queue.requestTurnStart("a", "message", clock - 2_000)).toBe(true);
     expect(rowsOf("settings-change").length).toBeGreaterThanOrEqual(1);
+  });
+
+  // Row 8: the step 3 report's window starts at the settings-change row, so every mode change the
+  // running daemon sees is logged, including the first after a start with no settings file.
+  test("Given a daemon started with no settings file, When the first mode is set while it runs, Then one settings-change row carries the new mode", () => {
+    // Given
+    working = busy("w1");
+    expect(queue.requestTurnStart("a", "message", clock)).toBe(true);
+
+    // When
+    writeSettings("shadow");
+    clock += 2_000;
+    queue.requestTurnStart("a", "message", clock);
+    queue.status();
+
+    // Then
+    expect(rowsOf("settings-change")).toEqual([expect.objectContaining({ mode: "shadow" })]);
+  });
+
+  test("Given a daemon started with a settings file, When it reads the file and then the mode changes twice, Then the start logs nothing and each change writes one row with its new mode", () => {
+    // Given
+    writeSettings("shadow");
+    queue = createThreadQueue({ dir, now: () => clock, workingAgents: () => working });
+    queue.requestTurnStart("a", "message", clock);
+    queue.status();
+    expect(rowsOf("settings-change")).toEqual([]);
+
+    // When
+    writeSettings("working");
+    queue.status();
+    queue.status();
+    writeSettings("off");
+    queue.status();
+
+    // Then
+    expect(rowsOf("settings-change").map((row) => row.mode)).toEqual(["working", "off"]);
   });
 });
 
@@ -457,6 +494,32 @@ describe("start rows", () => {
       expect.objectContaining({ agentId: "b", door: "user", waitedMs: 30_000 }),
     ]);
     expect(rowsOf("start")).toEqual([]);
+  });
+
+  // Row 3: a held first prompt is asked about again through the message line, yet its rows keep
+  // the door it came through.
+  test("Given a first prompt held at the cap, When its later asks come through the message door and it starts, Then its wait, admit and start rows all keep door first-prompt", () => {
+    // Given
+    writeSettings("working", 1);
+    working = busy("w1");
+    expect(queue.requestTurnStart("child", "first-prompt", START)).toBe(false);
+    clock = START + 2_000;
+    expect(queue.requestTurnStart("child", "message", START)).toBe(false);
+
+    // When
+    stopsWorking("w1");
+    clock = START + 4_000;
+    expect(queue.requestTurnStart("child", "message", START)).toBe(true);
+    startsWorking("child");
+
+    // Then
+    const childRows = rows().filter((row) => row.agentId === "child");
+    expect(childRows.map(({ event, door }) => ({ event, door }))).toEqual([
+      { event: "wait", door: "first-prompt" },
+      { event: "admit", door: "first-prompt" },
+      { event: "start", door: "first-prompt" },
+    ]);
+    expect(childRows[2]?.waitedMs).toBe(4_000);
   });
 });
 

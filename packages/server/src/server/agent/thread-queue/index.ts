@@ -200,11 +200,11 @@ export function createThreadQueue({
     return changed;
   }
 
-  function activeSettings(): ThreadQueueSettings | null {
+  function activeSettings(starting = false): ThreadQueueSettings | null {
     const raw = read("settings.json");
     const changed = raw !== lastSettings;
     if (changed) {
-      const previous = lastSettings;
+      const previousMode = settings?.mode ?? "off";
       lastSettings = raw;
       settings = raw === undefined ? undefined : settingsSchema.safeParse(parse(raw)).data;
       if (!settings || settings.mode === "off") {
@@ -216,7 +216,7 @@ export function createThreadQueue({
         previousPick = nextClose = null;
       }
       if (raw !== undefined && !settings) row("config-error");
-      if (settings && previous !== undefined) row("settings-change");
+      if (!starting && previousMode !== (settings?.mode ?? "off")) row("settings-change");
     }
     if (!settings) return null;
     if (settings.mode === "off") {
@@ -228,6 +228,8 @@ export function createThreadQueue({
     if (expireStarts(time) || changed || orderChanged) publish();
     return settings;
   }
+
+  activeSettings(true);
 
   function startFor(agentId: string) {
     const note = notes.get(agentId);

@@ -804,6 +804,7 @@ export class VoiceAssistantWebSocketServer {
     this.agentMessages = createAgentMessageDelivery({
       requestTurnStart: (id, door, since) =>
         this.threadQueue?.requestTurnStart(id, door, since) ?? true,
+      noteUnaskedStart: (id, event, door) => this.threadQueue?.noteUnaskedStart(id, event, door),
       heldNotice: (id) => this.threadQueue?.heldNotice(id),
       onDiscard: (id, ids) => this.threadQueue?.noteDiscard(id, ids),
       store: createJsonAgentMessageQueueStore(paseoHome, {

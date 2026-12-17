@@ -529,7 +529,6 @@ export interface AgentMessageReceipt {
   deliveryStatus?: "queued";
   activeTurnBehavior?: AgentActiveTurnBehavior;
   guidance?: string;
-  heldNotice?: string;
   messageId?: string;
 }
 
@@ -3732,9 +3731,7 @@ export class DaemonClientCore {
     }
   }
 
-  async createAgent(
-    options: CreateAgentRequestOptions,
-  ): Promise<AgentSnapshotPayload & { heldNotice?: string }> {
+  async createAgent(options: CreateAgentRequestOptions): Promise<AgentSnapshotPayload> {
     if (options.git !== undefined || options.worktreeName !== undefined) {
       throw new Error(
         "Legacy git/worktreeName agent placement was removed. Use createWorkspace({ source, agent, idempotencyKey }) or create a workspace first and pass workspaceId.",
@@ -3750,8 +3747,7 @@ export class DaemonClientCore {
         : config,
     });
     if (result.error || !result.agent) throw new Error(result.error ?? "Agent creation failed");
-    const heldNotice = result.creation?.heldNotice;
-    return heldNotice ? { ...result.agent, heldNotice } : result.agent;
+    return result.agent;
   }
 
   /**
@@ -3783,7 +3779,7 @@ export class DaemonClientCore {
 
   private async createLegacyAgent(
     options: CreateAgentRequestOptions,
-  ): Promise<AgentSnapshotPayload & { heldNotice?: string }> {
+  ): Promise<AgentSnapshotPayload> {
     const requestId = this.createRequestId(options.requestId);
     const config = resolveAgentConfig(options);
 
@@ -3835,7 +3831,7 @@ export class DaemonClientCore {
       throw new Error(status.error);
     }
 
-    return status.heldNotice ? { ...status.agent, heldNotice: status.heldNotice } : status.agent;
+    return status.agent;
   }
 
   async deleteAgent(agentId: string): Promise<void> {
@@ -4655,7 +4651,6 @@ export class DaemonClientCore {
       ...(payload.deliveryStatus ? { deliveryStatus: payload.deliveryStatus } : {}),
       ...(payload.activeTurnBehavior ? { activeTurnBehavior: payload.activeTurnBehavior } : {}),
       ...(payload.guidance ? { guidance: payload.guidance } : {}),
-      ...(payload.heldNotice ? { heldNotice: payload.heldNotice } : {}),
       ...(payload.messageId ? { messageId: payload.messageId } : {}),
     };
   }

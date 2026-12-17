@@ -226,9 +226,8 @@ export async function createAgentCommand(
     const registration = registerNotification();
     const notification = registration && (await registration);
     try {
-      const held = holdInitialPrompt(dependencies, resolved, snapshot.id, notification);
-      if (held) {
-        const receipt = await held;
+      const receipt = await holdInitialPrompt(dependencies, resolved, snapshot.id, notification);
+      if (receipt) {
         void receipt.dispatched.catch(() =>
           notification
             ?.reject()
@@ -239,8 +238,8 @@ export async function createAgentCommand(
               ),
             ),
         );
-        initialPromptHeld = true;
-        heldNotice = receipt.heldNotice ?? dependencies.threadQueue?.heldNotice(snapshot.id);
+        heldNotice = receipt.heldNotice;
+        initialPromptHeld = heldNotice !== undefined;
       } else {
         const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot);
         notification?.accept();
@@ -271,12 +270,13 @@ function holdInitialPrompt(
   id: string,
   notification: FinishRegistration | undefined,
 ) {
-  const { threadQueue, agentMessages } = dependencies;
+  const { threadQueue } = dependencies;
   if (!threadQueue) return;
   if (resolved.source?.kind !== "agent-message") {
     threadQueue.noteUnaskedStart(id, "direct", "user");
     return;
   }
+  const { agentMessages } = dependencies;
   if (
     typeof resolved.prompt !== "string" ||
     resolved.uploadedImages?.length ||
@@ -286,14 +286,16 @@ function holdInitialPrompt(
     threadQueue.noteUnaskedStart(id, "ungated", "first-prompt");
     return;
   }
-  if (threadQueue.requestTurnStart(id, "first-prompt", Date.now())) return;
-  return agentMessages.enqueue({
-    recipientId: id,
-    source: resolved.source,
-    text: resolved.prompt,
-    messageId: resolved.runOptions?.clientMessageId,
-    onDispatch: () => notification?.accept(),
-  });
+  return agentMessages.enqueue(
+    {
+      recipientId: id,
+      source: resolved.source,
+      text: resolved.prompt,
+      messageId: resolved.runOptions?.clientMessageId,
+      onDispatch: () => notification?.accept(),
+    },
+    "first-prompt",
+  );
 }
 
 async function resolveSessionCreateAgent(

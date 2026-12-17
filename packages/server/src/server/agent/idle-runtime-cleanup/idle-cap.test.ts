@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import type { ThreadQueueMode } from "../thread-queue/decide.js";
+import type { ThreadQueueMode, WorkingAgent } from "../thread-queue/decide.js";
 import { createThreadQueue } from "../thread-queue/index.js";
 import { createIdleRuntimeCleanup, type RuntimeCleanupCandidate } from "./index.js";
 
@@ -45,7 +45,9 @@ class Runtime {
 }
 
 function scenario(options: {
-  mode: ThreadQueueMode;
+  mode: ThreadQueueMode | "no settings file";
+  workingCap?: number;
+  working?: WorkingAgent[];
   idleCap: number;
   ranks: Record<string, number>;
   runtimes: Runtime[];
@@ -55,10 +57,17 @@ function scenario(options: {
 }) {
   const dir = mkdtempSync(join(tmpdir(), "idle-cap-test-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  writeFileSync(
-    join(dir, "settings.json"),
-    JSON.stringify({ version: 1, mode: options.mode, workingCap: 4, idleCap: options.idleCap }),
-  );
+  if (options.mode !== "no settings file") {
+    writeFileSync(
+      join(dir, "settings.json"),
+      JSON.stringify({
+        version: 1,
+        mode: options.mode,
+        workingCap: options.workingCap ?? 4,
+        idleCap: options.idleCap,
+      }),
+    );
+  }
   writeFileSync(
     join(dir, "order.json"),
     JSON.stringify({
@@ -69,7 +78,11 @@ function scenario(options: {
     }),
   );
   let time = SWEEP_AT;
-  const threadQueue = createThreadQueue({ dir, now: () => time, workingAgents: () => [] });
+  const threadQueue = createThreadQueue({
+    dir,
+    now: () => time,
+    workingAgents: () => options.working ?? [],
+  });
   const protectedIds = new Set(options.protectedIds ?? []);
   const pendingForChildIds = new Set(options.pendingForChildIds ?? []);
   const cleanup = createIdleRuntimeCleanup({
@@ -84,6 +97,7 @@ function scenario(options: {
   });
   onTestFinished(() => cleanup.close());
   return {
+    threadQueue,
     sweep: async () => {
       await cleanup.sweep();
       time += 1_000;
@@ -174,6 +188,50 @@ test.each(["shadow", "working"] as const)(
     expect(s.rows()).not.toContainEqual(expect.objectContaining({ event: "idle-close" }));
   },
 );
+
+// Row 1: off, and a missing settings file, mean today's behavior: no cap closes anything.
+test.each(["off", "no settings file"] as const)(
+  "Given %s and idle agents over the idle cap, When the cleaner sweeps, Then it closes nothing and writes no decision row",
+  async (mode) => {
+    // Given
+    const { runtimes, ranks } = fourIdle();
+    const s = scenario({ mode, idleCap: 2, ranks, runtimes });
+
+    // When
+    await s.sweep();
+    await s.sweep();
+
+    // Then
+    expect(s.closed()).toEqual([]);
+    expect(s.rows()).toEqual([]);
+  },
+);
+
+// Row 7: a closed agent comes back on its next message, which waits in the same line.
+test("Given mode both, a full working cap and an agent the idle cap closed, When a message for it asks to start, Then it waits first in the same line through the message door", async () => {
+  // Given
+  const { runtimes, ranks } = fourIdle();
+  const s = scenario({
+    mode: "both",
+    idleCap: 3,
+    ranks,
+    runtimes,
+    workingCap: 1,
+    working: [{ agentId: "busy-elsewhere", awaitingPermission: false }],
+  });
+  await s.sweep();
+  expect(s.closed()).toEqual(["d"]);
+
+  // When
+  const allowed = s.threadQueue.requestTurnStart("d", "message", SWEEP_AT);
+
+  // Then
+  expect(allowed).toBe(false);
+  expect(s.threadQueue.placeInLine("d")).toBe(1);
+  expect(s.rows()).toContainEqual(
+    expect.objectContaining({ event: "wait", agentId: "d", door: "message" }),
+  );
+});
 
 test("Given idle agents with a queued message or a waiting parent, When the cleaner sweeps in mode both, Then they are never closed and do not count toward the cap", async () => {
   // Given: only "a" is closable, which is within an idle cap of one.

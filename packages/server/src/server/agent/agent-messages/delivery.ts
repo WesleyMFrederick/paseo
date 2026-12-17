@@ -154,6 +154,7 @@ interface JoinedPrompt {
 type ErrorContext = Pick<DispatchRequest, "recipientId" | "messageIds">;
 interface Dependencies {
   requestTurnStart?(recipientId: string, door: ThreadQueueDoor, waitingSince: number): boolean;
+  noteUnaskedStart?(recipientId: string, event: "direct" | "ungated", door: ThreadQueueDoor): void;
   heldNotice?(recipientId: string): string | undefined;
   onDiscard?(recipientId: string, messageIds: string[]): void;
   /** Holds every admitted message until the provider takes it. */
@@ -204,11 +205,13 @@ export interface AgentMessageDelivery {
     /** Resolves once the recipient's restart resume was sent or abandoned. */
     waitForResume?: (recipientId: string) => Promise<void>;
   }): Promise<void>;
+  /** An allowed first prompt stays with its creator for immediate dispatch. */
+  enqueue(message: Message, door: "first-prompt"): Promise<Receipt | undefined>;
   /**
    * Admit a message and resolve once it is saved. A queued one waits for the running turn to
    * end; a steer or an interrupt releases at once, with everything queued before it.
    */
-  enqueue(message: Message): Promise<Receipt>;
+  enqueue(message: Message, door?: "message"): Promise<Receipt>;
   /**
    * Send a prompt that does not wait its turn. The messages admitted before it go ahead of it
    * in the same provider prompt, so none starts a turn of its own afterwards. Its place is
@@ -400,16 +403,19 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     dependencies.onError(error, { recipientId, messageIds });
   }
 
-  function mayStartTurn(recipientId: string, messages: Admitted[]): boolean {
-    if (!dependencies.requestTurnStart) return true;
-    const first = messages.find(isQueued);
-    if (!first) return true;
+  function mayStartTurn(recipientId: string, door: "message" | "first-prompt", since: number) {
     try {
-      return dependencies.requestTurnStart(recipientId, "message", Date.parse(first.enqueuedAt));
+      return dependencies.requestTurnStart?.(recipientId, door, since) ?? true;
     } catch (error) {
       report(error, recipientId);
       return true;
     }
+  }
+
+  function mayStartBatch(recipientId: string, messages: Admitted[]): boolean {
+    const first = messages.find(isQueued);
+    if (!first || messages.some((message) => isQueued(message) && !message.source)) return true;
+    return mayStartTurn(recipientId, "message", Date.parse(first.enqueuedAt));
   }
 
   function changed(recipientId: string): void {
@@ -485,6 +491,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       idleOnly,
       admit() {
         if (messages.some(isWithdrawn) || stopped()) return false;
+        if ((idleOnly || !isRunning(recipientId)) && messages.some((message) => !message.source))
+          dependencies.noteUnaskedStart?.(recipientId, "direct", "user");
         for (const message of messages) message.state = "claimed";
         return true;
       },
@@ -817,7 +825,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     await Promise.allSettled(ahead.map((message) => message.saved));
     if (stopped()) return;
     let allowed: boolean | undefined;
-    const mayStart = () => (allowed ??= mayStartTurn(recipientId, ahead));
+    const mayStart = () => (allowed ??= mayStartBatch(recipientId, ahead));
     const urgent = ahead.filter(isUrgent);
     if (urgent.length) {
       // A command the provider runs beside the turn replaces nothing, so it takes nothing along.
@@ -1143,6 +1151,65 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     await Promise.all(writes);
   }
 
+  /** A message from an agent that must wait for a slot says so in its receipt. */
+  function markHeld(item: Admitted, firstPrompt: boolean): void {
+    const { recipientId } = item;
+    if (!isQueued(item) || isRunning(recipientId)) return;
+    if (!firstPrompt && mayStartBatch(recipientId, inboxes.get(recipientId)!.messages)) return;
+    const notice = dependencies.heldNotice?.(recipientId);
+    if (!notice) return;
+    item.receipt.heldNotice = notice;
+    item.receipt.guidance = notice;
+  }
+
+  function enqueue(message: Message, door: "first-prompt"): Promise<Receipt | undefined>;
+  function enqueue(message: Message, door?: "message"): Promise<Receipt>;
+  async function enqueue(message: Message, door: "message" | "first-prompt" = "message") {
+    if (closed) throw new Error("Agent message delivery is closed");
+    const { recipientId, fingerprint } = message;
+    const attachments = [...(message.attachments ?? [])];
+    if (!message.text.trim() && !attachments.length) throw new Error("Agent message is empty");
+    const id = message.messageId ?? randomUUID();
+    const queued = inboxes.get(recipientId)?.messages.find((entry) => entry.id === id);
+    if (queued) {
+      if (queued.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
+      await queued.saved;
+      return queued.receipt;
+    }
+    const now = Date.now();
+    const firstPrompt = door === "first-prompt";
+    if (firstPrompt && mayStartTurn(recipientId, door, now)) return;
+    const activeTurnBehavior = message.activeTurnBehavior ?? "queue";
+    const source = message.source ?? null;
+    const item = createAdmitted(
+      {
+        recipientId,
+        id,
+        enqueuedAt: new Date(now).toISOString(),
+        text: message.text,
+        attachments,
+        source,
+        sessionMode: message.sessionMode,
+        providerSwitch: message.providerSwitch,
+        unarchive: message.unarchive !== false,
+        clearPendingPermissions: message.clearPendingPermissions === true,
+        fingerprint,
+      },
+      { urgency: activeTurnBehavior === "queue" ? null : activeTurnBehavior, held: false },
+      receiptFor(recipientId, activeTurnBehavior, source),
+    );
+    item.beforeDispatch = message.beforeDispatch;
+    item.onDispatch = message.onDispatch;
+    item.saved = save(item);
+    item.saved.catch(() => undefined);
+    // Its place is taken now, so a Stop or a prompt sent during the write finds it.
+    if (item.state === "queued") admit(item);
+    await item.saved;
+    if (source) markHeld(item, firstPrompt);
+    announceEnqueued(recipientId, id, source);
+    return item.receipt;
+  }
+
   return {
     async start({ waitForResume } = {}) {
       const queues = new Map<string, PersistedQueuedMessage[]>();
@@ -1170,59 +1237,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         );
       }
     },
-    async enqueue(message) {
-      if (closed) throw new Error("Agent message delivery is closed");
-      const { recipientId, fingerprint } = message;
-      const attachments = [...(message.attachments ?? [])];
-      if (!message.text.trim() && !attachments.length) throw new Error("Agent message is empty");
-      const id = message.messageId ?? randomUUID();
-      const queued = inboxes.get(recipientId)?.messages.find((entry) => entry.id === id);
-      if (queued) {
-        if (queued.fingerprint !== fingerprint) throw new Error("agent_request_key_conflict");
-        await queued.saved;
-        return queued.receipt;
-      }
-      const activeTurnBehavior = message.activeTurnBehavior ?? "queue";
-      const source = message.source ?? null;
-      const item = createAdmitted(
-        {
-          recipientId,
-          id,
-          enqueuedAt: new Date().toISOString(),
-          text: message.text,
-          attachments,
-          source,
-          sessionMode: message.sessionMode,
-          providerSwitch: message.providerSwitch,
-          unarchive: message.unarchive !== false,
-          clearPendingPermissions: message.clearPendingPermissions === true,
-          fingerprint,
-        },
-        { urgency: activeTurnBehavior === "queue" ? null : activeTurnBehavior, held: false },
-        receiptFor(recipientId, activeTurnBehavior, source),
-      );
-      item.beforeDispatch = message.beforeDispatch;
-      item.onDispatch = message.onDispatch;
-      item.saved = save(item);
-      item.saved.catch(() => undefined);
-      // Its place is taken now, so a Stop or a prompt sent during the write finds it.
-      if (item.state === "queued") admit(item);
-      await item.saved;
-      if (
-        dependencies.requestTurnStart &&
-        isQueued(item) &&
-        !isRunning(recipientId) &&
-        !mayStartTurn(recipientId, inboxes.get(recipientId)!.messages)
-      ) {
-        const notice = dependencies.heldNotice?.(recipientId);
-        if (notice) {
-          item.receipt.heldNotice = notice;
-          item.receipt.guidance += ` ${notice}`;
-        }
-      }
-      announceEnqueued(recipientId, id, source);
-      return item.receipt;
-    },
+    enqueue,
     sendDirect<Result extends PromptDispatchResult>(
       direct: DirectPrompt,
       send: (joined: JoinedPrompt) => Promise<Result>,

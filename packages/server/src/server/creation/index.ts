@@ -16,7 +16,6 @@ type Observer = (snapshot: CreationSnapshot) => void;
 export interface CreatedAgent {
   agent: AgentSnapshotPayload;
   initialPromptStarted: boolean;
-  heldNotice?: string;
 }
 interface CreationRequest {
   key: string;
@@ -172,7 +171,7 @@ export class CreationService {
       if (input.hasAgent && input.createAgent && !record.snapshot.agent) {
         record.inFlight = "agent";
         await this.write(identity, record);
-        const { agent, initialPromptStarted, heldNotice } = await input.createAgent(
+        const { agent, initialPromptStarted } = await input.createAgent(
           record.snapshot.agentId!,
           record.snapshot.workspace,
           async (readyAgent) => {
@@ -187,7 +186,7 @@ export class CreationService {
         record.inFlight = null;
         if (initialPromptStarted)
           await this.publish(identity, record, { phase: "prompt_started", agent });
-        else record.snapshot = { ...record.snapshot, agent, heldNotice };
+        else record.snapshot = { ...record.snapshot, agent };
       }
       record.inFlight = null;
       await this.publish(identity, record, { phase: "completed" });

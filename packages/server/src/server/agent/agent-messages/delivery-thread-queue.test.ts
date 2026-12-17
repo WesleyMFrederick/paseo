@@ -22,9 +22,11 @@ type Door =
   | "permission-resume"
   | "unknown";
 
-/** The two optional thread-queue inputs of the message line. */
+/** The optional thread-queue inputs of the message line. */
 interface ThreadQueueDeps {
   requestTurnStart?(recipientId: string, door: Door, waitingSince: number): boolean;
+  /** A start the rule was not asked about: the USER's own queued message. */
+  noteUnaskedStart?(recipientId: string, event: "direct" | "ungated", door: Door): void;
   onDiscard?(recipientId: string, messageIds: string[]): void;
 }
 
@@ -536,4 +538,201 @@ test("Given an idle recipient and a working cap full with another thread, When a
   expect(await rowsFor("wait")).toHaveLength(1);
   expect(await rowsFor("admit")).toHaveLength(1);
   expect(threadQueue.placeInLine("recipient")).toBeNull();
+});
+
+// Rows 4 and 8 over the real rule. The working cap is 1 and another thread fills it. The test
+// plays the daemon's agent-state subscription: a dispatch marks the recipient working, `endTurn`
+// marks it idle. Date is faked so wait times are exact.
+const CAPPED_START = Date.parse("2026-12-16T12:00:00.000Z");
+
+async function createCappedLine(options: { running?: boolean } = {}) {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(CAPPED_START);
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const dir = await mkdtemp(join(tmpdir(), "delivery-thread-queue-capped-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const writeSettings = (mode: "off" | "shadow" | "working" | "both") =>
+    writeFile(
+      join(dir, "settings.json"),
+      JSON.stringify({ version: 1, mode, workingCap: 1, idleCap: 10 }),
+    );
+  await writeSettings("working");
+  const busyElsewhere: WorkingAgent = { agentId: "busy-elsewhere", awaitingPermission: false };
+  let running = options.running ?? false;
+  const threadQueue = createThreadQueue({
+    dir,
+    now: () => Date.now(),
+    workingAgents: () =>
+      running
+        ? [busyElsewhere, { agentId: "recipient", awaitingPermission: false }]
+        : [busyElsewhere],
+  });
+  if (running)
+    threadQueue.noteAgentState("recipient", { working: true, awaitingPermission: false });
+  const clock = createClock();
+  const sent: Array<readonly string[]> = [];
+  const discards: string[][] = [];
+  const settleListeners = new Set<(recipientId: string) => void>();
+  const deps: LineDeps = {
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteer: () => true,
+    subscribe: (listener) => {
+      settleListeners.add(listener);
+      return () => settleListeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      if (!request.admit()) throw new Error("The prompt was not admitted");
+      sent.push(request.messageIds);
+      running = true;
+      threadQueue.noteAgentState("recipient", { working: true, awaitingPermission: false });
+      return "turn_started";
+    },
+    onError: () => undefined,
+    // Wired as websocket-server.ts wires the daemon's rule.
+    requestTurnStart: (recipientId, door, waitingSince) =>
+      threadQueue.requestTurnStart(recipientId, door, waitingSince),
+    noteUnaskedStart: (recipientId, event, door) =>
+      threadQueue.noteUnaskedStart(recipientId, event, door),
+    heldNotice: (recipientId: string) => threadQueue.heldNotice(recipientId),
+    onDiscard: (_recipientId, messageIds) => {
+      discards.push([...messageIds]);
+      threadQueue.noteDiscard(_recipientId, messageIds);
+    },
+  };
+  const delivery = createAgentMessageDelivery(deps);
+  onTestFinished(() => delivery.close());
+  return {
+    delivery,
+    threadQueue,
+    sent,
+    discards,
+    writeSettings,
+    ids: () => sent.flatMap((ids) => ids),
+    async rows(event: string) {
+      const text = await readFile(join(dir, "decisions.jsonl"), "utf8").catch(() => "");
+      return text
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((row) => row.event === event);
+    },
+    async queued() {
+      return (await delivery.list("recipient")).items.map(({ id }) => id);
+    },
+    sendAgent(messageId: string) {
+      return delivery.enqueue({
+        recipientId: "recipient",
+        source: { kind: "agent-message", agentId: "sender" },
+        messageId,
+        text: messageId,
+      });
+    },
+    /** A message the USER queues: no source agent. */
+    sendUser(messageId: string) {
+      return delivery.enqueue({ recipientId: "recipient", messageId, text: messageId });
+    },
+    async endTurn() {
+      running = false;
+      threadQueue.noteAgentState("recipient", { working: false, awaitingPermission: false });
+      for (const listener of settleListeners) listener("recipient");
+      await settle();
+    },
+    /** One 2-second poll of the line, with the wall clock moving with it. */
+    async tick() {
+      vi.setSystemTime(Date.now() + 2000);
+      clock.advance(2000);
+      await settle();
+    },
+  };
+}
+
+test("Given a working cap full with another thread, When the USER queues a message for an idle agent, Then it is delivered at once without asking the cap and its start is logged as the USER's own", async () => {
+  // Given
+  const line = await createCappedLine();
+
+  // When
+  const receipt = await line.sendUser("typed");
+  await settle();
+
+  // Then
+  expect(line.sent).toEqual([["typed"]]);
+  expect(receipt.heldNotice).toBeUndefined();
+  expect(await line.rows("wait")).toEqual([]);
+  expect(await line.rows("admit")).toEqual([]);
+  expect(await line.rows("direct")).toEqual([
+    expect.objectContaining({ agentId: "recipient", door: "user" }),
+  ]);
+  expect(line.threadQueue.placeInLine("recipient")).toBeNull();
+});
+
+test("Given a recipient with a running turn and a full working cap, When the USER queues a message for it, Then it waits only for that turn to end and is delivered though the cap is still full", async () => {
+  // Given
+  const line = await createCappedLine({ running: true });
+
+  // When
+  await line.sendUser("next");
+  await line.tick();
+  await line.tick();
+  expect(line.sent).toEqual([]);
+  await line.endTurn();
+  await line.tick();
+
+  // Then
+  expect(line.sent).toEqual([["next"]]);
+  expect(await line.rows("wait")).toEqual([]);
+  expect(await line.rows("direct")).toEqual([
+    expect.objectContaining({ agentId: "recipient", door: "user" }),
+  ]);
+});
+
+test("Given agent messages held by the working cap for an idle recipient, When the USER queues a message for it, Then it starts now as the USER's start with the time waited, leaves the line, and every message goes out once", async () => {
+  // Given
+  const line = await createCappedLine();
+  const held = track((await line.sendAgent("report")).dispatched);
+  for (let poll = 0; poll < 4; poll++) await line.tick();
+  expect(line.sent).toEqual([]);
+  expect(line.threadQueue.placeInLine("recipient")).toBe(1);
+
+  // When
+  const typed = track((await line.sendUser("typed")).dispatched);
+  await settle();
+
+  // Then
+  expect(line.ids()).toEqual(["report", "typed"]);
+  expect([held.status, typed.status]).toEqual(["resolved", "resolved"]);
+  expect(await line.queued()).toEqual([]);
+  expect(line.discards).toEqual([]);
+  expect(line.threadQueue.placeInLine("recipient")).toBeNull();
+  expect(await line.rows("wait")).toHaveLength(1);
+  expect(await line.rows("direct")).toEqual([
+    expect.objectContaining({ agentId: "recipient", door: "user", waitedMs: 8_000 }),
+  ]);
+
+  // Nothing goes out a second time once the turn ends.
+  await line.endTurn();
+  await line.tick();
+  await line.tick();
+  expect(line.ids()).toEqual(["report", "typed"]);
+});
+
+test("Given a message held by the working cap, When the mode is set to off, Then within one 2-second poll it is delivered and the change is logged with mode off", async () => {
+  // Given
+  const line = await createCappedLine();
+  const held = track((await line.sendAgent("report")).dispatched);
+  await line.tick();
+  await line.tick();
+  expect(line.sent).toEqual([]);
+
+  // When
+  await line.writeSettings("off");
+  await line.tick();
+
+  // Then
+  expect(line.sent).toEqual([["report"]]);
+  expect(held.status).toBe("resolved");
+  expect(await line.rows("settings-change")).toEqual([expect.objectContaining({ mode: "off" })]);
 });

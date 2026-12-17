@@ -183,7 +183,6 @@ export function buildNoWaitResult(agentId: string, receipt: AgentMessageReceipt)
 }
 
 function sendReceiptMessage(receipt: AgentMessageReceipt): string {
-  if (receipt.heldNotice) return receipt.heldNotice;
   if (receipt.deliveryStatus !== "queued") return "Message sent, not waiting for completion";
   // COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove after 2027-05-22 once daemon
   // floor >= v0.17.2. Older hosts return no guidance.
@@ -226,7 +225,6 @@ export async function runSendCommand(
       sourceAgentId,
       activeTurnBehavior: options.behavior,
     });
-    if (receipt.heldNotice) console.error(receipt.heldNotice);
 
     // If --no-wait, return immediately
     if (options.wait === false) {

@@ -1355,7 +1355,9 @@ async function assemblePaseoDaemon({
   }
   const createAgentCommandDependencies: CreateAgentCommandDependencies = {
     threadQueue,
-    agentMessages: { enqueue: (message) => getAgentMessages().enqueue(message) },
+    get agentMessages() {
+      return getAgentMessages();
+    },
     agentManager,
     agentStorage,
     logger,

@@ -5157,7 +5157,6 @@ export class Session {
   private async handleCreateAgentRequest(msg: CreateAgentRequestMessage): Promise<void> {
     try {
       let agent: AgentSnapshotPayload;
-      let heldNotice: string | undefined;
       if (msg.idempotencyKey !== undefined) {
         if (msg.initialPrompt !== undefined) {
           throw new Error("Idempotent creation requires sending the initial prompt separately");
@@ -5172,7 +5171,7 @@ export class Session {
         if (!record) throw new Error("Previously created agent no longer exists");
         agent = this.buildStoredAgentPayload(record);
       } else {
-        ({ agent, heldNotice } = await this.createSessionAgent(msg));
+        ({ agent } = await this.createSessionAgent(msg));
       }
       this.emit({
         type: "status",
@@ -5181,7 +5180,6 @@ export class Session {
           agentId: agent.id,
           requestId: msg.requestId,
           agent,
-          ...(heldNotice ? { heldNotice } : {}),
         },
       });
     } catch (error) {
@@ -5281,7 +5279,7 @@ export class Session {
         throw new Error(`Working directory does not exist or is not a directory: ${resolvedCwd}`);
       }
 
-      const { snapshot, liveSnapshot, initialPromptStarted, heldNotice } = await createAgentCommand(
+      const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
         {
           agentMessages: this.agentMessages,
           threadQueue: this.threadQueue,
@@ -5341,11 +5339,7 @@ export class Session {
         { agentId: snapshot.id, provider: snapshot.provider },
         "Created agent",
       );
-      return {
-        agent: await this.buildAgentPayload(liveSnapshot),
-        initialPromptStarted,
-        heldNotice,
-      };
+      return { agent: await this.buildAgentPayload(liveSnapshot), initialPromptStarted };
     } catch (error) {
       await this.createAgentLifecycleDispatch.cleanupCreatedWorktreeAfterFailedAgentCreate({
         createdWorktree: createdWorktreeForCleanup,
@@ -10152,12 +10146,7 @@ export class Session {
       };
       const fingerprint = msg.messageId ? fingerprintRequest(request) : undefined;
       let queuedReceipt:
-        | {
-            messageId: string;
-            activeTurnBehavior: AgentMessageBehavior;
-            guidance: string;
-            heldNotice?: string;
-          }
+        | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
       const enqueue = async () => {
         if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
@@ -10183,7 +10172,13 @@ export class Session {
           sessionMode: msg.sessionMode,
           clearPendingPermissions: false,
         });
-        queuedReceipt = receipt;
+        queuedReceipt = receipt.heldNotice
+          ? {
+              messageId: receipt.messageId,
+              activeTurnBehavior: receipt.activeTurnBehavior,
+              guidance: "Queued for delivery.",
+            }
+          : receipt;
         void receipt.dispatched.catch((error) => {
           if (error instanceof Error && error.name === "AbortError") return;
           this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
@@ -10244,7 +10239,6 @@ export class Session {
                 messageId: queuedReceipt.messageId,
                 activeTurnBehavior: queuedReceipt.activeTurnBehavior,
                 guidance: queuedReceipt.guidance,
-                ...(queuedReceipt.heldNotice ? { heldNotice: queuedReceipt.heldNotice } : {}),
               }
             : {}),
           error: null,
