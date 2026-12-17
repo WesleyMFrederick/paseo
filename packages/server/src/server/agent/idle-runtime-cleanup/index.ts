@@ -14,6 +14,9 @@ export interface RuntimeCleanupCandidate {
   closeIfEligible(revalidate: () => boolean): Promise<boolean>;
 }
 interface Options {
+  threadQueue?: {
+    pickIdleToClose(candidates: { agentId: string; idleSince: number }[]): string | null;
+  };
   enabled: boolean;
   runtimes(): readonly RuntimeCleanupCandidate[];
   isProtected?(agentId: string): boolean;
@@ -77,6 +80,25 @@ export function createIdleRuntimeCleanup(options: Options) {
     if (!isCurrent()) return result;
     const timestamp = now();
     const runtimes = options.runtimes();
+    const closable: {
+      runtime: RuntimeCleanupCandidate;
+      idleSince: number;
+      revalidate: () => boolean;
+    }[] = [];
+    async function close(runtime: RuntimeCleanupCandidate, revalidate: () => boolean) {
+      if (!runtime.sessionId) return;
+      if (await runtime.closeIfEligible(revalidate)) {
+        const entry = {
+          agentId: runtime.agentId,
+          provider: runtime.provider,
+          sessionId: runtime.sessionId,
+        };
+        result.collected.push(entry);
+        options.logger.info(entry, "Collected idle agent runtime");
+      } else if (isCurrent()) {
+        protectedAt.set(runtime.identity, { at: timestamp, protected: true });
+      }
+    }
     for (const runtime of runtimes) {
       if (!isCurrent()) break;
       if (!runtime.sessionId) continue;
@@ -99,7 +121,6 @@ export function createIdleRuntimeCleanup(options: Options) {
           runtime.lastActivityAt,
           protectedAt.get(runtime.identity)?.at ?? 0,
         );
-        if (timestamp - idleSince < IDLE_PERIOD_MS) continue;
         const revalidate = () => {
           const currentFamily = familyOf(runtime, options.runtimes());
           return (
@@ -111,17 +132,8 @@ export function createIdleRuntimeCleanup(options: Options) {
             baselineAllows(family)
           );
         };
-        if (await runtime.closeIfEligible(revalidate)) {
-          const entry = {
-            agentId: runtime.agentId,
-            provider: runtime.provider,
-            sessionId: runtime.sessionId,
-          };
-          result.collected.push(entry);
-          options.logger.info(entry, "Collected idle agent runtime");
-        } else if (isCurrent()) {
-          protectedAt.set(runtime.identity, { at: timestamp, protected: true });
-        }
+        if (options.threadQueue) closable.push({ runtime, idleSince, revalidate });
+        if (timestamp - idleSince >= IDLE_PERIOD_MS) await close(runtime, revalidate);
       } catch (error) {
         if (!isCurrent()) break;
         protectedAt.set(runtime.identity, { at: timestamp, protected: true });
@@ -132,7 +144,26 @@ export function createIdleRuntimeCleanup(options: Options) {
         );
       }
     }
+    if (options.threadQueue && isCurrent()) await enforceIdleCap(options.threadQueue);
     return result;
+
+    async function enforceIdleCap(queue: NonNullable<Options["threadQueue"]>) {
+      const collected = new Set(result.collected.map(({ agentId }) => agentId));
+      const remaining = closable.filter(({ runtime }) => !collected.has(runtime.agentId));
+      let pick: string | null = null;
+      try {
+        pick = queue.pickIdleToClose(
+          remaining.map(({ runtime, idleSince }) => ({ agentId: runtime.agentId, idleSince })),
+        );
+        const entry = remaining.find(({ runtime }) => runtime.agentId === pick);
+        if (entry) await close(entry.runtime, entry.revalidate);
+      } catch (error) {
+        if (isCurrent()) {
+          if (pick !== null) result.failures.push({ agentId: pick, error });
+          options.logger.warn({ agentId: pick, err: error }, "Idle cap cleanup failed");
+        }
+      }
+    }
   }
   function sweep(): Promise<CollectionResult> {
     if (collection) return collection;

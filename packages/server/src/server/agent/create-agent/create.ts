@@ -1,5 +1,6 @@
-import type { FinishSubscriptions } from "../finish-subscriptions/index.js";
-import type { AgentPromptSource } from "../agent-messages/index.js";
+import type { FinishRegistration, FinishSubscriptions } from "../finish-subscriptions/index.js";
+import type { AgentMessageDelivery, AgentPromptSource } from "../agent-messages/index.js";
+import type { ThreadQueue } from "../thread-queue/index.js";
 import type { Logger } from "pino";
 
 import type { TerminalManager } from "../../../terminal/terminal-manager.js";
@@ -36,6 +37,8 @@ interface McpWorkspaceIntent {
 }
 
 export interface CreateAgentCommandDependencies {
+  agentMessages?: Pick<AgentMessageDelivery, "enqueue">;
+  threadQueue?: ThreadQueue;
   finishSubscriptions?: FinishSubscriptions;
   agentManager: AgentManager;
   agentStorage: AgentStorage;
@@ -134,6 +137,7 @@ export interface CreateAgentCommandResult {
   snapshot: ManagedAgent;
   liveSnapshot: ManagedAgent;
   initialPromptStarted: boolean;
+  initialPromptHeld: boolean;
   initialPromptError: unknown | null;
   createdWorktree?: CreatePaseoWorktreeWorkflowResult;
 }
@@ -199,45 +203,93 @@ export async function createAgentCommand(
 
   let liveSnapshot = snapshot;
   let initialPromptStarted = false;
+  let initialPromptHeld = false;
   let initialPromptError: unknown | null = null;
   if (input.kind === "mcp") {
     input.onCreated?.({ agentId: snapshot.id, createdWorktree: resolved.createdWorktree ?? null });
   }
-  const notification =
-    input.kind === "mcp" &&
-    input.notifyOnFinish &&
-    input.callerAgentId &&
-    resolved.prompt !== undefined
-      ? await requireFinishSubscriptions(dependencies).register(
-          {
-            childAgentId: snapshot.id,
-            callerAgentId: input.callerAgentId,
-            requireParentOwnership: !(input.detached ?? false),
-          },
-          true,
-        )
-      : undefined;
+  function registerNotification() {
+    if (input.kind !== "mcp" || !input.notifyOnFinish || !input.callerAgentId) return;
+    return requireFinishSubscriptions(dependencies).register(
+      {
+        childAgentId: snapshot.id,
+        callerAgentId: input.callerAgentId,
+        requireParentOwnership: !(input.detached ?? false),
+      },
+      true,
+    );
+  }
 
   if (resolved.prompt !== undefined) {
-    const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot).catch(
-      async (error) => {
-        await notification?.reject();
-        throw error;
-      },
-    );
-    notification?.accept();
-    initialPromptStarted = sendResult.started;
-    liveSnapshot = sendResult.liveSnapshot;
-    initialPromptError = sendResult.error ?? null;
+    const registration = registerNotification();
+    const notification = registration && (await registration);
+    try {
+      const held = holdInitialPrompt(dependencies, resolved, snapshot.id, notification);
+      if (held) {
+        const receipt = await held;
+        void receipt.dispatched.catch(() =>
+          notification
+            ?.reject()
+            .catch((err) =>
+              dependencies.logger.error(
+                { err, agentId: snapshot.id },
+                "Failed to remove rejected finish subscription",
+              ),
+            ),
+        );
+        initialPromptHeld = true;
+      } else {
+        const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot);
+        notification?.accept();
+        initialPromptStarted = sendResult.started;
+        liveSnapshot = sendResult.liveSnapshot;
+        initialPromptError = sendResult.error ?? null;
+      }
+    } catch (error) {
+      await notification?.reject();
+      throw error;
+    }
   }
 
   return {
     snapshot,
     liveSnapshot,
     initialPromptStarted,
+    initialPromptHeld,
     initialPromptError,
     ...(resolved.createdWorktree ? { createdWorktree: resolved.createdWorktree } : {}),
   };
+}
+
+function holdInitialPrompt(
+  dependencies: CreateAgentCommandDependencies,
+  resolved: ResolvedCreateAgent,
+  id: string,
+  notification: FinishRegistration | undefined,
+) {
+  const { threadQueue, agentMessages } = dependencies;
+  if (!threadQueue) return;
+  if (resolved.source?.kind !== "agent-message") {
+    threadQueue.noteUnaskedStart(id, "direct", "user");
+    return;
+  }
+  if (
+    typeof resolved.prompt !== "string" ||
+    resolved.uploadedImages?.length ||
+    resolved.runOptions?.outputSchema ||
+    !agentMessages
+  ) {
+    threadQueue.noteUnaskedStart(id, "ungated", "first-prompt");
+    return;
+  }
+  if (threadQueue.requestTurnStart(id, "first-prompt", Date.now())) return;
+  return agentMessages.enqueue({
+    recipientId: id,
+    source: resolved.source,
+    text: resolved.prompt,
+    messageId: resolved.runOptions?.clientMessageId,
+    onDispatch: () => notification?.accept(),
+  });
 }
 
 async function resolveSessionCreateAgent(

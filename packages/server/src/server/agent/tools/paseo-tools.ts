@@ -3,6 +3,7 @@ import { changeRequestStatusSchema } from "../../../services/change-request-sour
 import { registerPluginTools } from "./plugin-tools.js";
 import type { FinishSubscriptions, FinishRegistration } from "../finish-subscriptions/index.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
+import { describeHeldTurn, type ThreadQueue } from "../thread-queue/index.js";
 import {
   createHostResolver,
   HostOperationRejectedError,
@@ -137,6 +138,7 @@ import { isPaseoToolEnabled } from "../paseo-tool-policy.js";
 
 export interface PaseoToolHostDependencies {
   agentMessages?: () => AgentMessageDelivery;
+  threadQueue?: ThreadQueue;
   changeRequestWatches?: ChangeRequestWatches;
   finishSubscriptions?: () => FinishSubscriptions;
   serverId?: string;
@@ -1870,10 +1872,12 @@ function createToolCatalog(
         reportCreatedAfterCancel(createdAgentId, created?.config.title ?? undefined);
         return true;
       };
-      const { snapshot, initialPromptStarted } = await createAgentCommand(
+      const { snapshot, initialPromptStarted, initialPromptHeld } = await createAgentCommand(
         {
           agentManager,
           agentStorage,
+          threadQueue: options.threadQueue,
+          agentMessages: { enqueue: (message) => agentMessages().enqueue(message) },
           finishSubscriptions: options.finishSubscriptions?.(),
           logger: childLogger,
           paseoHome: options.paseoHome,
@@ -1927,6 +1931,7 @@ function createToolCatalog(
         cancelledAfterCreate,
         notifyOnFinish,
         initialPromptStarted,
+        initialPromptHeld,
       });
       const response = {
         content: [],
@@ -1945,18 +1950,45 @@ function createToolCatalog(
     },
   );
 
+  function heldGuidance(agentId: string): string {
+    const place = options.threadQueue?.placeInLine(agentId);
+    if (place == null) return "";
+    const status = options.threadQueue?.status();
+    return status ? describeHeldTurn({ ...status, place }) : "";
+  }
+
+  function messageGuidance(
+    agentId: string,
+    status: string,
+    guidance: string,
+    notifying: boolean,
+  ): string {
+    const held = status === "idle" ? heldGuidance(agentId) : "";
+    const notice = notifying ? `${guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}` : guidance;
+    return held ? `${notice} ${held}` : notice;
+  }
+
   function createAgentGuidance(input: {
     agentId: string;
     cancelledAfterCreate: boolean;
     notifyOnFinish: boolean;
     initialPromptStarted: boolean;
+    initialPromptHeld: boolean;
   }): string {
     if (input.cancelledAfterCreate) {
       return `This create_agent call was cancelled after it had already created agent ${input.agentId}. The agent exists; archive it with archive_agent if you do not want it.`;
     }
-    if (callerAgentId && input.notifyOnFinish && input.initialPromptStarted) {
-      return "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
+    const held = input.initialPromptHeld ? heldGuidance(input.agentId) : "";
+    if (
+      callerAgentId &&
+      input.notifyOnFinish &&
+      (input.initialPromptStarted || input.initialPromptHeld)
+    ) {
+      const notice =
+        "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
+      return held ? `${held} ${notice}` : notice;
     }
+    if (held) return held;
     return "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.";
   }
 
@@ -2328,6 +2360,7 @@ function createToolCatalog(
         void receipt.dispatched.catch(() => {
           rejectNotification();
         });
+        const status = agentManager.getAgent(agentId)?.lifecycle ?? "idle";
         return {
           content: [],
           structuredContent: {
@@ -2335,10 +2368,8 @@ function createToolCatalog(
             deliveryStatus: receipt.status,
             messageId: receipt.messageId,
             activeTurnBehavior: receipt.activeTurnBehavior,
-            status: agentManager.getAgent(agentId)?.lifecycle ?? "idle",
-            guidance: notifying
-              ? `${receipt.guidance} ${PROMPTED_AGENT_NOTIFICATION_GUIDANCE}`
-              : receipt.guidance,
+            status,
+            guidance: messageGuidance(agentId, status, receipt.guidance, notifying),
           },
         };
       }

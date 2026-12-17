@@ -15,6 +15,7 @@ import type {
   AgentTimelineItem,
 } from "../agent-sdk-types.js";
 import { resolveAgentPrompt, type ResolvedAgentPrompt } from "../prompt-attachments.js";
+import type { ThreadQueueDoor } from "../thread-queue/decide.js";
 import { envelopeMessage, prepareAgentMessage, type AgentPromptSource } from "./envelope.js";
 import { describeAgentMessage, type AgentMessageBehavior } from "./guidance.js";
 import { findSubmitted } from "./internal/submitted.js";
@@ -151,6 +152,8 @@ interface JoinedPrompt {
 /** The messages an error concerns. */
 type ErrorContext = Pick<DispatchRequest, "recipientId" | "messageIds">;
 interface Dependencies {
+  requestTurnStart?(recipientId: string, door: ThreadQueueDoor, waitingSince: number): boolean;
+  onDiscard?(recipientId: string, messageIds: string[]): void;
   /** Holds every admitted message until the provider takes it. */
   store: AgentMessageQueueStore;
   /** Where uploaded image attachments are read from at dispatch. */
@@ -584,6 +587,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     for (const message of messages) fail(message, error);
     report(error, recipientId, ids);
     await removed;
+    try {
+      dependencies.onDiscard?.(recipientId, ids);
+    } catch (discardError) {
+      report(discardError, recipientId, ids);
+    }
   }
 
   /** The saved messages of a batch that are still queued, as the prompts they become. */
@@ -794,11 +802,32 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   ): Promise<void> {
     await Promise.allSettled(ahead.map((message) => message.saved));
     if (stopped()) return;
+    let allowed: boolean | undefined;
+    function mayStart(): boolean {
+      if (!dependencies.requestTurnStart) return true;
+      if (allowed !== undefined) return allowed;
+      let since = Infinity;
+      for (const message of ahead) {
+        if (isQueued(message)) since = Math.min(since, Date.parse(message.enqueuedAt));
+      }
+      try {
+        allowed = dependencies.requestTurnStart(
+          recipientId,
+          "message",
+          Number.isFinite(since) ? since : Date.now(),
+        );
+      } catch (error) {
+        report(error, recipientId);
+        allowed = true;
+      }
+      return allowed;
+    }
     const urgent = ahead.filter(isUrgent);
     if (urgent.length) {
       // A command the provider runs beside the turn replaces nothing, so it takes nothing along.
       await offerOutOfBand(recipientId, beforeSwitch(urgent), stopped);
-      if (await release(recipientId, ahead, stopped)) return;
+      if ((isRunning(recipientId) || mayStart()) && (await release(recipientId, ahead, stopped)))
+        return;
     }
     const waiting = (): boolean => inbox.phase === "waiting" && !inbox.restoring;
     if (!waiting()) return;
@@ -806,7 +835,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (running()) await offerOutOfBand(recipientId, beforeSwitch(ahead), stopped, running);
     // Later mode groups stay queued for the turn ends that follow.
     const [next = []] = modeGroups(ahead.filter(isQueued));
-    if (waiting() && !isRunning(recipientId)) await deliver(recipientId, next, true, stopped);
+    if (waiting() && !isRunning(recipientId)) {
+      if (next.length && mayStart()) await deliver(recipientId, next, true, stopped);
+    }
     // A turn kept open only for background work would hold the queue until the work ends, so the
     // group's leading ordinary messages go in as a steer, steer-only. A provider switch, a mode
     // change or a command waits, with everything queued after it.

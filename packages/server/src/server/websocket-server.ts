@@ -8,6 +8,7 @@ import {
   createJsonAgentMessageQueueStore,
   type AgentMessageDelivery,
 } from "./agent/agent-messages/index.js";
+import type { ThreadQueue } from "./agent/thread-queue/index.js";
 import { createAgentQueueBackend, type AgentQueueBackend } from "./session/agent-queue-source.js";
 import {
   sendPreparedPromptToAgent,
@@ -210,6 +211,7 @@ interface WebSocketConnectionIdentity {
 }
 
 interface WebSocketServerConfig {
+  threadQueue?: ThreadQueue;
   allowedOrigins?: Set<string>;
   hostnames?: HostnamesConfig;
   getAllowedOrigins?: () => Set<string>;
@@ -637,6 +639,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly agentStorage: AgentStorage;
   private readonly messageReceipts: MessageReceipts;
   readonly agentMessages: AgentMessageDelivery;
+  private readonly threadQueue?: ThreadQueue;
   /** Synced agent queues. Callers evict an agent's partition when it is archived or deleted. */
   readonly agentQueue: AgentQueueBackend;
   private readonly creationService: CreationService;
@@ -797,7 +800,11 @@ export class VoiceAssistantWebSocketServer {
     this.orchestrationSkills = orchestrationSkills;
     this.agentManager = agentManager;
     this.agentStorage = agentStorage;
+    this.threadQueue = wsConfig.threadQueue;
     this.agentMessages = createAgentMessageDelivery({
+      requestTurnStart: (id, door, since) =>
+        this.threadQueue?.requestTurnStart(id, door, since) ?? true,
+      onDiscard: (id, ids) => this.threadQueue?.noteDiscard(id, ids),
       store: createJsonAgentMessageQueueStore(paseoHome, {
         onCorruptFile: ({ recipientId, movedTo, error }) =>
           this.logger.warn(
@@ -1880,6 +1887,7 @@ export class VoiceAssistantWebSocketServer {
       agentStorage: this.agentStorage,
       messageReceipts: this.messageReceipts,
       agentMessages: this.agentMessages,
+      threadQueue: this.threadQueue,
       agentQueue: this.agentQueue,
       creationService: this.creationService,
       projectRegistry: this.projectRegistry,
