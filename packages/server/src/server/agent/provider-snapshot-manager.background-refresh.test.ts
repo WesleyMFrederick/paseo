@@ -124,6 +124,8 @@ function createHarness(options: {
     providerOverrides,
     extraClients,
     backgroundRefresh: { intervalMs: INTERVAL_MS, timers },
+    // The fixture folders are not real; report them present so the refresh does not prune them.
+    statWorkspaceDirectory: async () => ({}),
     ...(options.createWaitTimeoutMs ? { createWaitTimeoutMs: options.createWaitTimeoutMs } : {}),
   });
   const changes: ProviderSnapshotEntry[][] = [];
