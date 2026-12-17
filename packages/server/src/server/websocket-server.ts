@@ -85,6 +85,7 @@ import {
   type SessionLifecycleIntent,
   type SessionOptions,
   type SessionRuntimeMetrics,
+  type WorkspaceGitWatchPlanMetrics,
 } from "./session.js";
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
@@ -221,7 +222,10 @@ interface WebSocketServerConfig {
   startPaused?: boolean;
 }
 
-type WebSocketRuntimeMetrics = SessionRuntimeMetrics & CheckoutDiffMetrics;
+type WebSocketRuntimeMetrics = SessionRuntimeMetrics &
+  CheckoutDiffMetrics & {
+    workspaceGitWatchPlans: WorkspaceGitWatchPlanMetrics[];
+  };
 interface GitRuntimeMetrics {
   commands: GitCommandRuntimeMetricsSnapshot;
   workspaceService: WorkspaceGitServiceMetrics;
@@ -1081,6 +1085,7 @@ export class VoiceAssistantWebSocketServer {
     this.eventLoopDelayMonitor.enable();
     const runtimeMetricsInterval = setInterval(() => {
       this.flushRuntimeMetrics();
+      this.refreshWorkspaceGitWatches();
     }, WS_RUNTIME_METRICS_FLUSH_MS);
     this.runtimeMetricsInterval = runtimeMetricsInterval;
     (runtimeMetricsInterval as unknown as { unref?: () => void }).unref?.();
@@ -3222,8 +3227,17 @@ export class VoiceAssistantWebSocketServer {
     this.runtimeMetrics.recordRequestLatency(type, durationMs);
   }
 
+  private refreshWorkspaceGitWatches(): void {
+    for (const connection of new Set(this.externalSessionsByKey.values())) {
+      void connection.session.refreshWorkspaceGitWatch().catch((err) => {
+        this.logger.warn({ err }, "Failed to refresh workspace git watch");
+      });
+    }
+  }
+
   private collectSessionRuntimeMetrics(): WebSocketRuntimeMetrics {
     const uniqueConnections = new Set<SessionConnection>(this.externalSessionsByKey.values());
+    const workspaceGitWatchPlans: WorkspaceGitWatchPlanMetrics[] = [];
     let terminalDirectorySubscriptionCount = 0;
     let terminalSubscriptionCount = 0;
     let workspaceGitWatchedDirectoryCount = 0;
@@ -3234,6 +3248,8 @@ export class VoiceAssistantWebSocketServer {
 
     for (const connection of uniqueConnections) {
       const sessionMetrics = connection.session.getRuntimeMetrics();
+      const plan = connection.session.getWorkspaceGitWatchPlan();
+      if (plan) workspaceGitWatchPlans.push(plan);
       terminalDirectorySubscriptionCount += sessionMetrics.terminalDirectorySubscriptionCount;
       terminalSubscriptionCount += sessionMetrics.terminalSubscriptionCount;
       workspaceGitWatchedDirectoryCount += sessionMetrics.workspaceGitWatchedDirectoryCount;
@@ -3248,6 +3264,7 @@ export class VoiceAssistantWebSocketServer {
       ...this.checkoutDiffManager.getMetrics(),
       terminalDirectorySubscriptionCount,
       terminalSubscriptionCount,
+      workspaceGitWatchPlans,
       workspaceGitWatchedDirectoryCount,
       workspaceGitWorkspaceRecordCount,
       workspaceGitSubscriptionCount,

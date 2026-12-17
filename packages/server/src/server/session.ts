@@ -236,6 +236,11 @@ import {
   type WorkspaceGitObserverService,
 } from "./session/workspace-git-observer/workspace-git-observer-service.js";
 import {
+  createWorkspaceGitWatchSettingsReader,
+  planWorkspaceGitWatch,
+  type WorkspaceGitWatchSettings,
+} from "./session/workspace-git-observer/workspace-git-watch-policy.js";
+import {
   createAgentStructuredTextGeneration,
   createGitMetadataGenerator,
 } from "./session/checkout/git-metadata-generator.js";
@@ -429,6 +434,13 @@ export function resolveWaitForFinishError(options: {
   }
   const message = options.final?.lastError;
   return typeof message === "string" && message.trim().length > 0 ? message : "Agent failed";
+}
+
+export interface WorkspaceGitWatchPlanMetrics {
+  clientId: string;
+  mode: "off" | "in-use";
+  targetCount: number;
+  inUseTargetCount: number;
 }
 
 export interface SessionRuntimeMetrics {
@@ -975,6 +987,9 @@ export class Session {
   private readonly workspaceSetupRuntime: WorkspaceSetupRuntime;
   private readonly workspaceArchiveOperations: WorkspaceArchiveOperations;
   private readonly workspaceGitObserver: WorkspaceGitObserverService;
+  private readonly workspaceGitWatchSettings: () => Promise<WorkspaceGitWatchSettings>;
+  private workspaceGitWatchPlan: Omit<WorkspaceGitWatchPlanMetrics, "clientId"> | null = null;
+  private appliedWorkspaceGitWatchMode: "off" | "in-use" = "off";
   private readonly workspaceDirectory: WorkspaceDirectory;
   private readonly voiceSessions: VoiceSessions;
   private readonly checkoutSession: CheckoutSession;
@@ -1104,6 +1119,11 @@ export class Session {
       module: "session",
       clientId: this.clientId,
       sessionId: this.sessionId,
+    });
+    this.workspaceGitWatchSettings = createWorkspaceGitWatchSettingsReader({
+      dir: join(paseoHome, "workspace-git-watch"),
+      onError: (err) =>
+        this.sessionLogger.warn({ err }, "Workspace git watch settings read failed"),
     });
     this.workspaceFilesSession = new WorkspaceFilesSession({
       host: {
@@ -1817,8 +1837,14 @@ export class Session {
     const demanded = [...this.workspaceUpdatesSubscriptions.values()].some((subscription) =>
       this.matchesWorkspaceFilter({ workspace: descriptor, filter: subscription.filter }),
     );
-    if (demanded || this.wantsEvent("checkout_status_update"))
-      this.workspaceGitObserver.syncObservers([descriptor]);
+    if (!demanded && !this.wantsEvent("checkout_status_update")) return;
+    const settings = await this.workspaceGitWatchSettings();
+    if (
+      settings.mode === "in-use" &&
+      !(await this.listWorkspaceGitInUseIds(settings)).has(descriptor.id)
+    )
+      return;
+    if (!this.isCleanedUp) this.workspaceGitObserver.syncObservers([descriptor]);
   }
 
   async emitWorkspaceUpdateForWorkspaceId(workspaceId: string): Promise<void> {
@@ -1962,6 +1988,12 @@ export class Session {
     return {
       metadataGeneration: this.daemonConfigStore.get().metadataGeneration,
     };
+  }
+
+  public getWorkspaceGitWatchPlan(): WorkspaceGitWatchPlanMetrics | null {
+    return this.workspaceGitWatchPlan
+      ? { clientId: this.clientId, ...this.workspaceGitWatchPlan }
+      : null;
   }
 
   public getRuntimeMetrics(): SessionRuntimeMetrics {
@@ -7996,17 +8028,74 @@ export class Session {
     return { snapshotByWorkspaceId };
   }
 
+  /** Re-applies the in-use filter so workspaces gain or lose their watch without a new subscription. */
+  public async refreshWorkspaceGitWatch(): Promise<void> {
+    if (this.isCleanedUp) return;
+    const { mode } = await this.workspaceGitWatchSettings();
+    if (mode === "off" && this.appliedWorkspaceGitWatchMode === "off") return;
+    if (this.workspaceUpdatesSubscriptions.size === 0 && !this.wantsEvent("checkout_status_update"))
+      return;
+    await this.reconcileWorkspaceGitObservers();
+  }
+
+  private async listWorkspaceGitInUseIds(
+    settings: WorkspaceGitWatchSettings,
+  ): Promise<Set<string>> {
+    const ids = new Set<string>();
+    for (const agent of this.agentManager.listAgents()) {
+      if (agent.workspaceId) ids.add(agent.workspaceId);
+    }
+
+    const openAgentIds = new Set<string>();
+    for (const subscription of this.timelineSubscriptions.values()) {
+      for (const id of subscription.agentIds) openAgentIds.add(id);
+    }
+    for (const { activity } of this.clientSources.values()) {
+      if (activity?.focusedAgentId) openAgentIds.add(activity.focusedAgentId);
+    }
+    for (const id of openAgentIds) {
+      const agent = this.agentManager.getAgent(id) ?? (await this.agentStorage.get(id));
+      if (agent?.workspaceId) ids.add(agent.workspaceId);
+    }
+
+    const recent = await this.agentDirectory.workspaceLastUserMessageTimes();
+    const cutoff = new Date(Date.now() - settings.recentHours * 3_600_000).toISOString();
+    for (const [id, time] of recent) {
+      if (time >= cutoff) ids.add(id);
+    }
+    return ids;
+  }
+
   private async reconcileWorkspaceGitObservers(): Promise<void> {
+    const settings = await this.workspaceGitWatchSettings();
     const all = this.wantsEvent("checkout_status_update")
       ? await this.workspaceDirectory.listObservationTargets()
       : [];
+    let inUseIds: Set<string> | null = null;
+    try {
+      inUseIds = await this.listWorkspaceGitInUseIds(settings);
+    } catch (err) {
+      this.sessionLogger.warn({ err }, "Failed to compute in-use workspaces for git watch");
+      if (settings.mode === "in-use") throw err;
+    }
+    if (this.isCleanedUp) return;
     const entries = [...this.workspaceUpdatesSubscriptions.values()].flatMap((subscription) =>
       [...subscription.lastEmittedByWorkspaceId.values()].flatMap((update) =>
         update.kind === "upsert" ? [update.workspace] : [],
       ),
     );
+    const workspaces = this.wantsEvent("checkout_status_update") ? [...entries, ...all] : entries;
+    const plan = inUseIds ? planWorkspaceGitWatch(workspaces, inUseIds) : null;
+    this.workspaceGitWatchPlan = plan
+      ? {
+          mode: settings.mode,
+          targetCount: plan.targetCount,
+          inUseTargetCount: plan.inUseTargetCount,
+        }
+      : null;
+    this.appliedWorkspaceGitWatchMode = settings.mode;
     this.workspaceGitObserver.reconcileObservers(
-      this.wantsEvent("checkout_status_update") ? [...entries, ...all] : entries,
+      settings.mode === "in-use" && plan ? plan.inUse : workspaces,
     );
   }
 

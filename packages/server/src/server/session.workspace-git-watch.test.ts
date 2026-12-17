@@ -4,7 +4,9 @@ import {
   createMessageReceiptsStub,
   createTestCreationService,
 } from "./test-utils/session-stubs.js";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import type pino from "pino";
 import { buildServiceTunnelExposureId } from "./tunnels/index.js";
@@ -121,6 +123,9 @@ function createWorkspaceRuntimeSnapshot(
 }
 
 function createSessionForWorkspaceGitWatchTests(options?: {
+  paseoHome?: string;
+  listAgents?: () => unknown[];
+  lastUserMessageAtByWorkspace?: () => Promise<Map<string, string>>;
   onBranchChanged?: (
     workspaceId: string,
     oldBranch: string | null,
@@ -188,6 +193,7 @@ function createSessionForWorkspaceGitWatchTests(options?: {
     dispose: vi.fn(),
   };
 
+  const listAgents = options?.listAgents ?? (() => []);
   const session = new Session({
     workspaceRuntimeStore: createWorkspaceRuntimeStore(),
     messageReceipts: createMessageReceiptsStub(),
@@ -199,18 +205,23 @@ function createSessionForWorkspaceGitWatchTests(options?: {
     logger: createStub<pino.Logger>(logger),
     downloadTokenStore: createStub<SessionOptions["downloadTokenStore"]>({}),
     pushNotifications: createStub<SessionOptions["pushNotifications"]>({}),
-    paseoHome: "/tmp/paseo-test",
+    paseoHome: options?.paseoHome ?? "/tmp/paseo-test",
     agentManager: createStub<SessionOptions["agentManager"]>({
       subscribe: () => () => {},
-      listAgents: () => [],
+      listAgents,
       listProviderSubagentActivity: () => [],
-      getAgent: () => null,
+      getAgent: (id: string) =>
+        listAgents().find(
+          (agent) =>
+            typeof agent === "object" && agent !== null && "id" in agent && agent.id === id,
+        ) ?? null,
     }),
     agentStorage: createStub<SessionOptions["agentStorage"]>({
       listAll: async () => [],
       listActive: async () => [],
       listByWorkspaces: async () => [],
-      lastUserMessageAtByWorkspace: async () => new Map<string, string>(),
+      lastUserMessageAtByWorkspace:
+        options?.lastUserMessageAtByWorkspace ?? (async () => new Map<string, string>()),
       get: async () => null,
     }),
     projectRegistry: createStub<SessionOptions["projectRegistry"]>({
@@ -302,6 +313,7 @@ function seedGitWorkspace(input: {
   workspaceId: string;
   cwd: string;
   name: string;
+  kind?: "git" | "directory";
 }) {
   input.projects.set(
     input.projectId,
@@ -309,7 +321,7 @@ function seedGitWorkspace(input: {
       projectId: input.projectId,
       rootPath: input.cwd,
       displayName: "repo",
-      kind: "git",
+      kind: input.kind === "directory" ? "non_git" : "git",
       createdAt: "2026-03-01T12:00:00.000Z",
       updatedAt: "2026-03-01T12:00:00.000Z",
     }),
@@ -321,12 +333,147 @@ function seedGitWorkspace(input: {
       projectId: input.projectId,
       cwd: input.cwd,
       displayName: input.name,
-      kind: "local_checkout",
+      kind: input.kind === "directory" ? "directory" : "local_checkout",
       createdAt: "2026-03-01T12:00:00.000Z",
       updatedAt: "2026-03-01T12:00:00.000Z",
     }),
   );
 }
+
+describe("workspace git watch in-use filter", () => {
+  let paseoHome: string;
+  let agents: { id: string; workspaceId: string }[];
+  let prompts: Map<string, string>;
+  const lastUserMessageAtByWorkspace = vi.fn<() => Promise<Map<string, string>>>();
+  let fixture: ReturnType<typeof createSessionForWorkspaceGitWatchTests>;
+
+  beforeEach(() => {
+    paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-git-watch-"));
+    agents = [];
+    prompts = new Map();
+    lastUserMessageAtByWorkspace.mockReset().mockResolvedValue(prompts);
+    fixture = createSessionForWorkspaceGitWatchTests({
+      paseoHome,
+      listAgents: () => agents,
+      lastUserMessageAtByWorkspace,
+    });
+  });
+
+  afterEach(async () => {
+    await fixture.session.cleanup();
+    rmSync(paseoHome, { recursive: true, force: true });
+  });
+
+  function setMode(mode: "off" | "in-use") {
+    const dir = path.join(paseoHome, "workspace-git-watch");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ mode }));
+  }
+
+  function seed(name: string, directory = name, kind: "git" | "directory" = "git") {
+    const cwd = path.join(paseoHome, directory);
+    seedGitWorkspace({
+      projects: fixture.projects,
+      workspaces: fixture.workspaces,
+      projectId: `project-${name}`,
+      workspaceId: `ws-${name}`,
+      cwd,
+      name,
+      kind,
+    });
+    return cwd;
+  }
+
+  async function subscribe() {
+    await fixture.session.handleMessage({
+      type: "fetch_workspaces_request",
+      requestId: "workspace-demand",
+      subscribe: {},
+    });
+  }
+
+  test("the count matches what the observer service would watch", async () => {
+    seed("a");
+    seed("b", "a");
+    seed("c");
+    seed("d", "d", "directory");
+    await subscribe();
+    const count = fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount;
+    expect(count).toBe(2);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.targetCount).toBe(count);
+  });
+
+  test("with the switch off the watch list is today's list", async () => {
+    const cwd = seed("a");
+    await subscribe();
+    expect(fixture.workspaceGitService.registerWorkspace).toHaveBeenCalledWith(
+      { cwd },
+      expect.any(Function),
+    );
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toEqual({
+      clientId: "test-client",
+      mode: "off",
+      targetCount: 1,
+      inUseTargetCount: 0,
+    });
+  });
+
+  test("with the switch off a failing in-use lookup still watches today's list", async () => {
+    const cwd = seed("a");
+    // The workspace list reads prompt times before reconciliation reads them for the watch plan.
+    lastUserMessageAtByWorkspace
+      .mockResolvedValueOnce(prompts)
+      .mockRejectedValueOnce(new Error("Prompt index unavailable"));
+    await subscribe();
+    expect(fixture.workspaceGitService.registerWorkspace).toHaveBeenCalledWith(
+      { cwd },
+      expect.any(Function),
+    );
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toBeNull();
+  });
+
+  test("with the switch on only in-use workspaces are watched", async () => {
+    setMode("in-use");
+    const a = seed("a");
+    const b = seed("b");
+    seed("c");
+    agents.push({ id: "agent-a", workspaceId: "ws-a" });
+    prompts.set("ws-b", new Date(Date.now() - 3_600_000).toISOString());
+    prompts.set("ws-c", new Date(Date.now() - 48 * 3_600_000).toISOString());
+    await subscribe();
+    expect(fixture.subscriptions.map(({ params }) => params.cwd).sort()).toEqual([a, b]);
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toMatchObject({
+      mode: "in-use",
+      targetCount: 3,
+      inUseTargetCount: 2,
+    });
+  });
+
+  test("a workspace gains its watch when it becomes in use and loses it when it stops", async () => {
+    setMode("in-use");
+    const cwd = seed("c");
+    await subscribe();
+    expect(fixture.subscriptions).toHaveLength(0);
+    agents.push({ id: "agent-c", workspaceId: "ws-c" });
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
+    agents = [];
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.subscriptions[0]?.unsubscribe).toHaveBeenCalledOnce();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+  });
+
+  test("turning the switch off restores today's list without a restart", async () => {
+    setMode("in-use");
+    const cwd = seed("c");
+    await subscribe();
+    expect(fixture.subscriptions).toHaveLength(0);
+    setMode("off");
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.mode).toBe("off");
+  });
+});
 
 describe("workspace git watch targets", () => {
   test("emits one workspace_update when the workspace git service emits a changed snapshot", async () => {

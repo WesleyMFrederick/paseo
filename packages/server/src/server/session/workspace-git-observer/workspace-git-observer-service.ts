@@ -6,6 +6,13 @@ import type {
   WorkspaceGitService,
 } from "../../workspace-git-service.js";
 
+/** The directory a workspace's git watch is keyed by, or null when the workspace is not watched (directory kind). */
+export function workspaceGitWatchDirectory(
+  workspace: Pick<WorkspaceDescriptorPayload, "workspaceDirectory" | "workspaceKind">,
+): string | null {
+  return workspace.workspaceKind === "directory" ? null : resolve(workspace.workspaceDirectory);
+}
+
 interface WorkspaceGitWatchTarget {
   workspaceIds: Set<string>;
 }
@@ -177,7 +184,7 @@ export function createWorkspaceGitObserverService(deps: {
   function syncObservers(workspaces: Iterable<WorkspaceDescriptorPayload>): void {
     for (const workspace of workspaces) {
       syncObserver(workspace.workspaceDirectory, {
-        isGit: workspace.workspaceKind !== "directory",
+        isGit: workspaceGitWatchDirectory(workspace) !== null,
         workspaceId: workspace.id,
       });
       rememberDescriptorState(workspace.id, workspace);
@@ -192,7 +199,7 @@ export function createWorkspaceGitObserverService(deps: {
       }
       for (const workspace of retained.values()) {
         syncObserver(workspace.workspaceDirectory, {
-          isGit: workspace.workspaceKind !== "directory",
+          isGit: workspaceGitWatchDirectory(workspace) !== null,
           workspaceId: workspace.id,
         });
       }
