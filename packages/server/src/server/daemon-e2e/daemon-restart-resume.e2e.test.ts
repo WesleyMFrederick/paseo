@@ -409,8 +409,15 @@ async function promptsContaining(root: string, text: string): Promise<string[]> 
 async function createBusyAgent(client: DaemonClient, paseoHome: string, cwd: string) {
   const agent = await client.createAgent({ provider: "claude", cwd, modeId: "full-access" });
   await client.sendMessage(agent.id, "HOLD_CHILD");
-  const storage = new AgentStorage(path.join(paseoHome, "agents"), createTestLogger());
-  await expect.poll(async () => (await storage.get(agent.id))?.lastStatus, SETTLE).toBe("running");
+  // A fresh AgentStorage per poll, so its in-memory cache does not hide disk updates.
+  await expect
+    .poll(
+      async () =>
+        (await new AgentStorage(path.join(paseoHome, "agents"), createTestLogger()).get(agent.id))
+          ?.lastStatus,
+      SETTLE,
+    )
+    .toBe("running");
   return agent.id;
 }
 async function withDaemons(
@@ -524,13 +531,17 @@ test("Stop holds the queue and its finish notice across a restart until the next
     );
     await mcp.callTool({
       name: "send_agent_prompt",
-      arguments: { agentId, prompt: "HELD_NOTE", notifyOnFinish: true },
+      arguments: {
+        agentId,
+        prompt: "HELD_NOTE respond with exactly: HELD_DONE",
+        notifyOnFinish: true,
+      },
     });
     await mcp.close();
     await client.cancelAgent(agentId);
     await expect
       .poll(() => readSavedQueue(first.paseoHome, agentId), SETTLE)
-      .toMatchObject([{ text: "HELD_NOTE", held: true }]);
+      .toMatchObject([{ text: "HELD_NOTE respond with exactly: HELD_DONE", held: true }]);
     await client.close();
     await stopFixture(first.child, false);
 
@@ -539,13 +550,24 @@ test("Stop holds the queue and its finish notice across a restart until the next
     expect(await readSavedQueue(second.paseoHome, agentId)).toMatchObject([{ held: true }]);
     await restarted.sendMessage(agentId, "NEXT_PROMPT respond with exactly: FOLLOW_UP_DONE");
 
-    // The only notice is for the turn that carried the held message.
+    // The new prompt runs alone first. The held message then runs once in its own turn, and the
+    // only finish notice is for that turn.
     await expect.poll(() => readPrompts(root), SETTLE).toHaveLength(1);
     await expect.poll(() => readSavedQueue(second.paseoHome, agentId), SETTLE).toEqual([]);
-    const prompts = await readAllPrompts(root);
-    const carried = prompts.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
-    expect(prompts[carried]).toContain("HELD_NOTE");
-    expect((await readPrompts(root))[0]).toContain("FOLLOW_UP_DONE");
+    const turns = (await readAllPrompts(root)).filter(
+      (prompt) => !prompt.includes("agent-notification"),
+    );
+    const next = turns.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
+    const heldTurns = turns.flatMap((prompt, index) =>
+      prompt.includes("HELD_NOTE") ? [index] : [],
+    );
+    expect(next).toBeGreaterThanOrEqual(0);
+    expect(turns[next]).not.toContain("HELD_NOTE");
+    expect(heldTurns).toHaveLength(1);
+    expect(heldTurns[0]).toBeGreaterThan(next);
+    const [notice] = await readPrompts(root);
+    expect(notice).toContain("HELD_DONE");
+    expect(notice).not.toContain("FOLLOW_UP_DONE");
   });
 }, 60000);
 
