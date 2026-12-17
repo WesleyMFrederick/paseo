@@ -1544,6 +1544,7 @@ async function assemblePaseoDaemon({
     );
   };
   const scheduleService = new ScheduleService({
+    threadQueue,
     paseoHome: config.paseoHome,
     logger,
     agentManager,
@@ -1600,6 +1601,7 @@ async function assemblePaseoDaemon({
   logger.info({ elapsed: elapsed() }, "Preparing voice and MCP runtime");
 
   const finishSubscriptions = createFinishSubscriptions({
+    threadQueue,
     store: createJsonFinishSubscriptionStore(config.paseoHome),
     serverId,
     logger,
@@ -1635,10 +1637,15 @@ async function assemblePaseoDaemon({
   ): void {
     agentManager.subscribe(
       (event) => {
-        if (event.type === "agent_state" && agentManager.hasInFlightRun(event.agent.id)) {
-          threadQueue.noteWorking(event.agent.id);
+        if (event.type === "agent_state") {
+          const { id } = event.agent;
+          threadQueue.noteAgentState(id, {
+            working: agentManager.hasInFlightRun(id),
+            awaitingPermission: agentManager.hasPendingPermissions(id),
+          });
         }
         if (event.type !== "agent_removed") return;
+        threadQueue.noteAgentState(event.agentId, { working: false, awaitingPermission: false });
         void agentMessages
           .clearRecipient(event.agentId)
           .catch((err) =>
@@ -1655,6 +1662,7 @@ async function assemblePaseoDaemon({
     threadQueue,
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
+    hasPendingForChild: (agentId) => finishSubscriptions.hasPendingForChild(agentId),
     isProtected: (agentId) =>
       finishSubscriptions.hasPendingForCaller(agentId) ||
       (wsServer?.agentMessages.hasPending(agentId) ?? false),

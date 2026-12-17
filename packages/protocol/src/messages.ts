@@ -4588,6 +4588,7 @@ export const AgentCreatedStatusPayloadSchema = z
   .object({
     status: z.literal("agent_created"),
     agent: AgentSnapshotPayloadSchema,
+    heldNotice: z.string().optional(),
   })
   .extend(AgentStatusWithRequestSchema.shape);
 
@@ -5842,6 +5843,7 @@ export const CreationSnapshotSchema = z.object({
   agentId: z.string().nullable(),
   workspace: WorkspaceDescriptorPayloadSchema.optional(),
   agent: AgentSnapshotPayloadSchema.optional(),
+  heldNotice: z.string().optional(),
   error: z.string().nullable(),
   setupSkippedReason: z.string().optional(),
   errorCode: z.string().optional(),
@@ -5935,6 +5937,7 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
     /** What happens to a queued agent message, and how the sender can change it. */
     guidance: z.string().optional(),
+    heldNotice: z.string().optional(),
     error: z.string().nullable(),
   }),
 });

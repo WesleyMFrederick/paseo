@@ -97,8 +97,8 @@
               // requestTurnStart answers the message poll synchronously, rereading small settings.json and order.json files on every ask.
               "server/agent/thread-queue/index.ts": [
                 "appendFileSync",
-                "mkdirSync",
                 "readFileSync",
+                "renameSync",
                 "writeFileSync"
               ],
               // TODO: literal executableExists is a synchronous public capability; move its callers and Windows existence predicates to async together.

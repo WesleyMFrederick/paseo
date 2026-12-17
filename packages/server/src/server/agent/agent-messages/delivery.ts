@@ -57,6 +57,7 @@ interface Receipt {
   activeTurnBehavior: AgentMessageBehavior;
   /** What happens to the message, and how the sender can change it. */
   guidance: string;
+  heldNotice?: string;
   dispatched: Promise<PromptDispatchDisposition>;
 }
 /** What a queued message is. Urgency and the hold change while it waits. */
@@ -153,6 +154,7 @@ interface JoinedPrompt {
 type ErrorContext = Pick<DispatchRequest, "recipientId" | "messageIds">;
 interface Dependencies {
   requestTurnStart?(recipientId: string, door: ThreadQueueDoor, waitingSince: number): boolean;
+  heldNotice?(recipientId: string): string | undefined;
   onDiscard?(recipientId: string, messageIds: string[]): void;
   /** Holds every admitted message until the provider takes it. */
   store: AgentMessageQueueStore;
@@ -396,6 +398,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   function report(error: unknown, recipientId: string, messageIds: readonly string[] = []): void {
     dependencies.onError(error, { recipientId, messageIds });
+  }
+
+  function mayStartTurn(recipientId: string, messages: Admitted[]): boolean {
+    if (!dependencies.requestTurnStart) return true;
+    const first = messages.find(isQueued);
+    if (!first) return true;
+    try {
+      return dependencies.requestTurnStart(recipientId, "message", Date.parse(first.enqueuedAt));
+    } catch (error) {
+      report(error, recipientId);
+      return true;
+    }
   }
 
   function changed(recipientId: string): void {
@@ -803,25 +817,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     await Promise.allSettled(ahead.map((message) => message.saved));
     if (stopped()) return;
     let allowed: boolean | undefined;
-    function mayStart(): boolean {
-      if (!dependencies.requestTurnStart) return true;
-      if (allowed !== undefined) return allowed;
-      let since = Infinity;
-      for (const message of ahead) {
-        if (isQueued(message)) since = Math.min(since, Date.parse(message.enqueuedAt));
-      }
-      try {
-        allowed = dependencies.requestTurnStart(
-          recipientId,
-          "message",
-          Number.isFinite(since) ? since : Date.now(),
-        );
-      } catch (error) {
-        report(error, recipientId);
-        allowed = true;
-      }
-      return allowed;
-    }
+    const mayStart = () => (allowed ??= mayStartTurn(recipientId, ahead));
     const urgent = ahead.filter(isUrgent);
     if (urgent.length) {
       // A command the provider runs beside the turn replaces nothing, so it takes nothing along.
@@ -1212,6 +1208,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       // Its place is taken now, so a Stop or a prompt sent during the write finds it.
       if (item.state === "queued") admit(item);
       await item.saved;
+      if (
+        dependencies.requestTurnStart &&
+        isQueued(item) &&
+        !isRunning(recipientId) &&
+        !mayStartTurn(recipientId, inboxes.get(recipientId)!.messages)
+      ) {
+        const notice = dependencies.heldNotice?.(recipientId);
+        if (notice) {
+          item.receipt.heldNotice = notice;
+          item.receipt.guidance += ` ${notice}`;
+        }
+      }
       announceEnqueued(recipientId, id, source);
       return item.receipt;
     },

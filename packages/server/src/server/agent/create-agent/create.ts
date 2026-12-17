@@ -138,6 +138,7 @@ export interface CreateAgentCommandResult {
   liveSnapshot: ManagedAgent;
   initialPromptStarted: boolean;
   initialPromptHeld: boolean;
+  heldNotice?: string;
   initialPromptError: unknown | null;
   createdWorktree?: CreatePaseoWorktreeWorkflowResult;
 }
@@ -204,6 +205,7 @@ export async function createAgentCommand(
   let liveSnapshot = snapshot;
   let initialPromptStarted = false;
   let initialPromptHeld = false;
+  let heldNotice: string | undefined;
   let initialPromptError: unknown | null = null;
   if (input.kind === "mcp") {
     input.onCreated?.({ agentId: snapshot.id, createdWorktree: resolved.createdWorktree ?? null });
@@ -238,6 +240,7 @@ export async function createAgentCommand(
             ),
         );
         initialPromptHeld = true;
+        heldNotice = receipt.heldNotice ?? dependencies.threadQueue?.heldNotice(snapshot.id);
       } else {
         const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot);
         notification?.accept();
@@ -256,6 +259,7 @@ export async function createAgentCommand(
     liveSnapshot,
     initialPromptStarted,
     initialPromptHeld,
+    heldNotice,
     initialPromptError,
     ...(resolved.createdWorktree ? { createdWorktree: resolved.createdWorktree } : {}),
   };
@@ -540,6 +544,12 @@ async function sendInitialPrompt(
       runOptions: resolved.runOptions,
       logger: resolved.promptLogger ?? dependencies.logger,
     });
+    if (dependencies.threadQueue && dependencies.agentManager.hasInFlightRun(snapshot.id)) {
+      dependencies.threadQueue.noteAgentState(snapshot.id, {
+        working: true,
+        awaitingPermission: dependencies.agentManager.hasPendingPermissions(snapshot.id),
+      });
+    }
     return { started: true, liveSnapshot };
   } catch (error) {
     if (resolved.promptFailure === "throw") {

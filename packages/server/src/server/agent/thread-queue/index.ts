@@ -1,4 +1,12 @@
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+/**
+ * Messages and plain agent-created first prompts ask before delivery. A yes reserves one
+ * slot until the agent starts or 120 seconds pass. A no leaves delivery with the message
+ * line, which polls again. Shadow records the decision without blocking; off never gates.
+ * Only entry into the working set counts as a start. Permission waits leave that set.
+ * The cleaner owns eligibility and reports successful closes separately from its picks.
+ * Without settings the daemon creates neither files nor the queue directory.
+ */
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import {
@@ -6,6 +14,7 @@ import {
   emptyMemory,
   pickIdleThreadToClose,
   rankOf,
+  SLOT_HOLD_MS,
   sortWaiting,
   type ThreadQueueDoor,
   type ThreadQueueOrder,
@@ -36,7 +45,10 @@ export interface ThreadQueue {
   requestTurnStart(agentId: string, door: ThreadQueueDoor, waitingSince: number): boolean;
   placeInLine(agentId: string): number | null;
   status(): Status | null;
-  noteWorking(agentId: string): void;
+  heldNotice(agentId: string): string | undefined;
+  noteAgentState(agentId: string, state: { working: boolean; awaitingPermission: boolean }): void;
+  noteIdleClosed(agentId: string): void;
+  noteClosedNotice(agentId: string): void;
   noteUnaskedStart(agentId: string, event: "direct" | "ungated", door: ThreadQueueDoor): void;
   noteDiscard(agentId: string, messageIds: string[]): void;
   pickIdleToClose(candidates: { agentId: string; idleSince: number }[]): string | null;
@@ -67,8 +79,22 @@ export function createThreadQueue({
 }): ThreadQueue {
   let memory = emptyMemory();
   memory.lastAdmitAt = now();
-  let lastValid: string | undefined;
-  let lastInvalid: string | undefined;
+  const working = new Map<string, { since: string; door: ThreadQueueDoor }>();
+  const paused = new Set<string>();
+  const notes = new Map<
+    string,
+    {
+      at: number;
+      event: "start" | "direct" | "ungated";
+      door: ThreadQueueDoor;
+      waitingSince?: number;
+    }
+  >();
+  let idleCandidates: { agentId: string; idleSince: number }[] = [];
+  let nextClose: string | null = null;
+  let previousPick: string | null = null;
+  let lastSettings: string | undefined;
+  let lastOrder: string | undefined;
   let settings: ThreadQueueSettings | undefined;
   let order: ThreadQueueOrder | null = null;
   let stale = false;
@@ -86,11 +112,15 @@ export function createThreadQueue({
     return new Date(now()).toISOString();
   }
 
-  function write(name: string, value: object, append: boolean) {
+  function write(name: "decisions.jsonl" | "state.json", value: object) {
     try {
-      mkdirSync(dir, { recursive: true });
-      const save = append ? appendFileSync : writeFileSync;
-      save(join(dir, name), `${JSON.stringify(value)}\n`);
+      const file = join(dir, name);
+      const line = `${JSON.stringify(value)}\n`;
+      if (name === "decisions.jsonl") appendFileSync(file, line);
+      else {
+        writeFileSync(`${file}.tmp`, line);
+        renameSync(`${file}.tmp`, file);
+      }
     } catch (error) {
       // Diagnostics must never block a prompt.
       onError?.(error);
@@ -98,52 +128,122 @@ export function createThreadQueue({
   }
 
   function row(event: string, agentId?: string, extra?: object) {
-    write(
-      "decisions.jsonl",
-      {
-        ts: timestamp(),
-        event,
+    write("decisions.jsonl", {
+      ts: timestamp(),
+      event,
+      mode: settings?.mode ?? "off",
+      cap: settings?.workingCap,
+      agentId,
+      rank: agentId ? rankOf(order, agentId) : null,
+      ...extra,
+    });
+  }
+
+  function publish() {
+    if (!settings) return;
+    const writtenAt = timestamp();
+    const active = new Map(working);
+    for (const { agentId, awaitingPermission } of workingAgents()) {
+      if (!awaitingPermission && !active.has(agentId))
+        active.set(agentId, { since: writtenAt, door: "unknown" });
+    }
+    write("state.json", {
+      version: 1,
+      writtenAt,
+      mode: settings.mode,
+      workingCap: settings.workingCap,
+      working: Array.from(active, ([agentId, state]) => ({ agentId, ...state })),
+      held: memory.admitted.map(({ agentId, at }) => ({
         agentId,
-        rank: agentId ? rankOf(order, agentId) : null,
-        ...extra,
-      },
-      true,
-    );
+        since: new Date(at).toISOString(),
+      })),
+      waiting: sortWaiting(memory.waiting, order).map(({ agentId, waitingSince }, index) => ({
+        agentId,
+        since: new Date(waitingSince).toISOString(),
+        rank: rankOf(order, agentId),
+        place: index + 1,
+      })),
+      idle: { cap: settings.idleCap, closable: idleCandidates.length, nextClose },
+      orderStale: stale,
+    });
+  }
+
+  function expireStarts(time: number) {
+    let expired = false;
+    for (const [id, note] of notes) {
+      if (time - note.at < SLOT_HOLD_MS) continue;
+      notes.delete(id);
+      if (note.event === "start") {
+        memory.waiting = memory.waiting.filter((entry) => entry.agentId !== id);
+        expired = true;
+      }
+    }
+    if (memory.admitted.some((entry) => time - entry.at >= SLOT_HOLD_MS)) {
+      memory.admitted = memory.admitted.filter((entry) => time - entry.at < SLOT_HOLD_MS);
+      expired = true;
+    }
+    return expired;
+  }
+
+  function refreshOrder(time: number) {
+    const orderText = read("order.json");
+    const orderChanged = orderText !== lastOrder;
+    if (orderChanged) {
+      lastOrder = orderText;
+      order =
+        orderText === undefined ? null : (orderSchema.safeParse(parse(orderText)).data ?? null);
+    }
+    const isStale = order !== null && time - Date.parse(order.writtenAt) > ORDER_STALE_MS;
+    if (isStale !== stale) row(isStale ? "order-stale" : "order-fresh");
+    const changed = orderChanged || isStale !== stale;
+    stale = isStale;
+    return changed;
   }
 
   function activeSettings(): ThreadQueueSettings | null {
     const raw = read("settings.json");
-    if (raw === undefined) return null;
-    if (raw !== lastValid) {
-      if (raw === lastInvalid) return null;
-      const result = settingsSchema.safeParse(parse(raw));
-      if (!result.success) {
-        lastInvalid = raw;
-        row("config-error");
-        return null;
+    const changed = raw !== lastSettings;
+    if (changed) {
+      const previous = lastSettings;
+      lastSettings = raw;
+      settings = raw === undefined ? undefined : settingsSchema.safeParse(parse(raw)).data;
+      if (!settings || settings.mode === "off") {
+        memory = { ...emptyMemory(), lastAdmitAt: now() };
+        notes.clear();
+        order = null;
+        lastOrder = undefined;
+        stale = false;
+        previousPick = nextClose = null;
       }
-      settings = result.data;
-      if (lastValid !== undefined) row("settings-change");
-      lastValid = raw;
-      write("state.json", { ...settings, updatedAt: timestamp() }, false);
+      if (raw !== undefined && !settings) row("config-error");
+      if (settings && previous !== undefined) row("settings-change");
     }
-    if (!settings || settings.mode === "off") return null;
-    const orderText = read("order.json");
-    order = orderText === undefined ? null : (orderSchema.safeParse(parse(orderText)).data ?? null);
-    if (order) {
-      const isStale = now() - Date.parse(order.writtenAt) > ORDER_STALE_MS;
-      if (isStale !== stale) row(isStale ? "order-stale" : "order-fresh");
-      stale = isStale;
+    if (!settings) return null;
+    if (settings.mode === "off") {
+      if (changed) publish();
+      return null;
     }
+    const time = now();
+    const orderChanged = refreshOrder(time);
+    if (expireStarts(time) || changed || orderChanged) publish();
     return settings;
+  }
+
+  function startFor(agentId: string) {
+    const note = notes.get(agentId);
+    if (note) return note;
+    const door: ThreadQueueDoor = paused.has(agentId) ? "permission-resume" : "unknown";
+    return { event: "ungated", door, waitingSince: undefined };
   }
 
   return {
     requestTurnStart(agentId, door, waitingSince) {
       const current = activeSettings();
-      if (!current) {
-        memory = { ...emptyMemory(), lastAdmitAt: now() };
-        return true;
+      if (!current) return true;
+      const waiter = memory.waiting.find((entry) => entry.agentId === agentId);
+      if (waiter) {
+        door = waiter.door;
+        waitingSince = waiter.waitingSince;
       }
       const decision = decideTurnStart({
         agentId,
@@ -156,12 +256,28 @@ export function createThreadQueue({
         memory,
       });
       const { reason } = decision;
-      if (reason === "wait" && !memory.waiting.some((entry) => entry.agentId === agentId)) {
+      const newWait = !waiter && reason === "wait";
+      if (newWait) {
         row(current.mode === "shadow" ? "would-wait" : "wait", agentId, { door });
       } else if (reason === "admit" || reason === "stall-admit") {
-        row("admit", agentId, { door, reason });
+        row(reason, agentId, { door });
       }
+      if (reason === "exempt") {
+        notes.set(agentId, { event: "ungated", door: "exempt", at: now() });
+      } else if (decision.allowed && reason !== "already-admitted") {
+        notes.set(agentId, { event: "start", door, waitingSince, at: now() });
+      } else if (!decision.allowed && notes.get(agentId)?.event === "start") {
+        notes.delete(agentId);
+      }
+      const previous = memory;
       memory = decision.memory;
+      if (
+        newWait ||
+        reason === "admit" ||
+        reason === "stall-admit" ||
+        previous.waiting.length !== memory.waiting.length
+      )
+        publish();
       return decision.allowed;
     },
     placeInLine(agentId) {
@@ -179,24 +295,79 @@ export function createThreadQueue({
         cap: current.workingCap,
       };
     },
-    noteWorking(agentId) {
-      const index = memory.admitted.findIndex((entry) => entry.agentId === agentId);
-      if (index >= 0) memory.admitted.splice(index, 1);
+    heldNotice(agentId) {
+      const place = this.placeInLine(agentId);
+      if (place === null) return undefined;
+      const status = this.status();
+      return status ? describeHeldTurn({ ...status, place }) : undefined;
+    },
+    noteAgentState(agentId, state) {
+      const busy = state.working && !state.awaitingPermission;
+      if (!busy) {
+        if (state.awaitingPermission) paused.add(agentId);
+        else paused.delete(agentId);
+        if (working.delete(agentId)) {
+          activeSettings();
+          publish();
+        }
+        return;
+      }
+      if (working.has(agentId)) return;
+      const current = activeSettings();
+      const { event, door, waitingSince } = startFor(agentId);
+      paused.delete(agentId);
+      working.set(agentId, { since: timestamp(), door });
+      if (current) {
+        notes.delete(agentId);
+        memory.admitted = memory.admitted.filter((entry) => entry.agentId !== agentId);
+        memory.waiting = memory.waiting.filter((entry) => entry.agentId !== agentId);
+        row(event, agentId, {
+          door,
+          working: workingAgents().filter(
+            (entry) => entry.agentId !== agentId && !entry.awaitingPermission,
+          ).length,
+          waitedMs: waitingSince === undefined ? undefined : Math.max(0, now() - waitingSince),
+        });
+      }
+      publish();
     },
     noteUnaskedStart(agentId, event, door) {
-      if (activeSettings()) row(event, agentId, { door });
+      if (!activeSettings()) return;
+      const waitingSince =
+        event === "direct"
+          ? memory.waiting.find((entry) => entry.agentId === agentId)?.waitingSince
+          : undefined;
+      notes.set(agentId, { event, door, at: now(), waitingSince });
     },
     noteDiscard(agentId, messageIds) {
       if (activeSettings()) row("discard", agentId, { messageIds });
     },
     pickIdleToClose(candidates) {
       const current = activeSettings();
-      if (!current) return null;
-      const pick = pickIdleThreadToClose({ idleCap: current.idleCap, order, candidates });
-      if (pick === null) return null;
-      const close = current.mode === "both";
-      row(close ? "idle-close" : "would-close", pick);
-      return close ? pick : null;
+      idleCandidates = candidates;
+      nextClose = current
+        ? pickIdleThreadToClose({ idleCap: current.idleCap, order, candidates })
+        : null;
+      const wouldClose = current?.mode === "both" ? null : nextClose;
+      if (wouldClose && wouldClose !== previousPick) row("would-close", wouldClose);
+      previousPick = wouldClose;
+      publish();
+      return current?.mode === "both" ? nextClose : null;
+    },
+    noteIdleClosed(agentId) {
+      const current = activeSettings();
+      if (!current) return;
+      row("idle-close", agentId);
+      idleCandidates = idleCandidates.filter((candidate) => candidate.agentId !== agentId);
+      nextClose = pickIdleThreadToClose({
+        idleCap: current.idleCap,
+        order,
+        candidates: idleCandidates,
+      });
+      publish();
+    },
+    noteClosedNotice(agentId) {
+      if (activeSettings()) row("closed-notice", agentId);
     },
   };
 }

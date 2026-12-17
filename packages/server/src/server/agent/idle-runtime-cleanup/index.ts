@@ -16,10 +16,12 @@ export interface RuntimeCleanupCandidate {
 interface Options {
   threadQueue?: {
     pickIdleToClose(candidates: { agentId: string; idleSince: number }[]): string | null;
+    noteIdleClosed(agentId: string): void;
   };
   enabled: boolean;
   runtimes(): readonly RuntimeCleanupCandidate[];
   isProtected?(agentId: string): boolean;
+  hasPendingForChild?(agentId: string): boolean;
   logger: Pick<Logger, "debug" | "info" | "warn">;
   now?: () => number;
   schedule?: (tick: () => void, intervalMs: number) => () => void;
@@ -86,7 +88,7 @@ export function createIdleRuntimeCleanup(options: Options) {
       revalidate: () => boolean;
     }[] = [];
     async function close(runtime: RuntimeCleanupCandidate, revalidate: () => boolean) {
-      if (!runtime.sessionId) return;
+      if (!runtime.sessionId) return false;
       if (await runtime.closeIfEligible(revalidate)) {
         const entry = {
           agentId: runtime.agentId,
@@ -95,9 +97,11 @@ export function createIdleRuntimeCleanup(options: Options) {
         };
         result.collected.push(entry);
         options.logger.info(entry, "Collected idle agent runtime");
+        return true;
       } else if (isCurrent()) {
         protectedAt.set(runtime.identity, { at: timestamp, protected: true });
       }
+      return false;
     }
     for (const runtime of runtimes) {
       if (!isCurrent()) break;
@@ -149,14 +153,24 @@ export function createIdleRuntimeCleanup(options: Options) {
 
     async function enforceIdleCap(queue: NonNullable<Options["threadQueue"]>) {
       const collected = new Set(result.collected.map(({ agentId }) => agentId));
-      const remaining = closable.filter(({ runtime }) => !collected.has(runtime.agentId));
+      const remaining = closable.filter(
+        ({ runtime }) =>
+          !collected.has(runtime.agentId) && !options.hasPendingForChild?.(runtime.agentId),
+      );
       let pick: string | null = null;
       try {
         pick = queue.pickIdleToClose(
           remaining.map(({ runtime, idleSince }) => ({ agentId: runtime.agentId, idleSince })),
         );
         const entry = remaining.find(({ runtime }) => runtime.agentId === pick);
-        if (entry) await close(entry.runtime, entry.revalidate);
+        if (
+          entry &&
+          (await close(
+            entry.runtime,
+            () => entry.revalidate() && !options.hasPendingForChild?.(entry.runtime.agentId),
+          ))
+        )
+          queue.noteIdleClosed(entry.runtime.agentId);
       } catch (error) {
         if (isCurrent()) {
           if (pick !== null) result.failures.push({ agentId: pick, error });

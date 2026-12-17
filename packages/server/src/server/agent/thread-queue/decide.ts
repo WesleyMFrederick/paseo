@@ -39,7 +39,7 @@ export interface WorkingAgent {
 export interface ThreadQueueMemory {
   /** Agents let in whose turn does not show as working yet. */
   admitted: { agentId: string; at: number }[];
-  waiting: { agentId: string; waitingSince: number; lastAskedAt: number }[];
+  waiting: { agentId: string; door: ThreadQueueDoor; waitingSince: number; lastAskedAt: number }[];
   lastAdmitAt: number | null;
 }
 
@@ -105,7 +105,7 @@ export function decideTurnStart(input: {
   const shadow = settings.mode === "shadow";
   const workingIds = new Set(working.map((entry) => entry.agentId));
   const admitted = input.memory.admitted.filter(
-    (entry) => now - entry.at <= SLOT_HOLD_MS && !workingIds.has(entry.agentId),
+    (entry) => now - entry.at < SLOT_HOLD_MS && !workingIds.has(entry.agentId),
   );
   // Silence counts against the asker's own last ask, so a clock jump forgets nobody.
   const reference =
@@ -134,7 +134,7 @@ export function decideTurnStart(input: {
 
   const waiting = [
     ...othersWaiting,
-    { agentId, waitingSince: input.waitingSince, lastAskedAt: now },
+    { agentId, door: input.door, waitingSince: input.waitingSince, lastAskedAt: now },
   ];
   const busy = working.filter((entry) => !entry.awaitingPermission).length;
   const free = settings.workingCap - busy - admitted.length;
