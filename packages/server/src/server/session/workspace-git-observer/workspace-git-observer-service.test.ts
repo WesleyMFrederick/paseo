@@ -50,7 +50,11 @@ function flushMicrotasks(): Promise<void> {
 }
 
 function buildHarness(
-  opts: { emitCwdRejects?: boolean; snapshot?: WorkspaceGitRuntimeSnapshot } = {},
+  opts: {
+    emitCwdRejects?: boolean;
+    snapshot?: WorkspaceGitRuntimeSnapshot;
+    onUnsubscribe?: (cwd: string) => void;
+  } = {},
 ) {
   const listeners = new Map<string, WorkspaceGitListener>();
   const registerCalls: string[] = [];
@@ -61,7 +65,7 @@ function buildHarness(
   const warnCalls: unknown[][] = [];
 
   const workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace" | "peekSnapshot"> = {
-    peekSnapshot: () => opts.snapshot ?? null,
+    peekSnapshot: (cwd) => (opts.snapshot?.cwd === cwd ? opts.snapshot : null),
     registerWorkspace({ cwd }, listener) {
       registerCalls.push(cwd);
       listeners.set(cwd, listener);
@@ -69,6 +73,7 @@ function buildHarness(
         unsubscribe() {
           unsubscribeCalls.push(cwd);
           listeners.delete(cwd);
+          opts.onUnsubscribe?.(cwd);
         },
       };
     },
@@ -281,6 +286,96 @@ describe("workspace watch selection", () => {
     expect(h.statusCalls).toEqual([{ cwd: WS1, branch: "latest" }]);
     expect(h.branchChanges).toEqual([["a", null, "latest"]]);
     expect(h.emitCwdCalls).toEqual([WS1]);
+  });
+});
+
+describe("shared checkout catch-up", () => {
+  const a = makeDescriptor({ id: "a", workspaceDirectory: WS1 });
+  const b = makeDescriptor({ id: "b", workspaceDirectory: WS1 });
+  const moved = { ...a, workspaceDirectory: WS2 };
+  const onlyB = (id: string) => id === b.id;
+
+  function watchOnlyA() {
+    // Another client keeps the cache warm while this observer has no listener.
+    const cache = {
+      snapshot: makeSnapshot(WS1, "main"),
+      onUnsubscribe(cwd: string) {
+        if (cwd === WS1) cache.snapshot = makeSnapshot(WS1, "latest");
+      },
+    };
+    const h = buildHarness(cache);
+    h.service.reconcileObservers([a, b], (id) => id === a.id);
+    expect(h.registerCalls).toEqual([WS1]);
+    return h;
+  }
+
+  function expectOneCatchUp(h: ReturnType<typeof buildHarness>, mode: "off" | "in-use") {
+    expect(h.unsubscribeCalls).toEqual([WS1]);
+    expect(h.statusCalls).toEqual([{ cwd: WS1, branch: "latest" }]);
+    h.service.refreshObservers(mode, onlyB);
+    expect(h.statusCalls).toEqual([{ cwd: WS1, branch: "latest" }]);
+    expect(h.branchChanges).toEqual([["b", null, "latest"]]);
+    expect(h.emitCwdCalls).toEqual([WS1]);
+  }
+
+  test.each(["single sync", "full reconcile", "in-use tick", "off tick"] as const)(
+    "Given only A is active, when A is archived and B returns via %s, then B catches up once",
+    (trigger) => {
+      const h = watchOnlyA();
+      h.service.removeForWorkspaceId(a.id);
+      expect(h.service.getMetrics().subscriptionCount).toBe(0);
+      if (trigger === "single sync") h.service.syncObservers([b], onlyB);
+      else if (trigger === "full reconcile") h.service.reconcileObservers([b], onlyB);
+      else if (trigger === "in-use tick") h.service.refreshObservers("in-use", onlyB);
+      else h.service.refreshObservers("off", () => false);
+      expectOneCatchUp(h, trigger === "off tick" ? "off" : "in-use");
+    },
+  );
+
+  test.each([
+    ["moves away", moved],
+    ["becomes a plain directory", { ...a, workspaceKind: "directory" }],
+  ] as const)(
+    "Given only A is active, when A %s and B syncs next, then B catches up once",
+    (_, changed) => {
+      const h = watchOnlyA();
+      h.service.syncObservers([changed], () => true);
+      expect(h.unsubscribeCalls).toEqual([WS1]);
+      h.service.syncObservers([b], onlyB);
+      expectOneCatchUp(h, "in-use");
+    },
+  );
+
+  test("Given only A is active, when A moves and B gains the watch in one sync, then the new subscription replays once", () => {
+    const h = watchOnlyA();
+    h.service.syncObservers([moved, b], () => true);
+    // Sync detaches A before attaching B, so the previously demanded checkout registers again.
+    expect(h.registerCalls).toEqual([WS1, WS2, WS1]);
+    expectOneCatchUp(h, "in-use");
+  });
+
+  test("Given a warm checkout, when starting cold with filtering off, then nothing replays", () => {
+    const h = buildHarness({ snapshot: makeSnapshot(WS1, "latest") });
+    h.service.reconcileObservers([a]);
+    expect(h.registerCalls).toEqual([WS1]);
+    expect(h.statusCalls).toEqual([]);
+  });
+
+  test("Given a plain directory, when a sync first adds Git demand, then nothing replays", () => {
+    const h = buildHarness({ snapshot: makeSnapshot(WS1, "latest") });
+    h.service.reconcileObservers([{ ...a, workspaceKind: "directory" }]);
+    h.service.syncObservers([a], () => true);
+    expect(h.registerCalls).toEqual([WS1]);
+    expect(h.statusCalls).toEqual([]);
+  });
+
+  test("Given both siblings leave demand, when B returns, then nothing replays", () => {
+    const h = watchOnlyA();
+    h.service.removeForWorkspaceId(a.id);
+    h.service.removeForWorkspaceId(b.id);
+    h.service.reconcileObservers([b], onlyB);
+    expect(h.registerCalls).toEqual([WS1, WS1]);
+    expect(h.statusCalls).toEqual([]);
   });
 });
 

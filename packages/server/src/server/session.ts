@@ -8051,8 +8051,7 @@ export class Session {
     );
     this.workspaceGitWatchPlan = {
       mode,
-      targetCount: counts.targetCount,
-      inUseTargetCount: available ? counts.inUseTargetCount : null,
+      ...counts,
       ...(autoArchive ? { reason: "autoArchiveAfterMerge" } : {}),
     };
   }

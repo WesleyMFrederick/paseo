@@ -106,7 +106,6 @@ export function createWorkspaceGitObserverService(deps: {
   // Keep demand separate from active watches so a timer can restore filtered workspaces.
   let demand = new Map<string, WatchCandidate>();
   let filtered = false;
-  const filteredTargets = new Set<string>();
   const watchTargets: WatchTargets = new Map();
   const workspaceStates = new Map<string, WorkspaceGitWatchState>();
   const subscriptions = new Map<string, () => void>();
@@ -160,11 +159,8 @@ export function createWorkspaceGitObserverService(deps: {
     }
   }
 
-  function attach(cwd: string, ids: Set<string>): void {
-    if (!ids.size) {
-      if (!watchTargets.has(cwd)) filteredTargets.add(cwd);
-      return;
-    }
+  function attach(cwd: string, ids: Set<string>, priorDemand: WatchTargets | null): void {
+    if (!ids.size) return;
     const target = watchTargets.get(cwd) ?? new Set<string>();
     watchTargets.set(cwd, target);
     for (const id of ids) {
@@ -187,20 +183,14 @@ export function createWorkspaceGitObserverService(deps: {
       for (const id of ids) detach(id);
       throw error;
     }
-    if (filteredTargets.delete(cwd)) {
+    // With filtering off, demand already has subscriptions except on retry after registerWorkspace threw, when replay is correct.
+    if (priorDemand?.has(cwd)) {
       const snapshot = workspaceGitService.peekSnapshot(cwd);
       if (snapshot) listener(snapshot);
     }
   }
 
-  function pruneFilteredTargets(targets: WatchTargets): void {
-    for (const cwd of filteredTargets) {
-      if (!targets.has(cwd)) filteredTargets.delete(cwd);
-    }
-  }
-
-  function apply(targets: WatchTargets): void {
-    pruneFilteredTargets(targets);
+  function apply(targets: WatchTargets, priorDemand: WatchTargets): void {
     for (const [id, state] of workspaceStates) {
       if (targets.get(state.cwd)?.has(id)) continue;
       if (targets.get(state.cwd)?.size) {
@@ -211,15 +201,16 @@ export function createWorkspaceGitObserverService(deps: {
         detach(id);
       }
     }
-    for (const [cwd, ids] of targets) attach(cwd, ids);
+    for (const [cwd, ids] of targets) attach(cwd, ids, priorDemand);
   }
 
   return {
     reconcileObservers(workspaces, inUse) {
+      const priorDemand = selectWorkspaceGitTargets(demand).targets;
       const { byId, targets } = selectWorkspaceGitTargets(workspaces);
       demand = byId;
       if (inUse) retainInUse(targets, inUse);
-      apply(targets);
+      apply(targets, priorDemand);
       filtered = Boolean(inUse);
     },
     syncObservers(workspaces, inUse) {
@@ -228,36 +219,32 @@ export function createWorkspaceGitObserverService(deps: {
         retainInUse(targets, inUse);
         filtered = true;
       }
-      let demandMoved = false;
-      for (const [id, workspace] of byId) {
-        const old = demand.get(id);
-        if (
-          old &&
-          (old.workspaceDirectory !== workspace.workspaceDirectory ||
-            old.workspaceKind !== workspace.workspaceKind)
-        ) {
-          demandMoved = true;
-        }
-        demand.set(id, workspace);
+      for (const id of byId.keys()) {
         const previous = workspaceStates.get(id);
         if (previous && !targets.get(previous.cwd)?.has(id)) detach(id);
       }
-      if (demandMoved && filteredTargets.size)
-        pruneFilteredTargets(selectWorkspaceGitTargets(demand).targets);
-      for (const [cwd, ids] of targets) attach(cwd, ids);
+      let priorDemand: WatchTargets | null = null;
+      for (const [cwd, ids] of targets) {
+        if (ids.size && !subscriptions.has(cwd)) {
+          priorDemand = selectWorkspaceGitTargets(demand).targets;
+          break;
+        }
+      }
+      for (const [id, workspace] of byId) demand.set(id, workspace);
+      for (const [cwd, ids] of targets) attach(cwd, ids, priorDemand);
       for (const [id, workspace] of byId) rememberDescriptorState(id, workspace);
     },
     refreshObservers(mode, inUse) {
       const { targets } = selectWorkspaceGitTargets(demand);
       const targetCount = targets.size;
       if (mode === "off" && filtered) {
-        apply(targets);
+        apply(targets, targets);
         filtered = false;
       }
       if (!inUse) return { targetCount, inUseTargetCount: null };
       const inUseTargetCount = retainInUse(targets, inUse);
       if (mode === "in-use") {
-        apply(targets);
+        apply(targets, targets);
         filtered = true;
       }
       return { targetCount, inUseTargetCount };
@@ -285,7 +272,6 @@ export function createWorkspaceGitObserverService(deps: {
 
     removeForWorkspaceId(workspaceId) {
       demand.delete(workspaceId);
-      if (filteredTargets.size) pruneFilteredTargets(selectWorkspaceGitTargets(demand).targets);
       detach(workspaceId);
     },
 
@@ -295,7 +281,6 @@ export function createWorkspaceGitObserverService(deps: {
       }
       subscriptions.clear();
       demand.clear();
-      filteredTargets.clear();
       watchTargets.clear();
       workspaceStates.clear();
     },

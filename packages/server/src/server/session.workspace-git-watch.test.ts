@@ -566,6 +566,20 @@ describe("workspace git watch in-use filter", () => {
     expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBeNull();
   });
 
+  test("Given auto archive and in-use mode, when the prompt lookup fails, then the plan still counts all demand as kept", async () => {
+    autoArchive = true;
+    setMode("in-use");
+    seed("idle");
+    readPrompts.mockRejectedValueOnce(new Error("Prompt index unavailable"));
+    await subscribe();
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toMatchObject({
+      mode: "in-use",
+      targetCount: 1,
+      inUseTargetCount: 1,
+      reason: "autoArchiveAfterMerge",
+    });
+  });
+
   test("Given auto archive, when an idle checkout has no pull request, then all demand stays watched", async () => {
     autoArchive = true;
     setMode("in-use");
