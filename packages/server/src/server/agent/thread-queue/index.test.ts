@@ -284,6 +284,30 @@ describe("idle cap", () => {
       expect(rowsOf("idle-close")).toEqual([]);
     },
   );
+
+  test("Given an idle cap of 0, When the settings are read and the pick is asked in turn, Then they are accepted and every closable idle thread is returned one by one", () => {
+    // Given
+    writeSettings("both", 4, 0);
+    writeOrder({ top: 1, bottom: 3 });
+    let open = [
+      { agentId: "top", idleSince: START - 1_000 },
+      { agentId: "bottom", idleSince: START - 2_000 },
+      { agentId: "unranked", idleSince: START - 500 },
+    ];
+
+    // When
+    const picks: Array<string | null> = [];
+    for (let turn = 0; turn < 4; turn++) {
+      const pick = queue.pickIdleToClose(open);
+      picks.push(pick);
+      open = open.filter((candidate) => candidate.agentId !== pick);
+    }
+
+    // Then
+    expect(rowsOf("config-error")).toEqual([]);
+    expect(picks).toEqual(["unranked", "bottom", "top", null]);
+    expect(rowsOf("idle-close").map((row) => row.agentId)).toEqual(["unranked", "bottom", "top"]);
+  });
 });
 
 describe("held-turn sentence", () => {

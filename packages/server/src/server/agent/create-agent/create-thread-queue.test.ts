@@ -12,7 +12,8 @@ import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
 import type { FinishSubscriptions } from "../finish-subscriptions/index.js";
 import type { ThreadQueueMode, WorkingAgent } from "../thread-queue/decide.js";
-import { createThreadQueue } from "../thread-queue/index.js";
+import { createThreadQueue, describeHeldTurn } from "../thread-queue/index.js";
+import { createPaseoToolCatalog } from "../tools/paseo-tools.js";
 import { createAgentCommand } from "./create.js";
 
 // The first prompt of an agent made by an agent waits on the message line when the working cap
@@ -363,6 +364,39 @@ test("Given mode off, When an agent creates a child while others work past the c
     expect(s.startedFor(result.snapshot.id)).toBe(true);
     expect(s.line.enqueue).not.toHaveBeenCalled();
     expect(decisionRows(s.queueDir)).toEqual([]);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("Given the working cap is full, When an agent calls create_agent with a first prompt, Then the creator's tool result holds the held sentence with place 1", async () => {
+  // Given
+  const s = await setup({ mode: "working", workingCap: 1, working: [BUSY_ELSEWHERE] });
+  try {
+    const catalog = createPaseoToolCatalog({
+      agentManager: s.agentManager,
+      agentStorage: s.dependencies.agentStorage,
+      providerSnapshotManager: s.dependencies.providerSnapshotManager,
+      logger,
+      callerAgentId: s.parent.id,
+      threadQueue: s.dependencies.threadQueue,
+      agentMessages: () => s.line.agentMessages as unknown as AgentMessageDelivery,
+      finishSubscriptions: () => s.finish.finishSubscriptions,
+    });
+
+    // When
+    const result = await catalog.executeTool("create_agent", {
+      relationship: { kind: "subagent" },
+      workspace: { kind: "current" },
+      title: "child",
+      provider: "codex/gpt-5.4",
+      initialPrompt: "Write the release notes for 1.4.",
+      notifyOnFinish: false,
+    });
+
+    // Then
+    expect(s.line.enqueued).toHaveLength(1);
+    expect(JSON.stringify(result)).toContain(describeHeldTurn({ working: 1, cap: 1, place: 1 }));
   } finally {
     await s.cleanup();
   }

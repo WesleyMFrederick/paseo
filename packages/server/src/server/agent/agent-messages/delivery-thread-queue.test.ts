@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
@@ -9,6 +9,8 @@ import {
   parseAgentMessages,
   type AgentMessageQueueStore,
 } from "./index.js";
+import type { WorkingAgent } from "../thread-queue/decide.js";
+import { createThreadQueue, describeHeldTurn } from "../thread-queue/index.js";
 
 /** The door a turn start comes through, as agent/thread-queue/decide.ts names it. */
 type Door =
@@ -448,4 +450,89 @@ test("Given messages held by the rule, When the daemon restarts, Then they are s
   expect(second.sent.flatMap((ids) => ids)).toEqual(["a", "b"]);
   expect(await second.store.listByRecipient("parent")).toEqual([]);
   await second.delivery.close();
+});
+
+// The early ask (plan: "How the place is known before the result goes back"): `enqueue` asks the
+// real rule once after the message is saved, so the receipt names the place before the sender has
+// its answer, and the later delivery takes no second slot.
+test("Given an idle recipient and a working cap full with another thread, When an agent sends to it, Then the receipt names place 1 before the clock moves, and once a slot frees it is delivered once with one wait and one admit row", async () => {
+  // Given
+  const dir = await mkdtemp(join(tmpdir(), "delivery-thread-queue-real-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(
+    join(dir, "settings.json"),
+    JSON.stringify({ version: 1, mode: "working", workingCap: 1, idleCap: 10 }),
+  );
+  let working: WorkingAgent[] = [{ agentId: "busy-elsewhere", awaitingPermission: false }];
+  const threadQueue = createThreadQueue({
+    dir,
+    now: () => Date.now(),
+    workingAgents: () => working,
+  });
+  const clock = createClock();
+  const sent: Array<readonly string[]> = [];
+  const settleListeners = new Set<(recipientId: string) => void>();
+  let running = false;
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    canSteer: () => true,
+    subscribe: (listener) => {
+      settleListeners.add(listener);
+      return () => settleListeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      if (!request.admit()) throw new Error("The prompt was not admitted");
+      sent.push(request.messageIds);
+      running = true;
+      return "turn_started";
+    },
+    // Wired as websocket-server.ts wires the daemon's rule.
+    requestTurnStart: (recipientId, door, waitingSince) =>
+      threadQueue.requestTurnStart(recipientId, door, waitingSince),
+    onDiscard: (recipientId, messageIds) => threadQueue.noteDiscard(recipientId, messageIds),
+    // New input: the held sentence for a recipient waiting in line, built as paseo-tools builds it.
+    heldTurnGuidance: (recipientId: string) => {
+      const place = threadQueue.placeInLine(recipientId);
+      const status = threadQueue.status();
+      return place !== null && status ? describeHeldTurn({ ...status, place }) : undefined;
+    },
+  });
+  onTestFinished(() => delivery.close());
+  const rowsFor = async (event: string) => {
+    const text = await readFile(join(dir, "decisions.jsonl"), "utf8").catch(() => "");
+    return text
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((row) => row.event === event && row.agentId === "recipient");
+  };
+
+  // When
+  const receipt = await delivery.enqueue({
+    recipientId: "recipient",
+    source: { kind: "agent-message", agentId: "sender" },
+    messageId: "report",
+    text: "report",
+    activeTurnBehavior: "queue",
+  });
+
+  // Then: before the clock advances
+  expect(receipt.guidance).toContain(describeHeldTurn({ working: 1, cap: 1, place: 1 }));
+  expect(await rowsFor("wait")).toHaveLength(1);
+  expect(sent).toEqual([]);
+
+  // When: a slot frees
+  working = [];
+  clock.advance(2000);
+  await settle();
+  clock.advance(2000);
+  await settle();
+
+  // Then
+  expect(sent).toEqual([["report"]]);
+  expect(await rowsFor("wait")).toHaveLength(1);
+  expect(await rowsFor("admit")).toHaveLength(1);
+  expect(threadQueue.placeInLine("recipient")).toBeNull();
 });
