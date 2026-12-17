@@ -1,8 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { WorkspaceDescriptorPayload } from "../../messages.js";
-import { workspaceGitWatchDirectory } from "./workspace-git-observer-service.js";
 
 /**
  * Hours a human prompt keeps a workspace "in use". The server keeps the last human prompt time per
@@ -13,7 +11,7 @@ export const WORKSPACE_GIT_WATCH_DEFAULT_RECENT_HOURS = 24;
 
 const settingsSchema = z.object({
   mode: z.enum(["off", "in-use"]),
-  recentHours: z.number().positive().optional(),
+  recentHours: z.number().finite().positive().max(8760).optional(),
 });
 
 export interface WorkspaceGitWatchSettings {
@@ -27,9 +25,7 @@ const OFF: WorkspaceGitWatchSettings = {
 };
 
 /**
- * Reads `<dir>/settings.json` on every call and re-parses only when the text changes, the same way the
- * agent thread queue reads its mode (agent/thread-queue/index.ts), so the filter turns on and off
- * without a restart. A missing or invalid file means off.
+ * The server timer reads settings once per tick. Only changed text is parsed or reported.
  */
 export function createWorkspaceGitWatchSettingsReader({
   dir,
@@ -72,36 +68,19 @@ export function createWorkspaceGitWatchSettingsReader({
   };
 }
 
-type WatchCandidate = Pick<
-  WorkspaceDescriptorPayload,
-  "id" | "workspaceDirectory" | "workspaceKind"
->;
+export class WorkspaceGitWatchCache {
+  settings = OFF;
+  promptTimes: ReadonlyMap<string, string> = new Map();
 
-export interface WorkspaceGitWatchPlan<T extends WatchCandidate> {
-  inUse: T[];
-  /** Distinct git directories the full list would watch. */
-  targetCount: number;
-  /** Distinct git directories left after the in-use rule. */
-  inUseTargetCount: number;
-}
+  constructor(
+    private readonly readSettings: () => Promise<WorkspaceGitWatchSettings>,
+    private readonly readPromptTimes: () => Promise<ReadonlyMap<string, string>>,
+  ) {}
 
-export function planWorkspaceGitWatch<T extends WatchCandidate>(
-  workspaces: readonly T[],
-  inUseWorkspaceIds: ReadonlySet<string>,
-): WorkspaceGitWatchPlan<T> {
-  const inUse = workspaces.filter((workspace) => inUseWorkspaceIds.has(workspace.id));
-  return {
-    inUse,
-    targetCount: countWatchDirectories(workspaces),
-    inUseTargetCount: countWatchDirectories(inUse),
-  };
-}
-
-function countWatchDirectories(workspaces: readonly WatchCandidate[]): number {
-  const directories = new Set<string>();
-  for (const workspace of workspaces) {
-    const directory = workspaceGitWatchDirectory(workspace);
-    if (directory) directories.add(directory);
+  async refresh(): Promise<void> {
+    const settings = await this.readSettings();
+    // Publish the settings and prompt index together so a watch never sees a half-ready rule.
+    if (settings.mode === "in-use") this.promptTimes = await this.readPromptTimes();
+    this.settings = settings;
   }
-  return directories.size;
 }

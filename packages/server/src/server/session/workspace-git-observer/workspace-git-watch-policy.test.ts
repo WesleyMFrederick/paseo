@@ -2,10 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import {
-  createWorkspaceGitWatchSettingsReader,
-  planWorkspaceGitWatch,
-} from "./workspace-git-watch-policy.js";
+import { createWorkspaceGitWatchSettingsReader } from "./workspace-git-watch-policy.js";
 
 describe("workspace git watch settings", () => {
   let dir: string;
@@ -52,21 +49,15 @@ describe("workspace git watch settings", () => {
     expect((await read()).mode).toBe("off");
     expect(onError).toHaveBeenCalledTimes(2);
   });
-});
 
-test("a workspace named by both inputs is counted once", () => {
-  const a = { id: "a", workspaceDirectory: "/tmp/a", workspaceKind: "local_checkout" } as const;
-  const b = { ...a, id: "b", workspaceDirectory: "/tmp/x/../a" };
-  const plan = planWorkspaceGitWatch([a, a, b], new Set(["a", "b"]));
-  expect(plan.targetCount).toBe(1);
-  expect(plan.inUseTargetCount).toBe(1);
-});
-
-test("directory-kind workspaces are not counted", () => {
-  const plan = planWorkspaceGitWatch(
-    [{ id: "a", workspaceDirectory: "/tmp/a", workspaceKind: "directory" }],
-    new Set(["a"]),
+  test.each(["1e10", "0", "-1", '"24"', "1e999", "Infinity"])(
+    "Given recentHours %s, when settings are read twice, then filtering is off and reported once",
+    async (hours) => {
+      const { read, file, onError } = setup();
+      writeFileSync(file, `{"mode":"in-use","recentHours":${hours}}`);
+      expect((await read()).mode).toBe("off");
+      expect((await read()).mode).toBe("off");
+      expect(onError).toHaveBeenCalledOnce();
+    },
   );
-  expect(plan.targetCount).toBe(0);
-  expect(plan.inUseTargetCount).toBe(0);
 });

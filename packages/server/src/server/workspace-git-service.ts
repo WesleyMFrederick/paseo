@@ -257,6 +257,8 @@ export interface WorkspaceGitService {
     cwd: string,
     options?: WorkspaceGitCheckoutReadOptions,
   ): Promise<ProjectCheckoutLitePayload>;
+  /** Read the last known snapshot without starting a refresh or acquiring a watch. */
+  peekSnapshot(cwd: string): WorkspaceGitRuntimeSnapshot | null;
   getSnapshot(
     cwd: string,
     options?: WorkspaceGitSnapshotOptions,
@@ -969,6 +971,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       isPaseoOwnedWorktree: identity.isPaseoOwnedWorktree,
       mainRepoRoot: identity.mainRepoRoot,
     });
+  }
+
+  peekSnapshot(cwd: string): WorkspaceGitRuntimeSnapshot | null {
+    return this.getCachedSnapshot(cwd);
   }
 
   private getCachedSnapshot(cwd: string): WorkspaceGitRuntimeSnapshot | null {

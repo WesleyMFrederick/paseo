@@ -11,6 +11,12 @@ import path from "node:path";
 import type pino from "pino";
 import { buildServiceTunnelExposureId } from "./tunnels/index.js";
 import { Session, type SessionOptions } from "./session.js";
+import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
+import {
+  createWorkspaceGitWatchSettingsReader,
+  WorkspaceGitWatchCache,
+  type WorkspaceGitWatchSettings,
+} from "./session/workspace-git-observer/workspace-git-watch-policy.js";
 import { TunnelManager } from "./tunnels/index.js";
 import { OWNER_PERMISSIONS } from "./authorization/index.js";
 import { asInternals, createStub } from "./test-utils/class-mocks.js";
@@ -124,6 +130,11 @@ function createWorkspaceRuntimeSnapshot(
 
 function createSessionForWorkspaceGitWatchTests(options?: {
   paseoHome?: string;
+  clientId?: string;
+  cache?: WorkspaceGitWatchCache;
+  autoArchive?: () => boolean;
+  sharedGitService?: WorkspaceGitService;
+  storedAgent?: (id: string) => Promise<unknown>;
   listAgents?: () => unknown[];
   lastUserMessageAtByWorkspace?: () => Promise<Map<string, string>>;
   onBranchChanged?: (
@@ -199,13 +210,17 @@ function createSessionForWorkspaceGitWatchTests(options?: {
     messageReceipts: createMessageReceiptsStub(),
     agentMessages: createAgentMessageDeliveryStub(),
     creationService: createTestCreationService(),
-    clientId: "test-client",
+    clientId: options?.clientId ?? "test-client",
     permissions: OWNER_PERMISSIONS,
     onMessage: (message) => emitted.push(message as { type: string; payload: unknown }),
     logger: createStub<pino.Logger>(logger),
     downloadTokenStore: createStub<SessionOptions["downloadTokenStore"]>({}),
     pushNotifications: createStub<SessionOptions["pushNotifications"]>({}),
     paseoHome: options?.paseoHome ?? "/tmp/paseo-test",
+    workspaceGitWatchCache: options?.cache,
+    daemonConfigStore: createStub<SessionOptions["daemonConfigStore"]>({
+      get: () => ({ autoArchiveAfterMerge: options?.autoArchive?.() ?? false }),
+    }),
     agentManager: createStub<SessionOptions["agentManager"]>({
       subscribe: () => () => {},
       listAgents,
@@ -222,7 +237,7 @@ function createSessionForWorkspaceGitWatchTests(options?: {
       listByWorkspaces: async () => [],
       lastUserMessageAtByWorkspace:
         options?.lastUserMessageAtByWorkspace ?? (async () => new Map<string, string>()),
-      get: async () => null,
+      get: options?.storedAgent ?? (async () => null),
     }),
     projectRegistry: createStub<SessionOptions["projectRegistry"]>({
       subscribeToMutations: () => () => {},
@@ -282,7 +297,7 @@ function createSessionForWorkspaceGitWatchTests(options?: {
       }),
       dispose: () => {},
     }),
-    workspaceGitService,
+    workspaceGitService: options?.sharedGitService ?? workspaceGitService,
     mcpBaseUrl: null,
     stt: null,
     tts: null,
@@ -344,19 +359,38 @@ describe("workspace git watch in-use filter", () => {
   let paseoHome: string;
   let agents: { id: string; workspaceId: string }[];
   let prompts: Map<string, string>;
-  const lastUserMessageAtByWorkspace = vi.fn<() => Promise<Map<string, string>>>();
+  let cache: WorkspaceGitWatchCache;
+  let autoArchive: boolean;
+  const readSettings = vi.fn<() => Promise<WorkspaceGitWatchSettings>>();
+  const readPrompts = vi.fn<() => Promise<ReadonlyMap<string, string>>>();
+  const storedAgent = vi.fn<(id: string) => Promise<unknown>>();
+  const snapshots = new Map<string, WorkspaceGitRuntimeSnapshot>();
   let fixture: ReturnType<typeof createSessionForWorkspaceGitWatchTests>;
 
   beforeEach(() => {
     paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-git-watch-"));
     agents = [];
     prompts = new Map();
-    lastUserMessageAtByWorkspace.mockReset().mockResolvedValue(prompts);
+    autoArchive = false;
+    storedAgent.mockReset().mockResolvedValue(null);
+    readSettings.mockReset().mockImplementation(
+      createWorkspaceGitWatchSettingsReader({
+        dir: path.join(paseoHome, "workspace-git-watch"),
+        onError: vi.fn(),
+      }),
+    );
+    readPrompts.mockReset().mockResolvedValue(prompts);
+    cache = new WorkspaceGitWatchCache(readSettings, readPrompts);
+    snapshots.clear();
     fixture = createSessionForWorkspaceGitWatchTests({
       paseoHome,
+      cache,
       listAgents: () => agents,
-      lastUserMessageAtByWorkspace,
+      autoArchive: () => autoArchive,
+      storedAgent,
+      lastUserMessageAtByWorkspace: async () => prompts,
     });
+    fixture.workspaceGitService.peekSnapshot = (cwd) => snapshots.get(cwd) ?? null;
   });
 
   afterEach(async () => {
@@ -364,10 +398,10 @@ describe("workspace git watch in-use filter", () => {
     rmSync(paseoHome, { recursive: true, force: true });
   });
 
-  function setMode(mode: "off" | "in-use") {
+  function setMode(mode: "off" | "in-use", recentHours?: number) {
     const dir = path.join(paseoHome, "workspace-git-watch");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ mode }));
+    writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ mode, recentHours }));
   }
 
   function seed(name: string, directory = name, kind: "git" | "directory" = "git") {
@@ -384,12 +418,14 @@ describe("workspace git watch in-use filter", () => {
     return cwd;
   }
 
-  async function subscribe() {
-    await fixture.session.handleMessage({
+  async function subscribe(session = fixture.session) {
+    await cache.refresh();
+    await session.handleMessage({
       type: "fetch_workspaces_request",
       requestId: "workspace-demand",
       subscribe: {},
     });
+    await session.refreshWorkspaceGitWatch();
   }
 
   test("the count matches what the observer service would watch", async () => {
@@ -418,18 +454,261 @@ describe("workspace git watch in-use filter", () => {
     });
   });
 
-  test("with the switch off a failing in-use lookup still watches today's list", async () => {
-    const cwd = seed("a");
-    // The workspace list reads prompt times before reconciliation reads them for the watch plan.
-    lastUserMessageAtByWorkspace
-      .mockResolvedValueOnce(prompts)
-      .mockRejectedValueOnce(new Error("Prompt index unavailable"));
+  test("Given stale list paths, when checkout demand adds newer records, then counts match the combined watches", async () => {
+    setMode("in-use");
+    seed("list");
+    seed("moved");
+    seed("converted");
+    for (const name of ["list", "moved", "converted", "checkout"]) {
+      prompts.set(`ws-${name}`, new Date().toISOString());
+    }
     await subscribe();
-    expect(fixture.workspaceGitService.registerWorkspace).toHaveBeenCalledWith(
-      { cwd },
-      expect.any(Function),
-    );
+    fixture.workspaces.delete("ws-list");
+    const moved = seed("moved", "new");
+    seed("converted", "converted", "directory");
+    const checkout = seed("checkout");
+    await fixture.session.handleMessage({
+      type: "session.events.set_subscription.request",
+      requestId: "observe-active",
+      events: ["checkout_status_update"],
+    });
+    await fixture.session.refreshWorkspaceGitWatch();
+    const active = fixture.subscriptions
+      .filter(({ unsubscribe }) => unsubscribe.mock.calls.length === 0)
+      .map(({ params }) => params.cwd);
+    expect(active.sort()).toEqual([path.join(paseoHome, "list"), moved, checkout].sort());
+    expect(fixture.session.getWorkspaceGitWatchPlan()).toMatchObject({
+      targetCount: active.length,
+      inUseTargetCount: active.length,
+    });
+  });
+
+  test("Given an unavailable prompt index, when off, then registration and counts need no lookup", async () => {
+    const cwd = seed("a");
+    readPrompts.mockRejectedValue(new Error("Prompt index unavailable"));
+    await subscribe();
+    expect(readPrompts).not.toHaveBeenCalled();
+    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.targetCount).toBe(1);
+  });
+
+  test("Given auto archive, when idle, then open PRs and unknown checkouts stay watched", async () => {
+    autoArchive = true;
+    setMode("in-use");
+    const open = seed("a");
+    const unknown = seed("b");
+    const none = seed("c");
+    const pullRequest = createStub<
+      NonNullable<WorkspaceGitRuntimeSnapshot["forge"]["pullRequest"]>
+    >({
+      state: "open",
+      isMerged: false,
+    });
+    snapshots.set(open, createWorkspaceRuntimeSnapshot(open, { forge: { pullRequest } }));
+    snapshots.set(none, createWorkspaceRuntimeSnapshot(none));
+    await subscribe();
+    expect(fixture.subscriptions.map(({ params }) => params.cwd).sort()).toEqual([open, unknown]);
+    expect(fixture.session.getWorkspaceGitWatchPlan()?.inUseTargetCount).toBe(2);
+    snapshots.set(unknown, createWorkspaceRuntimeSnapshot(unknown));
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+    autoArchive = false;
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+  });
+
+  test("Given two clients sharing a target, when focus restores a watch, then only that client receives the current snapshot once", async () => {
+    setMode("in-use");
+    const cwd = seed("a");
+    storedAgent.mockResolvedValue({
+      id: "archived",
+      workspaceId: "ws-a",
+      archivedAt: "2025-01-01T00:00:00Z",
+    });
+    const other = createSessionForWorkspaceGitWatchTests({
+      paseoHome,
+      clientId: "other",
+      cache,
+      sharedGitService: fixture.workspaceGitService,
+      storedAgent,
+    });
+    try {
+      seedGitWorkspace({
+        projects: other.projects,
+        workspaces: other.workspaces,
+        projectId: "project-a",
+        workspaceId: "ws-a",
+        name: "a",
+        cwd,
+      });
+      await other.session.handleMessage({
+        type: "agent.timeline.set_subscription.request",
+        requestId: "timeline",
+        agentIds: ["archived"],
+      });
+      await subscribe(other.session);
+      await subscribe();
+      expect(other.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+      const latest = createWorkspaceRuntimeSnapshot(cwd, { git: { currentBranch: "latest" } });
+      snapshots.set(cwd, latest);
+      fixture.subscriptions[0]?.listener(latest);
+      other.emitted.length = 0;
+      fixture.emitted.length = 0;
+      await fixture.session.handleMessage({
+        type: "client_heartbeat",
+        deviceType: "mobile",
+        focusedAgentId: "archived",
+        lastActivityAt: new Date().toISOString(),
+        appVisible: true,
+      });
+      await fixture.session.refreshWorkspaceGitWatch();
+      await fixture.session.refreshWorkspaceGitWatch();
+      await other.session.refreshWorkspaceGitWatch();
+      expect(fixture.emitted.filter((msg) => msg.type === "checkout_status_update")).toMatchObject([
+        { payload: { cwd, currentBranch: "latest" } },
+      ]);
+      expect(other.emitted.filter((msg) => msg.type === "checkout_status_update")).toEqual([]);
+    } finally {
+      await other.session.cleanup();
+    }
+  });
+
+  test("Given a stalled settings read, when subscribing and syncing, then registration proceeds without it", async () => {
+    const cwd = seed("a");
+    readSettings.mockReturnValueOnce(Promise.withResolvers<WorkspaceGitWatchSettings>().promise);
+    void cache.refresh();
+    await fixture.session.handleMessage({
+      type: "fetch_workspaces_request",
+      requestId: "workspace-demand",
+      subscribe: {},
+    });
+    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
     expect(fixture.session.getWorkspaceGitWatchPlan()).toBeNull();
+    const added = seed("b");
+    await fixture.session.syncWorkspaceGitObserverForWorkspace(fixture.workspaces.get("ws-b")!);
+    expect(fixture.subscriptions[1]?.params.cwd).toBe(added);
+    expect(readSettings).toHaveBeenCalledOnce();
+  });
+
+  test("Given off mode, when a subscription is released during single sync, then no watch survives", async () => {
+    const { session, workspaces, emitted } = fixture;
+    const source = {};
+    session.updateClientCapabilities({ owned_subscriptions: true }, source);
+    await session.handleMessage(
+      { type: "fetch_workspaces_request", requestId: "list", subscribe: {} },
+      source,
+    );
+    const response = emitted.find((msg) => msg.type === "fetch_workspaces_response");
+    const payload = response?.payload;
+    if (
+      !payload ||
+      typeof payload !== "object" ||
+      !("subscriptionId" in payload) ||
+      typeof payload.subscriptionId !== "string"
+    ) {
+      throw new Error("Missing subscription ID in fetch_workspaces_response");
+    }
+    const { subscriptionId } = payload;
+    const cwd = seed("a");
+    const describeRecord = vi.spyOn(
+      asInternals<{ describeWorkspaceRecord: () => Promise<WorkspaceDescriptorPayload> }>(session),
+      "describeWorkspaceRecord",
+    );
+    const sync = session.syncWorkspaceGitObserverForWorkspace(workspaces.get("ws-a")!);
+    // Queue the release immediately after the descriptor resolves: no extra yield may split
+    // the demand check from registration.
+    await describeRecord.mock.results[0]?.value;
+    const registered = fixture.subscriptions[0]?.params.cwd;
+    await session.handleMessage(
+      { type: "subscription.release.request", requestId: "release", subscriptionId },
+      source,
+    );
+    await sync;
+    await session.refreshWorkspaceGitWatch();
+    expect(registered).toBe(cwd);
+    expect(session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+    expect(session.getWorkspaceGitWatchPlan()?.targetCount).toBe(0);
+  });
+
+  test.each(["1e10", "0", "-1", '"24"', "1e999", "Infinity"])(
+    "Given invalid recentHours %s, when subscribing, then the full watch survives",
+    async (hours) => {
+      const cwd = seed("a");
+      const dir = path.join(paseoHome, "workspace-git-watch");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "settings.json"), `{"mode":"in-use","recentHours":${hours}}`);
+      await subscribe();
+      expect(fixture.session.getWorkspaceGitWatchPlan()?.mode).toBe("off");
+      expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+    },
+  );
+
+  test("a prompt expires at the custom recentHours cutoff", async () => {
+    setMode("in-use", 6);
+    seed("a");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const now = Date.now();
+      prompts.set("ws-a", new Date(now - 6 * 3_600_000).toISOString());
+      await subscribe();
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+      vi.setSystemTime(now + 1);
+      await fixture.session.refreshWorkspaceGitWatch();
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the server timer refreshes once per tick and skips ticks until re-application finishes", async () => {
+    setMode("in-use");
+    seed("a");
+    await subscribe();
+    await fixture.session.handleMessage({
+      type: "agent.timeline.set_subscription.request",
+      requestId: "timeline",
+      agentIds: ["unloaded"],
+    });
+    const lookup = Promise.withResolvers<{ workspaceId: string }>();
+    storedAgent.mockReturnValueOnce(lookup.promise);
+    readSettings.mockClear().mockResolvedValue(cache.settings);
+    readPrompts.mockClear();
+    const connection = { session: fixture.session };
+    const server = asInternals<{
+      startRuntimeMetricsInterval: () => void;
+      runtimeMetricsInterval: ReturnType<typeof setInterval>;
+      eventLoopDelayMonitor: { disable: () => void };
+    }>(
+      Object.assign(Object.create(VoiceAssistantWebSocketServer.prototype), {
+        externalSessionsByKey: new Map([
+          ["first", connection],
+          ["alias", connection],
+        ]),
+        workspaceGitWatchCache: cache,
+        flushRuntimeMetrics: vi.fn(),
+        logger: { warn: vi.fn() },
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      server.startRuntimeMetricsInterval();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(readSettings).toHaveBeenCalledOnce();
+      expect(readPrompts).toHaveBeenCalledOnce();
+      expect(storedAgent).toHaveBeenCalledOnce();
+      lookup.resolve({ workspaceId: "ws-a" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(readSettings).toHaveBeenCalledTimes(2);
+      expect(fixture.session.getRuntimeMetrics().workspaceGitWatchedDirectoryCount).toBe(0);
+    } finally {
+      clearInterval(server.runtimeMetricsInterval);
+      server.eventLoopDelayMonitor.disable();
+      vi.useRealTimers();
+    }
   });
 
   test("with the switch on only in-use workspaces are watched", async () => {
@@ -469,9 +748,21 @@ describe("workspace git watch in-use filter", () => {
     await subscribe();
     expect(fixture.subscriptions).toHaveLength(0);
     setMode("off");
+    await cache.refresh();
     await fixture.session.refreshWorkspaceGitWatch();
     expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
     expect(fixture.session.getWorkspaceGitWatchPlan()?.mode).toBe("off");
+  });
+
+  test("deleting the settings file restores all watches on the next refresh", async () => {
+    setMode("in-use");
+    const cwd = seed("a");
+    await subscribe();
+    expect(fixture.subscriptions).toHaveLength(0);
+    rmSync(path.join(paseoHome, "workspace-git-watch", "settings.json"));
+    await cache.refresh();
+    await fixture.session.refreshWorkspaceGitWatch();
+    expect(fixture.subscriptions[0]?.params.cwd).toBe(cwd);
   });
 });
 

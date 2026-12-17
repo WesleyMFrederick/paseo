@@ -14,7 +14,7 @@ import { createWorkspaceGitObserverService } from "./workspace-git-observer-serv
 const WS1 = resolve("/repo/ws1");
 const WS2 = resolve("/repo/ws2");
 
-// The service reads only WorkspaceGitService.registerWorkspace plus a handful of injected
+// The service reads WorkspaceGitService registration and cached snapshots plus injected
 // session callbacks. The harness below implements exactly that slice as in-memory adapters:
 // registerWorkspace captures the per-cwd listener so a test can drive a git snapshot, and the
 // callbacks are capture-arrays. No mocks — the seams are the injected ports.
@@ -49,7 +49,9 @@ function flushMicrotasks(): Promise<void> {
   return new Promise((done) => setImmediate(done));
 }
 
-function buildHarness(opts: { emitCwdRejects?: boolean } = {}) {
+function buildHarness(
+  opts: { emitCwdRejects?: boolean; snapshot?: WorkspaceGitRuntimeSnapshot } = {},
+) {
   const listeners = new Map<string, WorkspaceGitListener>();
   const registerCalls: string[] = [];
   const unsubscribeCalls: string[] = [];
@@ -58,7 +60,8 @@ function buildHarness(opts: { emitCwdRejects?: boolean } = {}) {
   const branchChanges: Array<[string, string | null, string | null]> = [];
   const warnCalls: unknown[][] = [];
 
-  const workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace"> = {
+  const workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace" | "peekSnapshot"> = {
+    peekSnapshot: () => opts.snapshot ?? null,
     registerWorkspace({ cwd }, listener) {
       registerCalls.push(cwd);
       listeners.set(cwd, listener);
@@ -212,6 +215,62 @@ describe("syncObservers", () => {
       workspaceRecordCount: 0,
       subscriptionCount: 0,
     });
+  });
+});
+
+describe("workspace watch selection", () => {
+  test("Given conflicting paths and kinds, when active records supersede list entries, then both counts match registration", () => {
+    const h = buildHarness();
+    const old = makeDescriptor({ id: "moved", workspaceDirectory: WS1 });
+    const removed = makeDescriptor({ id: "converted", workspaceDirectory: WS1 });
+    h.service.reconcileObservers([
+      old,
+      removed,
+      { ...old, workspaceDirectory: WS2 },
+      { ...removed, workspaceKind: "directory" },
+    ]);
+    expect(h.registerCalls).toEqual([WS2]);
+    const counts = h.service.refreshObservers("in-use", () => true);
+    expect(counts).toEqual({ targetCount: 1, inUseTargetCount: 1 });
+    expect(h.service.getMetrics().watchedDirectoryCount).toBe(counts.inUseTargetCount);
+    h.service.reconcileObservers([old, { ...old, workspaceKind: "directory" }]);
+    expect(h.service.refreshObservers("off", () => true)).toEqual({
+      targetCount: 0,
+      inUseTargetCount: 0,
+    });
+    expect(h.unsubscribeCalls).toEqual([WS2]);
+  });
+
+  test("counts disjoint inputs and later single syncs without reviving a removed workspace", () => {
+    const h = buildHarness();
+    const a = makeDescriptor({ id: "list", workspaceDirectory: WS1 });
+    const b = makeDescriptor({ id: "checkout", workspaceDirectory: WS2 });
+    h.service.reconcileObservers([a, b, { ...b, id: "alias", workspaceDirectory: `${WS2}/.` }]);
+    expect(h.service.refreshObservers("off", (id) => id === "list")).toEqual({
+      targetCount: 2,
+      inUseTargetCount: 1,
+    });
+    h.service.syncObservers([{ ...a, workspaceDirectory: WS2 }]);
+    h.service.removeForWorkspaceId("list");
+    expect(h.service.refreshObservers("in-use", (id) => id === "list")).toEqual({
+      targetCount: 1,
+      inUseTargetCount: 0,
+    });
+    expect(h.service.getMetrics().watchedDirectoryCount).toBe(0);
+  });
+
+  test("only timer attachments replay the cached branch, workspace and status once", () => {
+    const h = buildHarness({ snapshot: makeSnapshot(WS1, "latest") });
+    const workspace = makeDescriptor({ id: "a", workspaceDirectory: WS1 });
+    h.service.syncObservers([workspace]);
+    h.service.reconcileObservers([workspace]);
+    expect(h.statusCalls).toEqual([]);
+    h.service.refreshObservers("in-use", () => false);
+    h.service.refreshObservers("in-use", () => true);
+    h.service.refreshObservers("in-use", () => true);
+    expect(h.statusCalls).toEqual([{ cwd: WS1, branch: "latest" }]);
+    expect(h.branchChanges).toEqual([["a", null, "latest"]]);
+    expect(h.emitCwdCalls).toEqual([WS1]);
   });
 });
 

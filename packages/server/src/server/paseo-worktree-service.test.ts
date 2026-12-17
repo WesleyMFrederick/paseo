@@ -1282,6 +1282,7 @@ function createWorkspaceGitServiceStub(): WorkspaceGitService {
         };
       }
     },
+    peekSnapshot: () => null,
     getSnapshot: async (cwd) => createWorkspaceGitSnapshot(cwd),
     resolveForge: async () => null,
     resolveRepoRoot: async (cwd) => {

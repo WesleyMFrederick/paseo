@@ -87,6 +87,10 @@ import {
   type SessionRuntimeMetrics,
   type WorkspaceGitWatchPlanMetrics,
 } from "./session.js";
+import {
+  createWorkspaceGitWatchSettingsReader,
+  WorkspaceGitWatchCache,
+} from "./session/workspace-git-observer/workspace-git-watch-policy.js";
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
@@ -304,6 +308,7 @@ function createFallbackWorkspaceGitService(): WorkspaceGitService {
       isPaseoOwnedWorktree: false,
       mainRepoRoot: null,
     }),
+    peekSnapshot: () => null,
     getSnapshot: async (cwd: string) => createFallbackWorkspaceGitSnapshot(cwd),
     resolveForge: async () => null,
     getCheckoutDiff: async () => ({ diff: "" }),
@@ -655,6 +660,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly checkoutDiffManager: CheckoutDiffManager;
   private readonly github: ForgeService;
   private readonly workspaceGitService: WorkspaceGitService;
+  private readonly workspaceGitWatchCache: WorkspaceGitWatchCache;
+  private refreshingWorkspaceGitWatches = false;
   private readonly workspaceAutoName: WorkspaceAutoName;
   private readonly downloadTokenStore: DownloadTokenStore;
   private readonly paseoHome: string;
@@ -938,6 +945,13 @@ export class VoiceAssistantWebSocketServer {
     this.workspaceAutoName = workspaceAutoName;
     this.downloadTokenStore = downloadTokenStore;
     this.paseoHome = paseoHome;
+    this.workspaceGitWatchCache = new WorkspaceGitWatchCache(
+      createWorkspaceGitWatchSettingsReader({
+        dir: join(paseoHome, "workspace-git-watch"),
+        onError: (err) => this.logger.warn({ err }, "Workspace git watch settings read failed"),
+      }),
+      () => this.agentStorage.lastUserMessageAtByWorkspace(),
+    );
     this.connectedHosts = new ConnectedHosts(paseoHome, {
       serverId,
       label: getHostName(),
@@ -1085,10 +1099,11 @@ export class VoiceAssistantWebSocketServer {
     this.eventLoopDelayMonitor.enable();
     const runtimeMetricsInterval = setInterval(() => {
       this.flushRuntimeMetrics();
-      this.refreshWorkspaceGitWatches();
+      void this.refreshWorkspaceGitWatches();
     }, WS_RUNTIME_METRICS_FLUSH_MS);
     this.runtimeMetricsInterval = runtimeMetricsInterval;
     (runtimeMetricsInterval as unknown as { unref?: () => void }).unref?.();
+    void this.refreshWorkspaceGitWatches();
   }
 
   private startApplicationSocketLeaseInterval(): void {
@@ -1906,6 +1921,7 @@ export class VoiceAssistantWebSocketServer {
       checkoutDiffManager: this.checkoutDiffManager,
       github: this.github,
       workspaceGitService: this.workspaceGitService,
+      workspaceGitWatchCache: this.workspaceGitWatchCache,
       workspaceRuntimeStore: this.workspaceRuntimeStore,
       workspaceAutoName: this.workspaceAutoName,
       daemonConfigStore: this.daemonConfigStore,
@@ -3227,11 +3243,23 @@ export class VoiceAssistantWebSocketServer {
     this.runtimeMetrics.recordRequestLatency(type, durationMs);
   }
 
-  private refreshWorkspaceGitWatches(): void {
-    for (const connection of new Set(this.externalSessionsByKey.values())) {
-      void connection.session.refreshWorkspaceGitWatch().catch((err) => {
-        this.logger.warn({ err }, "Failed to refresh workspace git watch");
-      });
+  private async refreshWorkspaceGitWatches(): Promise<void> {
+    if (this.refreshingWorkspaceGitWatches) return;
+    this.refreshingWorkspaceGitWatches = true;
+    try {
+      await this.workspaceGitWatchCache.refresh();
+      const connections = new Set(this.externalSessionsByKey.values());
+      await Promise.all(
+        Array.from(connections, ({ session }) =>
+          session.refreshWorkspaceGitWatch().catch((err) => {
+            this.logger.warn({ err }, "Failed to refresh workspace git watch");
+          }),
+        ),
+      );
+    } catch (err) {
+      this.logger.warn({ err }, "Failed to refresh workspace git watch cache");
+    } finally {
+      this.refreshingWorkspaceGitWatches = false;
     }
   }
 
