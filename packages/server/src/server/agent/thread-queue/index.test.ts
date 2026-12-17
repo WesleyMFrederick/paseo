@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import type { ThreadQueueMode, WorkingAgent } from "./decide.js";
+import { SLOT_HOLD_MS, STALL_AFTER_MS, type ThreadQueueMode, type WorkingAgent } from "./decide.js";
 import { createThreadQueue, describeHeldTurn, type ThreadQueue } from "./index.js";
 
 const START = Date.parse("2026-12-16T12:00:00.000Z");
@@ -15,6 +15,9 @@ interface Row {
   door?: string;
   messageIds?: string[];
   rank?: number | null;
+  waitedMs?: number;
+  working?: number;
+  cap?: number;
 }
 
 let dir: string;
@@ -67,6 +70,18 @@ function rows(): Row[] {
 
 function rowsOf(event: string): Row[] {
   return rows().filter((row) => row.event === event);
+}
+
+/** The agent enters the working set, as the daemon's agent-state subscription reports it. */
+function startsWorking(agentId: string): void {
+  working = [...working.filter((entry) => entry.agentId !== agentId), ...busy(agentId)];
+  queue.noteAgentState?.(agentId, { working: true, awaitingPermission: false });
+}
+
+/** The agent's turn ends and it leaves the working set. */
+function stopsWorking(agentId: string): void {
+  working = working.filter((entry) => entry.agentId !== agentId);
+  queue.noteAgentState?.(agentId, { working: false, awaitingPermission: false });
 }
 
 describe("settings file", () => {
@@ -250,14 +265,198 @@ describe("decision rows", () => {
     ]);
   });
 
-  test("Given starts the rule never saw, When they are noted, Then direct and ungated rows carry their doors", () => {
+  test("Given starts the rule never saw, When they are noted and each agent then enters the working set, Then direct and ungated rows carry their doors only once the start happens", () => {
+    // Given
     writeSettings("working", 1);
+
+    // When: noted only
     queue.noteUnaskedStart("a", "direct", "user");
     queue.noteUnaskedStart("b", "ungated", "schedule");
+
+    // Then
+    expect([...rowsOf("direct"), ...rowsOf("ungated")]).toEqual([]);
+
+    // When: they start
+    startsWorking("a");
+    startsWorking("b");
+
+    // Then
     expect(rowsOf("direct")).toEqual([expect.objectContaining({ agentId: "a", door: "user" })]);
     expect(rowsOf("ungated")).toEqual([
       expect.objectContaining({ agentId: "b", door: "schedule" }),
     ]);
+  });
+});
+
+// Plan: "A start is counted when it happens, not when it is asked for" (rows 6 to 9 of "Tests
+// still to be written"). Rows `start`, `direct` and `ungated` are written when an agent enters the
+// working set, never at the ask, and `working` on them counts the other agents working then.
+describe("start rows", () => {
+  test("Given a working cap of 2 and one other working, When an agent is let in at the last free slot and never starts, Then no start row is written and after 120 seconds the slot is free again", () => {
+    // Given
+    writeSettings("working", 2);
+    working = busy("w1");
+
+    // When
+    expect(queue.requestTurnStart("withdrawn", "message", clock)).toBe(true);
+    clock += 1_000;
+    const beforeExpiry = queue.requestTurnStart("next", "message", clock);
+    clock += SLOT_HOLD_MS;
+    const afterExpiry = queue.requestTurnStart("next", "message", clock - SLOT_HOLD_MS);
+    startsWorking("next");
+
+    // Then
+    expect(beforeExpiry).toBe(false);
+    expect(afterExpiry).toBe(true);
+    expect(rowsOf("start")).toEqual([
+      expect.objectContaining({ agentId: "next", door: "message", working: 1, cap: 2 }),
+    ]);
+  });
+
+  test("Given mode shadow, a cap of 1 and one other working, When an agent asks, the other turn ends, and the agent then starts, Then one start row carries the working count at the start, below the cap", () => {
+    // Given
+    writeSettings("shadow", 1);
+    working = busy("w1");
+
+    // When
+    expect(queue.requestTurnStart("a", "message", clock)).toBe(true);
+    clock += 1_000;
+    stopsWorking("w1");
+    clock += 4_000;
+    startsWorking("a");
+
+    // Then
+    expect(rowsOf("would-wait")).toEqual([expect.objectContaining({ agentId: "a" })]);
+    expect(rowsOf("start")).toEqual([
+      expect.objectContaining({
+        agentId: "a",
+        door: "message",
+        working: 0,
+        cap: 1,
+        waitedMs: 5_000,
+      }),
+    ]);
+  });
+
+  test("Given an agent the rule was never asked about, When it enters the working set and three more state changes follow in the same turn, Then one ungated row with door unknown is written", () => {
+    // Given
+    writeSettings("working", 4);
+    working = busy("w1");
+
+    // When
+    startsWorking("u");
+    for (let change = 0; change < 3; change++) {
+      clock += 1_000;
+      queue.noteAgentState?.("u", { working: true, awaitingPermission: false });
+    }
+
+    // Then
+    expect(rowsOf("ungated")).toEqual([
+      expect.objectContaining({ agentId: "u", door: "unknown", working: 1, cap: 4 }),
+    ]);
+    expect([...rowsOf("start"), ...rowsOf("direct")]).toEqual([]);
+  });
+
+  test("Given a USER start noted for an agent, When it enters the working set, Then one direct row with door user is written at the start", () => {
+    // Given
+    writeSettings("working", 4);
+    queue.noteUnaskedStart("d", "direct", "user");
+
+    // When
+    startsWorking("d");
+    queue.noteAgentState?.("d", { working: true, awaitingPermission: false });
+
+    // Then
+    expect(rowsOf("direct")).toEqual([
+      expect.objectContaining({ agentId: "d", door: "user", working: 0, cap: 4 }),
+    ]);
+    expect(rowsOf("direct")[0]?.waitedMs).toBeUndefined();
+    expect(rowsOf("ungated")).toEqual([]);
+  });
+
+  test("Given a USER start noted more than 120 seconds before the agent starts, When it enters the working set, Then the note is forgotten and the start is ungated with door unknown", () => {
+    // Given
+    writeSettings("working", 4);
+    queue.noteUnaskedStart("late", "direct", "user");
+
+    // When
+    clock += SLOT_HOLD_MS + 1_000;
+    startsWorking("late");
+
+    // Then
+    expect(rowsOf("direct")).toEqual([]);
+    expect(rowsOf("ungated")).toEqual([
+      expect.objectContaining({ agentId: "late", door: "unknown" }),
+    ]);
+  });
+
+  test("Given an always-allowed agent, When it is asked about and enters the working set, Then one ungated row with door exempt is written", () => {
+    // Given
+    writeSettings("working", 1);
+    writeFileSync(
+      path.join(dir, "order.json"),
+      JSON.stringify({
+        version: 1,
+        writtenAt: new Date(clock).toISOString(),
+        exemptAgentIds: ["chief"],
+        ranks: {},
+      }),
+    );
+    working = busy("w1");
+
+    // When
+    expect(queue.requestTurnStart("chief", "message", clock)).toBe(true);
+    startsWorking("chief");
+    queue.noteAgentState?.("chief", { working: true, awaitingPermission: false });
+
+    // Then
+    expect(rowsOf("ungated")).toEqual([
+      expect.objectContaining({ agentId: "chief", door: "exempt", working: 1, cap: 1 }),
+    ]);
+    expect(rowsOf("start")).toEqual([]);
+  });
+
+  test("Given a rank 1 agent first in line at a full cap with nobody let in for 10 minutes, When it asks again, Then the stall valve lets it in with a stall-admit row and its start row carries the whole wait", () => {
+    // Given
+    writeSettings("working", 1);
+    writeOrder({ a: 1 });
+    working = busy("w1");
+    expect(queue.requestTurnStart("a", "message", START)).toBe(false);
+
+    // When
+    clock = START + STALL_AFTER_MS;
+    const answer = queue.requestTurnStart("a", "message", START);
+    clock += 1_000;
+    startsWorking("a");
+
+    // Then
+    expect(answer).toBe(true);
+    expect(rowsOf("stall-admit")).toEqual([
+      expect.objectContaining({ agentId: "a", door: "message", rank: 1 }),
+    ]);
+    expect(rowsOf("admit")).toEqual([]);
+    expect(rowsOf("start")).toEqual([
+      expect.objectContaining({ agentId: "a", door: "message", working: 1, cap: 1 }),
+    ]);
+    expect(rowsOf("start")[0]?.waitedMs).toBeGreaterThanOrEqual(STALL_AFTER_MS);
+  });
+
+  test("Given an agent waiting in line, When the USER types into it and it starts, Then one direct row carries its wait", () => {
+    // Given
+    writeSettings("working", 1);
+    working = busy("w1");
+    expect(queue.requestTurnStart("b", "message", START)).toBe(false);
+
+    // When
+    clock = START + 30_000;
+    queue.noteUnaskedStart("b", "direct", "user");
+    startsWorking("b");
+
+    // Then
+    expect(rowsOf("direct")).toEqual([
+      expect.objectContaining({ agentId: "b", door: "user", waitedMs: 30_000 }),
+    ]);
+    expect(rowsOf("start")).toEqual([]);
   });
 });
 
@@ -267,10 +466,22 @@ describe("idle cap", () => {
     { agentId: "bottom", idleSince: START - 2_000 },
   ];
 
-  test("Given mode both and one idle thread over the cap, When asked to pick, Then the lowest-ranked one is returned and an idle-close row written", () => {
+  test("Given mode both and one idle thread over the cap, When asked to pick, Then the lowest-ranked one is returned and an idle-close row is written only once its close is noted", () => {
+    // Given
     writeSettings("both", 4, 1);
     writeOrder({ top: 1, bottom: 3 });
-    expect(queue.pickIdleToClose(candidates)).toBe("bottom");
+
+    // When
+    const pick = queue.pickIdleToClose(candidates);
+
+    // Then
+    expect(pick).toBe("bottom");
+    expect(rowsOf("idle-close")).toEqual([]);
+
+    // When
+    queue.noteIdleClosed?.("bottom");
+
+    // Then
     expect(rowsOf("idle-close")).toEqual([expect.objectContaining({ agentId: "bottom" })]);
   });
 
@@ -285,7 +496,7 @@ describe("idle cap", () => {
     },
   );
 
-  test("Given an idle cap of 0, When the settings are read and the pick is asked in turn, Then they are accepted and every closable idle thread is returned one by one", () => {
+  test("Given an idle cap of 0, When the settings are read and the pick is asked in turn, Then they are accepted, every closable idle thread is returned one by one, and each idle-close row follows its noted close", () => {
     // Given
     writeSettings("both", 4, 0);
     writeOrder({ top: 1, bottom: 3 });
@@ -297,15 +508,20 @@ describe("idle cap", () => {
 
     // When
     const picks: Array<string | null> = [];
+    const idleClosesBeforeNote: number[] = [];
     for (let turn = 0; turn < 4; turn++) {
       const pick = queue.pickIdleToClose(open);
       picks.push(pick);
+      if (pick === null) continue;
+      idleClosesBeforeNote.push(rowsOf("idle-close").length);
+      queue.noteIdleClosed?.(pick);
       open = open.filter((candidate) => candidate.agentId !== pick);
     }
 
     // Then
     expect(rowsOf("config-error")).toEqual([]);
     expect(picks).toEqual(["unranked", "bottom", "top", null]);
+    expect(idleClosesBeforeNote).toEqual([0, 1, 2]);
     expect(rowsOf("idle-close").map((row) => row.agentId)).toEqual(["unranked", "bottom", "top"]);
   });
 });

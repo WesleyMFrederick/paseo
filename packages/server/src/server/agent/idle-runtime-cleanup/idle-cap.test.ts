@@ -22,6 +22,8 @@ class Runtime {
   closed = false;
   activity = BASE;
   parentAgentId: string | undefined;
+  /** The last check before the close refuses it, as a revalidation that fails would. */
+  refuseClose = false;
   constructor(readonly id: string) {}
   capture(): RuntimeCleanupCandidate {
     const activity = this.activity;
@@ -34,7 +36,7 @@ class Runtime {
       lastActivityAt: activity,
       isEligible: () => !this.closed && !this.busy && this.activity === activity,
       closeIfEligible: async (eligible) => {
-        if (!eligible()) return false;
+        if (this.refuseClose || !eligible()) return false;
         this.closed = true;
         return true;
       },
@@ -48,6 +50,8 @@ function scenario(options: {
   ranks: Record<string, number>;
   runtimes: Runtime[];
   protectedIds?: string[];
+  /** Agents a pending finish subscription names as the child. */
+  pendingForChildIds?: string[];
 }) {
   const dir = mkdtempSync(join(tmpdir(), "idle-cap-test-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
@@ -67,12 +71,14 @@ function scenario(options: {
   let time = SWEEP_AT;
   const threadQueue = createThreadQueue({ dir, now: () => time, workingAgents: () => [] });
   const protectedIds = new Set(options.protectedIds ?? []);
+  const pendingForChildIds = new Set(options.pendingForChildIds ?? []);
   const cleanup = createIdleRuntimeCleanup({
     enabled: true,
     logger: createTestLogger(),
     now: () => time,
     runtimes: () => options.runtimes.filter((item) => !item.closed).map((item) => item.capture()),
     isProtected: (agentId) => protectedIds.has(agentId),
+    hasPendingForChild: (agentId) => pendingForChildIds.has(agentId),
     schedule: () => () => {},
     threadQueue,
   });
@@ -90,6 +96,13 @@ function scenario(options: {
         .split("\n")
         .filter((line) => line.trim().length > 0)
         .map((line) => JSON.parse(line) as Record<string, unknown>);
+    },
+    state: (): { idle?: { cap: number; closable: number; nextClose: string | null } } => {
+      const file = join(dir, "state.json");
+      if (!existsSync(file)) return {};
+      return JSON.parse(readFileSync(file, "utf8")) as {
+        idle?: { cap: number; closable: number; nextClose: string | null };
+      };
     },
   };
 }
@@ -209,4 +222,107 @@ test("Given an idle parent whose child is busy, When the cleaner sweeps in mode 
   expect(s.rows()).not.toContainEqual(
     expect.objectContaining({ event: "idle-close", agentId: "parent" }),
   );
+});
+
+/** `count` idle agents ranked 1..count, so the highest rank number is the lowest-ranked pick. */
+function rankedIdle(count: number) {
+  const runtimes: Runtime[] = [];
+  const ranks: Record<string, number> = {};
+  for (let index = 1; index <= count; index++) {
+    const runtime = new Runtime(`r${index}`);
+    runtime.activity = BASE + index * 1_000;
+    runtimes.push(runtime);
+    ranks[runtime.id] = index;
+  }
+  return { runtimes, ranks };
+}
+
+// Plan: "Idle cap" and `state.json` `idle` (row 12 of "Tests still to be written"): the state file
+// carries the cleaner's own count and pick, protection checks included.
+test("Given mode working and eleven closable idle agents over an idle cap of 10, When the cleaner sweeps, Then state.json holds the cap, a closable count of 11 and the lowest-ranked as the next close", async () => {
+  // Given
+  const { runtimes, ranks } = rankedIdle(11);
+  const s = scenario({ mode: "working", idleCap: 10, ranks, runtimes });
+
+  // When
+  await s.sweep();
+
+  // Then
+  expect(s.closed()).toEqual([]);
+  expect(s.state().idle).toEqual({ cap: 10, closable: 11, nextClose: "r11" });
+});
+
+test("Given mode working and eleven idle agents over an idle cap of 10 with one named as the child of a pending finish subscription, When the cleaner sweeps, Then state.json counts 10 closable and no next close", async () => {
+  // Given
+  const { runtimes, ranks } = rankedIdle(11);
+  const s = scenario({
+    mode: "working",
+    idleCap: 10,
+    ranks,
+    runtimes,
+    pendingForChildIds: ["r3"],
+  });
+
+  // When
+  await s.sweep();
+
+  // Then
+  expect(s.closed()).toEqual([]);
+  expect(s.state().idle).toEqual({ cap: 10, closable: 10, nextClose: null });
+});
+
+test("Given mode working and five closable idle agents over an idle cap of 3, When the cleaner sweeps, Then state.json holds cap 3 and names the pick as the next close", async () => {
+  // Given
+  const { runtimes, ranks } = rankedIdle(5);
+  const s = scenario({ mode: "working", idleCap: 3, ranks, runtimes });
+
+  // When
+  await s.sweep();
+
+  // Then
+  expect(s.state().idle).toEqual({ cap: 3, closable: 5, nextClose: "r5" });
+});
+
+// Plan: "Idle cap" (row 13 of "Tests still to be written"): `would-close` per change of pick, and
+// `idle-close` only for a close that happened.
+test("Given mode working and the same pick over three sweeps, When the cleaner sweeps three times, Then exactly one would-close row is written", async () => {
+  // Given
+  const { runtimes, ranks } = fourIdle();
+  const s = scenario({ mode: "working", idleCap: 2, ranks, runtimes });
+
+  // When
+  await s.sweep();
+  await s.sweep();
+  await s.sweep();
+
+  // Then
+  expect(s.rows().filter((row) => row.event === "would-close")).toEqual([
+    expect.objectContaining({ agentId: "d" }),
+  ]);
+});
+
+test("Given mode both and a pick whose close the last check refuses, When the cleaner sweeps and then sweeps again once the close is allowed, Then no idle-close row is written for the refusal and exactly one for the close that succeeded", async () => {
+  // Given
+  const a = new Runtime("a");
+  const pick = new Runtime("pick");
+  pick.refuseClose = true;
+  const s = scenario({ mode: "both", idleCap: 1, ranks: { a: 1 }, runtimes: [a, pick] });
+
+  // When
+  await s.sweep();
+
+  // Then
+  expect(s.closed()).toEqual([]);
+  expect(s.rows()).not.toContainEqual(expect.objectContaining({ event: "idle-close" }));
+
+  // When
+  pick.refuseClose = false;
+  await s.sweep();
+  await s.sweep();
+
+  // Then
+  expect(s.closed()).toEqual(["pick"]);
+  expect(s.rows().filter((row) => row.event === "idle-close")).toEqual([
+    expect.objectContaining({ agentId: "pick" }),
+  ]);
 });

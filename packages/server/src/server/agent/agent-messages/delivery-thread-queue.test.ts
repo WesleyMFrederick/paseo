@@ -493,7 +493,7 @@ test("Given an idle recipient and a working cap full with another thread, When a
       threadQueue.requestTurnStart(recipientId, door, waitingSince),
     onDiscard: (recipientId, messageIds) => threadQueue.noteDiscard(recipientId, messageIds),
     // New input: the held sentence for a recipient waiting in line, built as paseo-tools builds it.
-    heldTurnGuidance: (recipientId: string) => {
+    heldNotice: (recipientId: string) => {
       const place = threadQueue.placeInLine(recipientId);
       const status = threadQueue.status();
       return place !== null && status ? describeHeldTurn({ ...status, place }) : undefined;
@@ -520,6 +520,7 @@ test("Given an idle recipient and a working cap full with another thread, When a
 
   // Then: before the clock advances
   expect(receipt.guidance).toContain(describeHeldTurn({ working: 1, cap: 1, place: 1 }));
+  expect(receipt.heldNotice).toBe(describeHeldTurn({ working: 1, cap: 1, place: 1 }));
   expect(await rowsFor("wait")).toHaveLength(1);
   expect(sent).toEqual([]);
 

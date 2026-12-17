@@ -287,3 +287,114 @@ describe("run --agent forwarding", () => {
     expect(createAgent).not.toHaveBeenCalled();
   });
 });
+
+describe("paseo run from an agent held by the working cap", () => {
+  // Same sentence the daemon builds with describeHeldTurn in the server's thread queue.
+  const heldSentence =
+    "Held by the working cap: place 1 in line, 4 threads working against a cap of 4. It starts on its own when a slot frees; do not send it again.";
+  const snapshot = {
+    id: "agent-1",
+    status: "idle",
+    provider: "omp",
+    cwd: "/repo",
+    title: null,
+  };
+  let stderr: string[];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    daemonFetchWorkspaces.mockResolvedValue({
+      entries: [{ id: "ws-1", workspaceDirectory: "/repo" }],
+      pageInfo: { nextCursor: null },
+    });
+    close.mockResolvedValue(undefined);
+    stderr = [];
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(" "));
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+      stderr.push(String(chunk));
+      return true;
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["--no-wait", { wait: false }],
+    ["--detach", { detach: true }],
+  ])(
+    "Given a held created agent, When run with %s, Then the printed result holds the held sentence",
+    async (_flag, flags) => {
+      // Given
+      createAgent.mockResolvedValue({ ...snapshot, heldNotice: heldSentence });
+
+      // When
+      const result = await runRunCommand(
+        "do something",
+        { provider: "omp", workspace: "ws-1", ...flags, daemonTarget },
+        {} as never,
+      );
+
+      // Then
+      expect(JSON.stringify(result.data)).toContain(heldSentence);
+    },
+  );
+
+  it("Given a held created agent, When run waiting, Then the held sentence is on stderr before the wait ends", async () => {
+    // Given
+    createAgent.mockResolvedValue({ ...snapshot, heldNotice: heldSentence });
+    let finish: (state: unknown) => void = () => {};
+    let markStarted: () => void = () => {};
+    const waitStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    waitForFinish.mockImplementation(() => {
+      markStarted();
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+
+    // When
+    let settled = false;
+    const running = runRunCommand(
+      "do something",
+      { provider: "omp", workspace: "ws-1", daemonTarget },
+      {} as never,
+    ).finally(() => {
+      settled = true;
+    });
+    await waitStarted;
+
+    // Then
+    expect(stderr.join("\n")).toContain(heldSentence);
+    expect(settled).toBe(false);
+    finish({ status: "idle", final: snapshot });
+    await expect(running).resolves.toMatchObject({ data: { status: "completed" } });
+  });
+
+  it("Given a created agent without a held notice, When run with or without --no-wait, Then no held sentence prints", async () => {
+    // Given
+    createAgent.mockResolvedValue(snapshot);
+    waitForFinish.mockResolvedValue({ status: "idle", final: snapshot });
+
+    // When
+    const noWait = await runRunCommand(
+      "do something",
+      { provider: "omp", workspace: "ws-1", wait: false, daemonTarget },
+      {} as never,
+    );
+    const waited = await runRunCommand(
+      "do something",
+      { provider: "omp", workspace: "ws-1", daemonTarget },
+      {} as never,
+    );
+
+    // Then
+    expect(JSON.stringify([noWait.data, waited.data])).not.toContain("Held by the working cap");
+    expect(stderr.join("\n")).not.toContain("Held by the working cap");
+  });
+});
