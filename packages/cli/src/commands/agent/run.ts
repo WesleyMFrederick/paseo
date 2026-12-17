@@ -100,6 +100,7 @@ export interface AgentRunResult {
   provider: string;
   cwd: string;
   title: string | null;
+  heldNotice?: string;
 }
 
 /** Schema for agent run output */
@@ -186,7 +187,7 @@ function buildRunWorkspaceSource(options: AgentRunOptions, cwd: string) {
 }
 
 function toRunResult(
-  agent: AgentSnapshotPayload,
+  agent: AgentSnapshotPayload & { heldNotice?: string },
   statusOverride?: AgentRunResult["status"],
 ): AgentRunResult {
   return {
@@ -195,6 +196,7 @@ function toRunResult(
     provider: agent.provider,
     cwd: agent.cwd,
     title: agent.title,
+    ...(!statusOverride && agent.heldNotice ? { heldNotice: agent.heldNotice } : {}),
   };
 }
 
@@ -613,6 +615,20 @@ async function resolveRunWorkspace(
   return { id: result.workspace.id, cwd: result.workspace.workspaceDirectory ?? cwd };
 }
 
+function runThinkingOption(value: string | undefined) {
+  const thinkingOptionId = value?.trim();
+  if (value !== undefined && !thinkingOptionId) {
+    const error: CommandError = {
+      code: "INVALID_THINKING_OPTION",
+      message: "--thinking cannot be empty",
+      details:
+        'Provide a thinking option ID. Use "paseo provider models <provider> --thinking" to list valid IDs.',
+    };
+    throw error;
+  }
+  return thinkingOptionId;
+}
+
 export async function runRunCommand(
   prompt: string,
   options: AgentRunOptions,
@@ -632,16 +648,7 @@ export async function runRunCommand(
   try {
     // Resolve working directory
     const cwd = options.cwd ?? process.cwd();
-    const thinkingOptionId = options.thinking?.trim();
-    if (options.thinking !== undefined && !thinkingOptionId) {
-      const error: CommandError = {
-        code: "INVALID_THINKING_OPTION",
-        message: "--thinking cannot be empty",
-        details:
-          'Provide a thinking option ID. Use "paseo provider models <provider> --thinking" to list valid IDs.',
-      };
-      throw error;
-    }
+    const thinkingOptionId = runThinkingOption(options.thinking);
 
     const images = loadRunImages(options.image);
 
@@ -746,6 +753,7 @@ export async function runRunCommand(
       labels: Object.keys(labels).length > 0 ? labels : undefined,
       ...(providerOptions ? { providerOptions } : {}),
     });
+    if (agent.heldNotice) console.error(agent.heldNotice);
 
     // Default run behavior is foreground: wait for completion unless --no-wait is set.
     if (waitsForFinish(options)) {
