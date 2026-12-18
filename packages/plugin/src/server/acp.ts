@@ -5,6 +5,7 @@ import type {
   ProviderCatalogOptions,
   ProviderCatalogRefreshMode,
   ProviderCommand,
+  McpToolIdentity,
   ProviderConfigState,
   ProviderError,
   ProviderMode,
@@ -15,6 +16,8 @@ import type {
   ProviderToolCallDetail,
 } from "./provider.js";
 import { createAcpProviderConnection } from "./acp-internal/connection.js";
+
+export { parseMcpToolName } from "@getpaseo/protocol/mcp-tool-name";
 
 interface RunAcpProviderBaseOptions {
   id: string;
@@ -70,6 +73,13 @@ export interface AcpOptions {
    * as ready once this long passes without a history update.
    */
   loadReplayQuietPeriodMs?: number;
+  /**
+   * Predicate deciding whether a tool call belongs in the session's timeline, asked once per call
+   * on its first update. An excluded call still backs permission requests, but adds no timeline
+   * row, does not end the streamed message, does not clear `lastAssistantMessage`, and does not
+   * keep the turn open. Defaults to all tool calls.
+   */
+  includeToolCall?: (toolCall: AcpToolCallSnapshot) => boolean;
   /**
    * Keep a turn open after `end_turn` while qualifying tool calls are still running,
    * settling once those tools finish and the agent finishes its follow-up reply.
@@ -133,6 +143,11 @@ export type AcpConfigChange =
 export interface AcpToolCallSnapshot {
   id: string;
   name?: string;
+  /**
+   * The MCP tool this call goes to. Paseo reads it from a `name` spelled `mcp__server__tool`,
+   * `mcp_server_tool` or `server.tool` for a server it supplied to the session.
+   */
+  mcp?: McpToolIdentity;
   title: string;
   kind?: string;
   status: "pending" | "in_progress" | "completed" | "failed";

@@ -232,6 +232,7 @@ function createSessionForWorkspaceGitWatchTests(options?: {
         ) ?? null,
     }),
     agentStorage: createStub<SessionOptions["agentStorage"]>({
+      onRecordChange: () => () => {},
       listAll: async () => [],
       listActive: async () => [],
       listByWorkspaces: async () => [],
@@ -810,6 +811,7 @@ describe("workspace git watch in-use filter", () => {
         ]),
         workspaceGitWatchCache: cache,
         flushRuntimeMetrics: vi.fn(),
+        suspendGapDetector: { start: vi.fn() },
         logger: { warn: vi.fn() },
       }),
     );

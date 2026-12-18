@@ -132,7 +132,8 @@ export const FOCUSED_PANE_PLACEMENT: WorkspaceTabPlacement = { mode: "focused" }
 export const AMBIENT_PLACEMENT: WorkspaceTabPlacement = { mode: "ambient" };
 
 export interface WorkspaceTabInsertionPosition {
-  afterTabId: string;
+  afterTabId?: string;
+  atIndex?: number;
 }
 
 interface OpenTabInLayoutInput {
@@ -282,6 +283,7 @@ export interface WorkspaceTabSnapshot {
   agentsHydrated: boolean;
   terminalsHydrated: boolean;
   activeAgentIds: Iterable<string>;
+  /** In the order their tabs open: oldest agent first. */
   autoOpenAgentIds: Iterable<string>;
   foreignAgentIds?: Iterable<string>;
   knownTerminalIds?: Iterable<string>;
@@ -868,10 +870,16 @@ function insertTabIntoPane(
       nextTabs = node.pane.tabs.map((tab, index) => (index === existingIndex ? input.tab : tab));
     } else {
       nextTabs = [...node.pane.tabs];
-      const afterIndex = nextTabs.findIndex(
-        (tab) => tab.tabId === input.insertionPosition?.afterTabId,
-      );
-      nextTabs.splice(afterIndex >= 0 ? afterIndex + 1 : nextTabs.length, 0, input.tab);
+      const afterIndex = input.insertionPosition?.afterTabId
+        ? nextTabs.findIndex((tab) => tab.tabId === input.insertionPosition?.afterTabId)
+        : -1;
+      let insertAt = nextTabs.length;
+      if (afterIndex >= 0) {
+        insertAt = afterIndex + 1;
+      } else if (input.insertionPosition?.atIndex !== undefined) {
+        insertAt = Math.max(0, Math.min(input.insertionPosition.atIndex, nextTabs.length));
+      }
+      nextTabs.splice(insertAt, 0, input.tab);
     }
     return {
       kind: "pane",
@@ -2578,8 +2586,8 @@ function addMissingEntityTabs(input: {
     currentEntityTabs.filter(isTerminalTab).map((tab) => tab.target.terminalId),
   );
 
-  const sortedAutoOpenAgentIds = [...autoOpenAgentIds].sort();
-  for (const agentId of sortedAutoOpenAgentIds) {
+  // The snapshot lists agents in creation order, so new tabs keep that order.
+  for (const agentId of autoOpenAgentIds) {
     if (currentAgentIds.has(agentId)) {
       continue;
     }

@@ -17,6 +17,7 @@ import { hideDeveloperToasts } from "../../app/e2e/support/developer-ui.mjs";
 import { runProfileJourney, accountFixture } from "./browser-profiles.electron.mjs";
 import { runAppearanceFontSizeRegression } from "./appearance-font-size.electron.mjs";
 import { runAdaptiveThemeRegression } from "./appearance-theme.electron.mjs";
+import { runCompactComposerRegression } from "./compact-composer.electron.mjs";
 import { runSettingsScrollRegression } from "./settings-scroll.electron.mjs";
 import { buildFillFixture, verifyReactFormFill } from "./browser-fill.electron.mjs";
 import {
@@ -24,9 +25,12 @@ import {
   FOCUS_FIXTURE_PATH,
   runBrowserFocusIsolationRegression,
 } from "./browser-focus.electron.mjs";
+import { runBrowserPermissionsRegression } from "./browser-permissions.electron.mjs";
+import { runBrowserTabDragRegression } from "./browser-tab-drag.electron.mjs";
 import { runSettingsMemoryRegression } from "./settings-memory.electron.mjs";
 
 import { seedPluginLinks, runPluginLinksRegression } from "./plugin-links.electron.mjs";
+import { runWorkspaceSwitcherDesktopRegression } from "./workspace-switcher.electron.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(scriptDir, "..");
@@ -47,22 +51,31 @@ function assert(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-async function reservePort() {
-  return await new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      server.close((error) => {
-        if (error) return reject(error);
-        if (!address || typeof address === "string") {
-          return reject(new Error("Failed to reserve a local port"));
-        }
-        resolve(address.port);
+// Holds every listener until all are bound, so the ports differ from each other. The kernel can
+// hand a released port to the next bind on port 0, so nothing in this process may bind port 0
+// between this call and the children binding these ports.
+async function reservePorts(count) {
+  const servers = [];
+  try {
+    for (let index = 0; index < count; index += 1) {
+      const server = net.createServer();
+      server.unref();
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
       });
+      servers.push(server);
+    }
+    return servers.map((server) => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Failed to reserve a local port");
+      }
+      return address.port;
     });
-  });
+  } finally {
+    await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+  }
 }
 
 async function waitForPort(port, label, processInfo) {
@@ -231,11 +244,21 @@ async function waitForDesktopStatus(page) {
   );
 }
 
-async function settleDesktopStartup(page) {
+async function settleDesktopStartup(page, { approveSeededPlugin = false } = {}) {
   // The plugin-links regression adds a second host with the same workspace IDs.
   await expect(
     page.getByTestId(/^sidebar-workspace-row-.*:desktop-browser-original$/).first(),
   ).toBeVisible({ timeout: desktopStartupTimeoutMs });
+  if (approveSeededPlugin) {
+    const approvalPrompt = page.getByTestId("plugin-execution-approval");
+    await expect(approvalPrompt).toBeVisible({ timeout: desktopStartupTimeoutMs });
+    await expect(page.getByTestId("plugin-execution-approval-plugin")).toContainText("link-check");
+    await approvalPrompt.getByRole("button", { name: "Allow", exact: true }).click();
+    await expect(approvalPrompt).toBeHidden();
+  }
+  await expect(page.getByRole("button", { name: "Plugin links QA", exact: true })).toBeVisible({
+    timeout: desktopStartupTimeoutMs,
+  });
   // The dev launcher supplies its package directory as an open-project request.
   // Before the local host connects, that request opens the connection prompt.
   // Finish startup before exercising the unrelated Settings/browser workflows.
@@ -247,6 +270,7 @@ async function settleDesktopStartup(page) {
 }
 
 const CSP_PAGE_PATH = "/csp-no-eval";
+const UPLOAD_FIXTURE_PATH = "/upload-fixture";
 
 async function startTargetPage() {
   const fillFixture = await buildFillFixture();
@@ -268,6 +292,19 @@ async function startTargetPage() {
     if (request.url === FOCUS_FIXTURE_PATH) {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(focusFixture);
+      return;
+    }
+    if (request.url === UPLOAD_FIXTURE_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(`<!doctype html>
+        <html>
+          <head><title>Upload fixture</title></head>
+          <body>
+            <h1>Upload fixture</h1>
+            <label for="file-upload">File upload</label>
+            <input id="file-upload" type="file" />
+          </body>
+        </html>`);
       return;
     }
     if (request.url === CSP_PAGE_PATH) {
@@ -385,11 +422,17 @@ async function callBrowserTool(client, name, args = {}) {
   return mcpPayload(await client.callTool({ name, args }), name);
 }
 
-async function connectBrowserToolClient(daemonPort, callerAgentId) {
+function readLocalCredentialHeaders(paseoHome) {
+  const token = fs.readFileSync(path.join(paseoHome, "local-credential"), "utf8").trim();
+  return { headers: { Authorization: `Bearer ${token}` } };
+}
+
+async function connectBrowserToolClient(daemonPort, paseoHome, callerAgentId) {
   const transport = new StreamableHTTPClientTransport(
     new URL(
       `http://127.0.0.1:${daemonPort}/mcp/agents?callerAgentId=${encodeURIComponent(callerAgentId)}`,
     ),
+    { requestInit: readLocalCredentialHeaders(paseoHome) },
   );
   return experimental_createMCPClient({ transport });
 }
@@ -554,9 +597,92 @@ async function verifyEvaluateOnPageWithoutUnsafeEval(client, targetUrl) {
   }
 }
 
-async function createCallerAgent(daemonPort, workspaceId = workspaceIds[0]) {
+async function verifyLocalUploadContainment({ client, targetUrl, workspaceDir, runtimeDir }) {
+  const allowedPath = path.join(workspaceDir, "allowed-upload.txt");
+  const outsideDir = path.join(runtimeDir, "outside-upload-target");
+  const outsideFile = path.join(outsideDir, "outside.txt");
+  const outsideLink = path.join(workspaceDir, "outside-link.txt");
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(allowedPath, "workspace-upload-ok");
+  fs.writeFileSync(outsideFile, "outside-content");
+  fs.symlinkSync(outsideFile, outsideLink);
+
+  let browserId = null;
+  try {
+    const created = await callBrowserTool(client, "browser_new_tab", {
+      url: new URL(UPLOAD_FIXTURE_PATH, targetUrl).href,
+    });
+    browserId = created.browserId;
+    assert(
+      typeof browserId === "string",
+      "browser_new_tab returned no browserId for upload fixture",
+    );
+    await callBrowserTool(client, "browser_wait", {
+      browserId,
+      text: "Upload fixture",
+      timeoutMs: 15_000,
+    });
+    const snapshot = await callBrowserTool(client, "browser_snapshot", { browserId });
+    const refMatch = snapshot.snapshot.match(/File upload"[^\n]*ref=(@e\d+)/);
+    assert(
+      refMatch,
+      `Could not find file input ref in upload fixture snapshot:\n${snapshot.snapshot}`,
+    );
+    const ref = refMatch[1];
+
+    const uploaded = await callBrowserTool(client, "browser_upload", {
+      browserId,
+      ref,
+      filePaths: ["allowed-upload.txt"],
+    });
+    assert(
+      uploaded.filePaths.length === 1,
+      `Expected 1 uploaded file, got ${JSON.stringify(uploaded)}`,
+    );
+    const readAllowed = await callBrowserTool(client, "browser_evaluate", {
+      browserId,
+      function:
+        "async () => await document.getElementById('file-upload')?.files?.[0]?.text() ?? null",
+    });
+    assert(
+      JSON.parse(readAllowed.resultJson) === "workspace-upload-ok",
+      `Expected uploaded workspace file contents, got ${readAllowed.resultJson}`,
+    );
+
+    await callBrowserTool(client, "browser_evaluate", {
+      browserId,
+      function: "() => { document.getElementById('file-upload').value = ''; return true; }",
+    });
+    const rejected = await client.callTool({
+      name: "browser_upload",
+      args: { browserId, ref, filePaths: ["outside-link.txt"] },
+    });
+    assert(
+      rejected.structuredContent?.ok === false &&
+        rejected.structuredContent?.error?.code === "browser_unsupported",
+      `Expected outside-workspace symlink upload to be rejected, got ${JSON.stringify(rejected.structuredContent)}`,
+    );
+    const remainingFiles = await callBrowserTool(client, "browser_evaluate", {
+      browserId,
+      function: "() => document.getElementById('file-upload')?.files?.length ?? -1",
+    });
+    assert(
+      JSON.parse(remainingFiles.resultJson) === 0,
+      `Expected file input to stay empty after rejected symlink upload, got ${remainingFiles.resultJson}`,
+    );
+    return { allowedUpload: "passed", outsideSymlinkRejected: "passed" };
+  } finally {
+    if (browserId) await callBrowserTool(client, "browser_close_tab", { browserId });
+    fs.rmSync(allowedPath, { force: true });
+    fs.rmSync(outsideLink, { force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+}
+
+async function createCallerAgent(daemonPort, paseoHome, workspaceId = workspaceIds[0]) {
   const transport = new StreamableHTTPClientTransport(
     new URL(`http://127.0.0.1:${daemonPort}/mcp/agents`),
+    { requestInit: readLocalCredentialHeaders(paseoHome) },
   );
   const client = await experimental_createMCPClient({ transport });
   try {
@@ -669,9 +795,10 @@ async function clickGuestElement(page, client, browserId, selector) {
 }
 
 async function selectDeviceSize(page, label) {
-  await page.locator('[aria-label="Device size"]').click();
-  const item = page.getByText(label, { exact: true });
-  await item.waitFor({ state: "visible", timeout: timeoutMs });
+  const trigger = page.getByLabel("Device size", { exact: true });
+  const item = page.getByRole("menuitem", { name: label, exact: true });
+  await trigger.click();
+  await item.click({ trial: true, timeout: timeoutMs });
   const rect = await item.boundingBox();
   assert(rect, `Device size menu item ${label} had no bounds`);
   const clip = {
@@ -685,9 +812,9 @@ async function selectDeviceSize(page, label) {
   await item.waitFor({ state: "hidden", timeout: timeoutMs });
   const closedPixels = await page.screenshot({ clip });
 
-  await page.locator('[aria-label="Device size"]').click();
-  await item.waitFor({ state: "visible", timeout: timeoutMs });
-  await page.mouse.click(rect.x + rect.width / 2, rect.y + rect.height / 2);
+  await trigger.click();
+  // The reopened menu renders off-screen while measuring. Click its current position after layout.
+  await item.click({ timeout: timeoutMs });
   await page.keyboard.press("Escape");
   return !openPixels.equals(closedPixels);
 }
@@ -1076,6 +1203,23 @@ async function runRegression({
     { id: browserId, webContentsId: firstGuest.webContentsId },
     { timeout: timeoutMs },
   );
+  const parkedAppRegions = await page.evaluate((id) => {
+    const surface = document.querySelector(`[data-paseo-browser-surface="${id}"]`);
+    const webview = document.querySelector(`[data-paseo-browser-id="${id}"]`);
+    const shadowIframe = webview?.shadowRoot?.querySelector("iframe") ?? null;
+    return [surface, webview, shadowIframe]
+      .filter((node) => node instanceof Element)
+      .map((node) => ({
+        tag: node.tagName,
+        appRegion: getComputedStyle(node).getPropertyValue("-webkit-app-region"),
+      }))
+      .filter((entry) => entry.appRegion !== "none");
+  }, browserId);
+  if (parkedAppRegions.length > 0) {
+    failures.push(
+      `parked browser webview must emit no window app-regions: ${JSON.stringify(parkedAppRegions)}`,
+    );
+  }
   try {
     await callBrowserTool(client, "browser_screenshot", { browserId });
   } catch (error) {
@@ -1399,17 +1543,12 @@ async function main() {
   const workspaceRoot = path.join(runtimeDir, "workspaces");
   fs.mkdirSync(paseoHome, { recursive: true });
 
-  const [daemonPort, expoPort, cdpPort, inspectorPort, remotePort] = await Promise.all([
-    reservePort(),
-    reservePort(),
-    reservePort(),
-    reservePort(),
-    reservePort(),
-  ]);
+  // The target page binds port 0, so it starts before the ports are reserved.
+  const target = await startTargetPage();
+  const [daemonPort, expoPort, cdpPort, inspectorPort, remotePort] = await reservePorts(5);
   const listen = `127.0.0.1:${daemonPort}`;
   // The profile journey needs two workspaces in one project; the other regressions do not mind.
   seedPaseoHome(paseoHome, listen, workspaceRoot, true);
-  const target = await startTargetPage();
   seedPluginLinks(paseoHome, workspaceIds[0], target.url, workspaceIds[1]);
   const remoteHome = path.join(runtimeDir, "remote-home");
   seedPaseoHome(remoteHome, `127.0.0.1:${remotePort}`, path.join(runtimeDir, "remote-workspaces"));
@@ -1495,7 +1634,7 @@ async function main() {
         ? ["-a", "--server-args=-screen 0 1280x800x24", ...desktopArgs]
         : desktopArgs;
     let desktop;
-    async function launchDesktop() {
+    async function launchDesktop({ approveSeededPlugin = false } = {}) {
       desktop = spawnLogged(
         "desktop",
         desktopCommand,
@@ -1521,13 +1660,13 @@ async function main() {
       const opened = await waitForAppPage(browser, expoPort);
       await hideDeveloperToasts(opened);
       const openedStatus = await waitForDesktopStatus(opened);
-      await settleDesktopStartup(opened);
+      await settleDesktopStartup(opened, { approveSeededPlugin });
       return { page: opened, status: openedStatus };
     }
-    const { page, status } = await launchDesktop();
+    const { page, status } = await launchDesktop({ approveSeededPlugin: true });
     async function checkProfiles() {
-      const caller = await createCallerAgent(daemonPort);
-      const profileClient = await connectBrowserToolClient(daemonPort, caller);
+      const caller = await createCallerAgent(daemonPort, paseoHome);
+      const profileClient = await connectBrowserToolClient(daemonPort, paseoHome, caller);
       const inspect = (expression) => evaluateDesktopWindow(inspectorPort, expression);
       try {
         return await runProfileJourney({
@@ -1579,6 +1718,7 @@ async function main() {
         url: target.url,
         artifactDir,
         externalOpenLog,
+        evaluateMain: (expression) => evaluateDesktopWindow(inspectorPort, expression),
       });
     const checkFocusIsolation = (browserClient, callerAgentId, typingAgent) =>
       runBrowserFocusIsolationRegression({
@@ -1593,16 +1733,73 @@ async function main() {
         resizeWindow: (size) => resizeDesktopWindow(inspectorPort, size),
         evaluateMain: (expression) => evaluateDesktopWindow(inspectorPort, expression),
       });
+    const checkPermissions = (browserClient) =>
+      runBrowserPermissionsRegression({
+        page,
+        call: (name, args) => callBrowserTool(browserClient, name, args),
+        serverId: status.serverId,
+        targetUrl: target.url,
+        browserWorkspaceId: workspaceIds[0],
+      });
+    const checkTabDrag = async () => {
+      const workspaceId = workspaceIds[2];
+      const agentId = await createCallerAgent(daemonPort, paseoHome, workspaceId);
+      const dragClient = await connectBrowserToolClient(daemonPort, paseoHome, agentId);
+      try {
+        return await runBrowserTabDragRegression({
+          page,
+          call: (name, args) => callBrowserTool(dragClient, name, args),
+          evaluateMain: (expression) => evaluateDesktopWindow(inspectorPort, expression),
+          resizeWindow: (size) => resizeDesktopWindow(inspectorPort, size),
+          serverId: status.serverId,
+          workspaceId,
+          agentId,
+          targetUrl: target.url,
+          artifactDir,
+        });
+      } finally {
+        await dragClient.close();
+      }
+    };
+    if (process.env.PASEO_DESKTOP_BROWSER_TAB_DRAG_ONLY === "1") {
+      const tabDrag = await checkTabDrag();
+      writeJson(path.join(artifactDir, "result.json"), { tabDrag });
+      console.log("Tab drag over a browser pane regression passed.");
+      return;
+    }
+    if (process.env.PASEO_DESKTOP_BROWSER_PERMISSIONS_ONLY === "1") {
+      const callerAgentId = await createCallerAgent(daemonPort, paseoHome);
+      client = await connectBrowserToolClient(daemonPort, paseoHome, callerAgentId);
+      const permissions = await checkPermissions(client);
+      writeJson(path.join(artifactDir, "result.json"), { permissions });
+      console.log("Desktop browser permissions regression passed.");
+      return;
+    }
     if (process.env.PASEO_DESKTOP_BROWSER_FOCUS_ONLY === "1") {
-      const callerAgentId = await createCallerAgent(daemonPort);
+      const callerAgentId = await createCallerAgent(daemonPort, paseoHome);
       const typingAgent = {
         workspaceId: workspaceIds.at(-1),
-        agentId: await createCallerAgent(daemonPort, workspaceIds.at(-1)),
+        agentId: await createCallerAgent(daemonPort, paseoHome, workspaceIds.at(-1)),
       };
-      client = await connectBrowserToolClient(daemonPort, callerAgentId);
+      client = await connectBrowserToolClient(daemonPort, paseoHome, callerAgentId);
       const focusIsolation = await checkFocusIsolation(client, callerAgentId, typingAgent);
       writeJson(path.join(artifactDir, "result.json"), { focusIsolation });
       console.log("Desktop browser focus isolation regression passed.");
+      return;
+    }
+    if (process.env.PASEO_DESKTOP_WORKSPACE_SWITCHER_ONLY === "1") {
+      const callerAgentId = await createCallerAgent(daemonPort, paseoHome);
+      client = await connectBrowserToolClient(daemonPort, paseoHome, callerAgentId);
+      const workspaceSwitcher = await runWorkspaceSwitcherDesktopRegression({
+        page,
+        call: (name, args) => callBrowserTool(client, name, args),
+        serverId: status.serverId,
+        workspaceIds,
+        targetUrl: new URL(FOCUS_FIXTURE_PATH, target.url).toString(),
+        evaluateMain: (expression) => evaluateDesktopWindow(inspectorPort, expression),
+      });
+      writeJson(path.join(artifactDir, "result.json"), { workspaceSwitcher });
+      console.log("Desktop workspace switcher Electron regression passed.");
       return;
     }
     if (process.env.PASEO_DESKTOP_PLUGIN_LINKS_ONLY === "1") {
@@ -1631,12 +1828,12 @@ async function main() {
     const adaptiveTheme = await runAdaptiveThemeRegression(artifactDir);
     await runAppearanceFontSizeRegression(page);
 
-    const callerAgentId = await createCallerAgent(daemonPort);
+    const callerAgentId = await createCallerAgent(daemonPort, paseoHome);
     const typingAgent = {
       workspaceId: workspaceIds.at(-1),
-      agentId: await createCallerAgent(daemonPort, workspaceIds.at(-1)),
+      agentId: await createCallerAgent(daemonPort, paseoHome, workspaceIds.at(-1)),
     };
-    client = await connectBrowserToolClient(daemonPort, callerAgentId);
+    client = await connectBrowserToolClient(daemonPort, paseoHome, callerAgentId);
     const report = await runRegression({
       page,
       client,
@@ -1647,9 +1844,29 @@ async function main() {
       typingAgent,
       artifactDir,
     });
+    const localUploadContainment = await verifyLocalUploadContainment({
+      client,
+      targetUrl: target.url,
+      workspaceDir: path.join(workspaceRoot, "workspace-1"),
+      runtimeDir,
+    });
     const focusIsolation = await checkFocusIsolation(client, callerAgentId, typingAgent);
+    const workspaceSwitcher = await runWorkspaceSwitcherDesktopRegression({
+      page,
+      call: (name, args) => callBrowserTool(client, name, args),
+      serverId: status.serverId,
+      workspaceIds,
+      targetUrl: new URL(FOCUS_FIXTURE_PATH, target.url).toString(),
+      evaluateMain: (expression) => evaluateDesktopWindow(inspectorPort, expression),
+    });
+    const permissions = await checkPermissions(client);
     const pluginLinks = await checkPluginLinks();
-    const routingClient = await connectBrowserToolClient(daemonPort, typingAgent.agentId);
+    const tabDrag = await checkTabDrag();
+    const routingClient = await connectBrowserToolClient(
+      daemonPort,
+      paseoHome,
+      typingAgent.agentId,
+    );
     try {
       await verifyBrowserHostRouting({
         page,
@@ -1660,15 +1877,29 @@ async function main() {
     } finally {
       await routingClient.close();
     }
+    await page.getByTestId(`workspace-tab-agent_${typingAgent.agentId}`).click();
+    const originalWindowSize = await resizeDesktopWindow(inspectorPort, {
+      width: 520,
+      height: 800,
+    });
+    try {
+      await runCompactComposerRegression(page);
+    } finally {
+      await resizeDesktopWindow(inspectorPort, originalWindowSize);
+    }
     // Last: the profile journey relaunches Electron.
     const profiles = await checkProfiles();
     writeJson(path.join(artifactDir, "result.json"), {
       ...report,
+      localUploadContainment,
       focusIsolation,
+      workspaceSwitcher,
+      permissions,
       settingsMemory,
       pluginLinks,
       adaptiveTheme,
       browserHostRouting: "passed",
+      tabDrag,
       profiles,
     });
     console.log(

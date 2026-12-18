@@ -2,11 +2,13 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
+import { openDaemonDatabase } from "../../database/index.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
+  agentMessageQueueSchema,
   createAgentMessageDelivery,
-  createJsonAgentMessageQueueStore,
   createMemoryAgentMessageQueueStore,
-  parseAgentMessages,
+  createSqliteAgentMessageQueueStore,
   type AgentMessageQueueStore,
 } from "./index.js";
 import type { WorkingAgent } from "../thread-queue/decide.js";
@@ -73,8 +75,6 @@ function createRecipient(
     /** Absent: the line gets no rule at all, as today. */
     withRule?: boolean;
     store?: AgentMessageQueueStore;
-    /** The manager refuses an admitted dispatch with this error; undefined lets it through. */
-    refuse?: () => Error | undefined;
   } = {},
 ) {
   const clock = createClock();
@@ -98,8 +98,6 @@ function createRecipient(
     },
     dispatch: async (request) => {
       if (!request.admit()) throw new Error("The prompt was not admitted");
-      const refusal = options.refuse?.();
-      if (refusal) throw refusal;
       sent.push(request.messageIds);
       running = true;
       return "turn_started";
@@ -318,7 +316,7 @@ test('False closed notice: Given a recipient held by the rule, When its parent w
   expect(waitEnded).toBe(true);
 });
 
-test("Given messages held by the rule, When a person sends a direct prompt, Then the held messages ride along in the same prompt", async () => {
+test("Given messages held by the rule, When a person sends a direct prompt, Then the prompt runs alone and the held messages go out once the turn ends and the rule says yes", async () => {
   const line = createRecipient();
   const held = track((await line.send("queue", "report")).dispatched);
   await line.tick();
@@ -334,23 +332,16 @@ test("Given messages held by the rule, When a person sends a direct prompt, Then
   );
   await settle();
 
-  expect(parseAgentMessages(prompts[0] ?? "")?.map(({ id }) => id)).toEqual(["report", "person"]);
+  expect(prompts).toEqual(["person"]);
+  expect(held.status).toBe("pending");
+  expect(await line.queued()).toEqual(["report"]);
+
+  line.allow(true);
+  await line.endTurn();
+  await line.tick();
+  expect(line.sent).toEqual([["report"]]);
   expect(held.status).toBe("resolved");
   expect(await line.queued()).toEqual([]);
-});
-
-test("Given a dispatch that throws a plain error, When the batch is dropped, Then onDiscard names the recipient and the dropped message ids", async () => {
-  const line = createRecipient({ refuse: () => new Error("provider exploded") });
-  line.allow(true);
-  const first = track((await line.send("queue", "a")).dispatched);
-  const second = track((await line.send("queue", "b")).dispatched);
-
-  await line.tick();
-
-  expect(first.status).toBe("rejected");
-  expect(second.status).toBe("rejected");
-  expect(await line.queued()).toEqual([]);
-  expect(line.discards).toEqual([{ recipientId: "recipient", messageIds: ["a", "b"] }]);
 });
 
 test("Given no thread-queue rule, When messages reach an idle recipient, Then the line delivers as it does today", async () => {
@@ -368,9 +359,15 @@ test("Given no thread-queue rule, When messages reach an idle recipient, Then th
   expect(line.discards).toEqual([]);
 });
 
-/** One daemon over the queue files in `paseoHome`, with a fake rule. Open another to restart it. */
+/** One daemon over the queue database in `paseoHome`, with a fake rule. Open another to restart it. */
 function openDaemon(paseoHome: string) {
-  const store = createJsonAgentMessageQueueStore(paseoHome);
+  const database = openDaemonDatabase({
+    path: join(paseoHome, "paseo.db"),
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
+  onTestFinished(() => database.close());
+  const store = createSqliteAgentMessageQueueStore(database);
   const timers = new Set<() => void>();
   const asks: Ask[] = [];
   const sent: Array<readonly string[]> = [];

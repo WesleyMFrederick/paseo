@@ -1,11 +1,17 @@
 import { AgentStorage } from "../agent/agent-storage.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+import {
+  agentMessageQueueSchema,
+  createSqliteAgentMessageQueueStore,
+} from "../agent/agent-messages/index.js";
+import { openDaemonDatabase } from "../database/index.js";
 import { createDaemonTestContext, type DaemonTestContext } from "../test-utils/index.js";
+import { readLocalCredential } from "../local-credential.js";
 import type { PersistenceHandle } from "@getpaseo/protocol/messages";
 
 function tmpCwd(): string {
@@ -70,7 +76,7 @@ describe("daemon restart resume", () => {
 // These run in separate OS processes so SIGKILL cannot invoke daemon shutdown hooks.
 import { fork, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { readFile, mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -149,6 +155,11 @@ test.each([false, true])(
       await mcp.connect(
         new StreamableHTTPClientTransport(
           new URL(`http://127.0.0.1:${first.port}/mcp/agents?callerAgentId=${parent.id}`),
+          {
+            requestInit: {
+              headers: { Authorization: `Bearer ${readLocalCredential(first.paseoHome)!}` },
+            },
+          },
         ),
       );
       const result = await mcp.callTool({
@@ -372,12 +383,17 @@ async function readSavedQueue(
   paseoHome: string,
   agentId: string,
 ): Promise<Array<{ text: string; held: boolean; attachments: unknown[] }>> {
+  const dbPath = path.join(paseoHome, "paseo.db");
+  if (!existsSync(dbPath)) return [];
+  const database = openDaemonDatabase({
+    path: dbPath,
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
   try {
-    const file = path.join(paseoHome, "agent-queues", `${agentId}.json`);
-    return JSON.parse(await readFile(file, "utf8")).items;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    return await createSqliteAgentMessageQueueStore(database).listByRecipient(agentId);
+  } finally {
+    database.close();
   }
 }
 async function readAllPrompts(root: string): Promise<string[]> {
@@ -393,8 +409,15 @@ async function promptsContaining(root: string, text: string): Promise<string[]> 
 async function createBusyAgent(client: DaemonClient, paseoHome: string, cwd: string) {
   const agent = await client.createAgent({ provider: "claude", cwd, modeId: "full-access" });
   await client.sendMessage(agent.id, "HOLD_CHILD");
-  const storage = new AgentStorage(path.join(paseoHome, "agents"), createTestLogger());
-  await expect.poll(async () => (await storage.get(agent.id))?.lastStatus, SETTLE).toBe("running");
+  // A fresh AgentStorage per poll, so its in-memory cache does not hide disk updates.
+  await expect
+    .poll(
+      async () =>
+        (await new AgentStorage(path.join(paseoHome, "agents"), createTestLogger()).get(agent.id))
+          ?.lastStatus,
+      SETTLE,
+    )
+    .toBe("running");
   return agent.id;
 }
 async function withDaemons(
@@ -449,6 +472,11 @@ test.each([false, true])(
       await mcp.connect(
         new StreamableHTTPClientTransport(
           new URL(`http://127.0.0.1:${first.port}/mcp/agents?callerAgentId=${parent.id}`),
+          {
+            requestInit: {
+              headers: { Authorization: `Bearer ${readLocalCredential(first.paseoHome)!}` },
+            },
+          },
         ),
       );
       const sent = await mcp.callTool({
@@ -494,17 +522,26 @@ test("Stop holds the queue and its finish notice across a restart until the next
     await mcp.connect(
       new StreamableHTTPClientTransport(
         new URL(`http://127.0.0.1:${first.port}/mcp/agents?callerAgentId=${parent.id}`),
+        {
+          requestInit: {
+            headers: { Authorization: `Bearer ${readLocalCredential(first.paseoHome)!}` },
+          },
+        },
       ),
     );
     await mcp.callTool({
       name: "send_agent_prompt",
-      arguments: { agentId, prompt: "HELD_NOTE", notifyOnFinish: true },
+      arguments: {
+        agentId,
+        prompt: "HELD_NOTE respond with exactly: HELD_DONE",
+        notifyOnFinish: true,
+      },
     });
     await mcp.close();
     await client.cancelAgent(agentId);
     await expect
       .poll(() => readSavedQueue(first.paseoHome, agentId), SETTLE)
-      .toMatchObject([{ text: "HELD_NOTE", held: true }]);
+      .toMatchObject([{ text: "HELD_NOTE respond with exactly: HELD_DONE", held: true }]);
     await client.close();
     await stopFixture(first.child, false);
 
@@ -513,13 +550,24 @@ test("Stop holds the queue and its finish notice across a restart until the next
     expect(await readSavedQueue(second.paseoHome, agentId)).toMatchObject([{ held: true }]);
     await restarted.sendMessage(agentId, "NEXT_PROMPT respond with exactly: FOLLOW_UP_DONE");
 
-    // The only notice is for the turn that carried the held message.
+    // The new prompt runs alone first. The held message then runs once in its own turn, and the
+    // only finish notice is for that turn.
     await expect.poll(() => readPrompts(root), SETTLE).toHaveLength(1);
     await expect.poll(() => readSavedQueue(second.paseoHome, agentId), SETTLE).toEqual([]);
-    const prompts = await readAllPrompts(root);
-    const carried = prompts.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
-    expect(prompts[carried]).toContain("HELD_NOTE");
-    expect((await readPrompts(root))[0]).toContain("FOLLOW_UP_DONE");
+    const turns = (await readAllPrompts(root)).filter(
+      (prompt) => !prompt.includes("agent-notification"),
+    );
+    const next = turns.findIndex((prompt) => prompt.includes("NEXT_PROMPT"));
+    const heldTurns = turns.flatMap((prompt, index) =>
+      prompt.includes("HELD_NOTE") ? [index] : [],
+    );
+    expect(next).toBeGreaterThanOrEqual(0);
+    expect(turns[next]).not.toContain("HELD_NOTE");
+    expect(heldTurns).toHaveLength(1);
+    expect(heldTurns[0]).toBeGreaterThan(next);
+    const [notice] = await readPrompts(root);
+    expect(notice).toContain("HELD_DONE");
+    expect(notice).not.toContain("FOLLOW_UP_DONE");
   });
 }, 60000);
 
@@ -600,31 +648,30 @@ test("a message the saved timeline holds is not sent again after a crash mid-dis
     await client.close();
     await stopFixture(first.child, false);
     // What a daemon leaves when it dies after the provider took a queued message.
-    const queuesDir = path.join(first.paseoHome, "agent-queues");
-    await mkdir(queuesDir, { recursive: true });
-    await writeFile(
-      path.join(queuesDir, `${agent.id}.json`),
-      JSON.stringify({
-        version: 1,
-        nextSeq: 2,
-        items: [
-          {
-            id: "crashed-delivery",
-            recipientId: agent.id,
-            seq: 1,
-            enqueuedAt: new Date().toISOString(),
-            text,
-            attachments: [],
-            source: null,
-            unarchive: true,
-            clearPendingPermissions: false,
-            urgency: null,
-            held: false,
-            state: "dispatching",
-          },
-        ],
-      }),
-    );
+    expect(existsSync(path.join(first.paseoHome, "agent-queues"))).toBe(false);
+    const database = openDaemonDatabase({
+      path: path.join(first.paseoHome, "paseo.db"),
+      modules: [agentMessageQueueSchema],
+      logger: createTestLogger(),
+    });
+    try {
+      const store = createSqliteAgentMessageQueueStore(database);
+      await store.enqueue({
+        id: "crashed-delivery",
+        recipientId: agent.id,
+        enqueuedAt: new Date().toISOString(),
+        text,
+        attachments: [],
+        source: null,
+        unarchive: true,
+        clearPendingPermissions: false,
+        urgency: null,
+        held: false,
+      });
+      await store.markDispatching(agent.id, ["crashed-delivery"], new Date().toISOString());
+    } finally {
+      database.close();
+    }
 
     const second = await start();
     const restarted = await connect(second.port);

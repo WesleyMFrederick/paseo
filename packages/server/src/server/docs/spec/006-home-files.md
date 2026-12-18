@@ -19,13 +19,14 @@ Each entry names the functions that own the file and what the file is for. Any c
 - **`hub-credentials.json`** — hub sign-in credentials, owned by the `paseo hub` commands (command line tool `commands/hub/credentials.ts`). Known callers: command line tool
 - **`terminal-worker/{pid}.json`, `terminal-worker/closing-{recordId}.json`** — records of terminal worker processes, used to clean up leftover terminals. `writeTerminalWorkerRecord` writes a worker's record; `reapTerminalWorkers` reads records, retires them and can write a closing record; `retryUnconfirmedTerminalCleanup` retries closing records (`terminal/`). Known callers: terminal worker (its own record); worker (`worker-terminal-manager.ts` reaps). The supervisor and the desktop app's stop can reap leftover terminals; so can `paseo daemon stop` and `paseo daemon restart` with kill terminals. A stop that keeps terminals does not (`closeLeftoverTerminals`)
 - **`desktop-attachments/`** — files the desktop app attaches (`features/attachments.ts`); the worker serves it as client-readable content (`daemon-state-guard.ts`)
+- **`workspace-git-watch/settings.json`** — the switch for the Git watch in-use filter, written by hand or an outside tool. `createWorkspaceGitWatchSettingsReader` reads it every 30 seconds (`session/workspace-git-observer/workspace-git-watch-policy.ts`); see section [004](004-workspace-git-watch.md#In-Use%20Filter)
 - **`thread-queue/`** — see section [007](007-thread-queue-files.md): the settings and order files are written by an outside queue tool and read by the worker; the worker writes `state.json` (atomic replace) and appends `decisions.jsonl`
 
 **Other paths.** This section does not describe these: `agents/`, `agent-queues/`, `agent-requests/`, `creations/`, `finish-subscriptions.json`, `change-request-watches.json`, `schedules/`, `projects/`, `paseo.db`, `plugins/`, `plugin-settings/`, `cache/`, `runtime/`, `opencode-home/`, `models/`, `uploads/`, `paseo-attachments/`, `worktrees/`, `hosts.json`, `hub-relationship.json`, `push-tokens.json`, `terminal-worker/sock`, `terminal-worker.log`.
 
 ## Rules for Outside Tools
 
-- **Use the supported tool** — `config.json` changes go through the settings screen or `paseo daemon config` (or the other command line commands in its entry); hub credentials go through `paseo hub`. The two thread-queue input files are meant for a hand-written or third-party writer
+- **Use the supported tool** — `config.json` changes go through the settings screen or `paseo daemon config` (or the other command line commands in its entry); hub credentials go through `paseo hub`. The two thread-queue input files and `workspace-git-watch/settings.json` are meant for a hand-written or third-party writer
 - **Do not edit by hand** — the other files above, and the other paths
 - **Read whole files** — read an atomically replaced file in one call; for `paseo.pid` and the appended files, expect a partial last write
 - **Secret files** — `local-credential`, `daemon-keypair.json`, `hub-relationship`, `hub-credentials.json`, `hosts.json` (each also with a leading dot or a `.suffix`) and the `terminal-worker/` folder hold secrets; the server refuses client file access to them (`daemon-state-guard.ts`, `isBlanketBannedSecret`)
@@ -33,10 +34,11 @@ Each entry names the functions that own the file and what the file is for. Any c
 
 ## Version History
 
-This section is at 0.5.0.
+This section is at 0.6.0.
 
 | Version | Date       | Changes                                                                                                  |
 | ------- | ---------- | -------------------------------------------------------------------------------------------------------- |
+| 0.6.0   | 2026-12-18 | Git watch filter settings file                                                                           |
 | 0.5.0   | 2026-12-17 | Write-manner words cut; each file names its owner functions and purpose; heartbeat only touches the time |
 | 0.4.0   | 2026-12-17 | Keyed on functions with known callers by process; no claim on other paths                                |
 | 0.3.0   | 2026-12-17 | Rows rebuilt from every home path the source builds; server-only paths named                             |
