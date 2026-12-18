@@ -1,0 +1,64 @@
+# Paseo Server Living Specification
+
+**Version:** 0.1.0
+**Date:** 2026-12-17
+**Status:** Draft
+
+The server package is the Paseo daemon: it runs agents, stores their state under the Paseo home folder, and streams updates to clients over WebSocket. This spec states what the package guarantees on the fork's `dev` branch. It gives full contracts for the parts this fork adds or changes most, and a map for the rest.
+
+---
+
+## Constitution
+
+This specification is the canonical contract for `packages/server` in the fork `WesleyMFrederick/paseo`. It serves:
+
+1. **Agents that change the server** — read the section for the area before you edit it
+2. **Reviewers** — check a change against the section it touches
+3. **Outside tools** — read the file contracts before you read or write a file in the Paseo home folder
+
+### Spec Governance
+
+Five rules keep the spec canonical and current.
+
+| Rule          | Description                                                                    |
+| ------------- | ------------------------------------------------------------------------------ |
+| **Canonical** | When code and spec disagree, the pull request that finds it fixes one of them  |
+| **Living**    | A change to a stated behavior updates its section in the same pull request     |
+| **Cited**     | Each section names the source files that hold its behavior                     |
+| **Scoped**    | Map entries promise no contract; a full contract needs its own section         |
+| **Versioned** | Each change adds a change log row; a removed guarantee bumps the major version |
+
+The repo `docs/` folder owns system-wide facts. This spec links to it and never restates it.
+
+### Spec Sections
+
+Each section owns one topic.
+
+| #   | Section                                           | Status | Description                                                   |
+| --- | ------------------------------------------------- | :----: | ------------------------------------------------------------- |
+| 001 | [Vision](001-vision.md)                           | draft  | What the server is, what it is not, its core guarantees       |
+| 002 | [Architecture](002-architecture.md)               | draft  | Map of each area of `packages/server/src`                     |
+| 003 | [Thread Queue](003-thread-queue.md)               | draft  | Working cap, idle cap, modes, files, decision log             |
+| 004 | [Workspace Git Watch](004-workspace-git-watch.md) | draft  | Which workspaces get a Git watch and what clients receive     |
+| 005 | [Restart](005-restart.md)                         | draft  | What survives a daemon restart and what a working agent loses |
+| 006 | [Home Files](006-home-files.md)                   | draft  | Files in the Paseo home folder that other tools read or write |
+| —   | ADRs                                              |  N/A   | No decisions recorded yet for this spec                       |
+| —   | Testing                                           |  N/A   | Repo testing doc owns test rules                              |
+
+---
+
+## Pending Changes
+
+One open pull request changes behavior in section 004. It is not merged, so this spec does not describe it. When it merges, update section 004 in the same change.
+
+- [Pull request 17](https://github.com/WesleyMFrederick/paseo/pull/17) — watch Git only for workspaces in use, behind a switch that is off by default
+
+---
+
+## Change Log
+
+The spec stands at 0.1.0 with six sections.
+
+| Version | Date       | Changes                                               |
+| ------- | ---------- | ----------------------------------------------------- |
+| 0.1.0   | 2026-12-17 | First spec, written against fork `dev` at `92d4e1227` |
