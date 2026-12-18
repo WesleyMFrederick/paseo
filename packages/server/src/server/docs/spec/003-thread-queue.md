@@ -21,13 +21,7 @@ In `shadow`, `status()` returns nothing, so senders see no held notice. With no 
 
 ## Turn Admission
 
-Only turns that go through the message line ask the queue (`delivery.ts` `mayStartTurn`):
-
-- **An agent's first prompt** sent through the message line asks with door `first-prompt`
-- **A queued batch for an idle recipient** asks with door `message`, only when every queued message in the batch has an agent source. A batch holding a queued message with no agent source (`mayStartBatch`) starts without asking
-- **A running recipient** does not ask: `advance` can steer or interrupt its turn, or release urgent messages into it, without a new slot
-
-Other starts, such as a USER prompt, a created agent's first turn or a schedule run, start without asking and are counted when they begin (`noteUnaskedStart`, `noteAgentState`).
+A turn asks the queue (`delivery.ts` `mayStartTurn`) only for an agent-created plain-text first prompt and for a queued batch, all from agents, to an idle recipient. Section [008](008-turn-starts.md) lists every start path and whether it asks. An error thrown by the queue lets the turn start.
 
 For a turn that asks:
 
@@ -42,7 +36,6 @@ Line order follows `ranks`, lower first; unranked agents go after every ranked a
 - An agent at a permission prompt holds no slot
 - A let-in agent that does not show as working within 120 seconds gives its slot back (`SLOT_HOLD_MS`)
 - A waiter whose last ask is more than 10 seconds older than another asker's leaves the line when that agent asks (`WAITER_FORGET_MS`)
-- An error thrown by the queue lets the turn start (`mayStartTurn` catch)
 
 **Held notice.** A queued message with an agent source gets a notice in its receipt, with its place, the working count and the cap (`markHeld`, `describeHeldTurn`), only when the recipient is not running, the queue refused the turn, and the recipient has a place in line. Messages with no agent source, messages for a running recipient, and messages held for any other reason get no such notice; nor does any message in `shadow`.
 
@@ -57,9 +50,10 @@ The cap counts candidates, not every idle agent. A runtime is not a candidate wh
 
 ## Version History
 
-This section is at 0.2.0.
+This section is at 0.3.0.
 
 | Version | Date       | Changes                                                                              |
 | ------- | ---------- | ------------------------------------------------------------------------------------ |
+| 0.3.0   | 2026-12-17 | Start paths rebuilt from call sites and moved to 008                                 |
 | 0.2.0   | 2026-12-17 | Narrowed admission, held notice and idle cap to the code; files and log moved to 007 |
 | 0.1.0   | 2026-12-17 | First contract                                                                       |
