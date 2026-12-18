@@ -2,7 +2,7 @@
 
 **Status:** draft
 
-This section maps each area of `packages/server/src` to what it owns and the file to open first. A map entry promises no contract: it tells you where to look. Areas with full contracts link to their section. The repo doc [architecture.md](../../../../../../docs/architecture.md) owns package layering and the WebSocket protocol.
+This section maps the known areas of `packages/server/src` to what it owns and the file to open first. A map entry promises no contract: it tells you where to look. Areas with full contracts link to their section. The repo doc [architecture.md](../../../../../../docs/architecture.md) owns package layering and the WebSocket protocol.
 
 ## Spine
 
@@ -11,13 +11,13 @@ Four files wire the daemon together. Paths are relative to `packages/server/src/
 | File                  | Owns                                                                                                                                              |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `daemon-worker.ts`    | Worker process entry                                                                                                                              |
-| `bootstrap.ts`        | Builds every service, starts the daemon, runs the shutdown order ([005](005-restart.md))                                                          |
+| `bootstrap.ts`        | Builds the services, starts the daemon, runs the shutdown order ([005](005-restart.md))                                                           |
 | `websocket-server.ts` | Client connections, the agent message line, push tokens, receipts                                                                                 |
 | `session.ts`          | One client session: requests, subscriptions, Git watch list ([004](004-workspace-git-watch.md)); request handlers sit in folders under `session/` |
 
 ## Agent Areas
 
-All under `server/agent/`.
+Known areas under `server/agent/`.
 
 | Area                   | Owns                                               | Entry file                                        |
 | ---------------------- | -------------------------------------------------- | ------------------------------------------------- |
@@ -40,7 +40,7 @@ All under `server/agent/`.
 
 ## Other Server Areas
 
-All under `server/`. Every folder in `server/` (38) has a row here or in the tables above, except six named after this table; every service `bootstrap.ts` builds has a row.
+Known areas under `server/`, taken from the folder listing and the services `bootstrap.ts` builds. This is a known-areas map: search the code before you rely on an area being absent.
 
 | Area                                        | Entry file                                                                                                                                                                                                                           |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -74,11 +74,11 @@ All under `server/`. Every folder in `server/` (38) has a row here or in the tab
 | Workspace registry and Git                  | `workspace-registry.ts`, `workspace-git-service.ts`, `workspace-directory.ts`                                                                                                                                                        |
 | Worktrees                                   | `worktree/commands.ts`, `worktree-core.ts`                                                                                                                                                                                           |
 
-Not covered here: `docs/` (this spec), `daemon-e2e/` and `test-fixtures/` (tests), `migrations/` (one-off data backfills), `pagination/` and `utils/` (shared helpers with no service of their own).
+Folders left out on purpose: `docs/` (this spec), `daemon-e2e/` and `test-fixtures/` (tests), `migrations/` (one-off data backfills), `pagination/` and `utils/` (shared helpers with no service of their own).
 
 ## Package Areas Outside `server/`
 
-All under `packages/server/src/`.
+Known areas under `packages/server/src/`.
 
 | Area                            | Entry file                                                           |
 | ------------------------------- | -------------------------------------------------------------------- |
@@ -91,10 +91,11 @@ All under `packages/server/src/`.
 
 ## Version History
 
-This section is at 0.3.0.
+This section is at 0.4.0.
 
 | Version | Date       | Changes                                                                               |
 | ------- | ---------- | ------------------------------------------------------------------------------------- |
+| 0.4.0   | 2026-12-17 | Counts removed; a known-areas map, not a complete one                                 |
 | 0.3.0   | 2026-12-17 | Rows rebuilt from the `server/` folder listing and the services `bootstrap.ts` builds |
 | 0.2.0   | 2026-12-17 | Added missing areas; every row names a file                                           |
 | 0.1.0   | 2026-12-17 | First map                                                                             |

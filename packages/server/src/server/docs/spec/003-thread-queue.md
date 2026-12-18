@@ -2,7 +2,7 @@
 
 **Status:** draft
 
-The thread queue limits how many agents work at once (the working cap) and how many idle agents the idle cap lets stay open. It is a fork addition. An outside tool writes its settings and its order file; section [007](007-thread-queue-files.md) owns the files and the decision log.
+The thread queue limits how many agents work at once (the working cap) and how many idle agents the idle cap lets stay open. It is a fork addition. An outside tool writes its settings and its order file; section [007](007-thread-queue-files.md) owns the files and section [009](009-thread-queue-log.md) the decision log.
 
 **Sources:** `agent/thread-queue/index.ts` (`createThreadQueue`, `activeSettings`, `row`, `noteAgentState`), `agent/thread-queue/decide.ts` (`decideTurnStart`, `pickIdleThreadToClose`), wired in `bootstrap.ts` (`createThreadQueue` call, `createIdleRuntimeCleanup` call), `websocket-server.ts` (`createAgentMessageDelivery` call), `agent/agent-messages/delivery.ts` (`mayStartTurn`, `mayStartBatch`, `advance`, `markHeld`), `agent/idle-runtime-cleanup/index.ts` (`collect`, `enforceIdleCap`), `agent/finish-subscriptions/index.ts` (`noteClosedNotice` call). Paths are relative to `packages/server/src/server/`.
 
@@ -21,7 +21,7 @@ In `shadow`, `status()` returns nothing, so senders see no held notice. With no 
 
 ## Turn Admission
 
-A turn asks the queue (`delivery.ts` `mayStartTurn`) only for an agent-created plain-text first prompt and for a queued batch, all from agents, to an idle recipient. Section [008](008-turn-starts.md) lists every start path and whether it asks. An error thrown by the queue lets the turn start.
+The message line asks the queue (`delivery.ts` `mayStartTurn`) for an agent-created plain-text first prompt and for a queued batch whose messages all have a source, to an idle recipient. It asks when such a message is saved as well as at dispatch, so a slot can be reserved before the turn starts. Section [008](008-turn-starts.md) lists every ask site and every start that does not ask. An error thrown by the queue lets the turn start.
 
 For a turn that asks:
 
@@ -37,7 +37,7 @@ Line order follows `ranks`, lower first; unranked agents go after every ranked a
 - A let-in agent that does not show as working within 120 seconds gives its slot back (`SLOT_HOLD_MS`)
 - A waiter whose last ask is more than 10 seconds older than another asker's leaves the line when that agent asks (`WAITER_FORGET_MS`)
 
-**Held notice.** A queued message with an agent source gets a notice in its receipt, with its place, the working count and the cap (`markHeld`, `describeHeldTurn`), only when the recipient is not running, the queue refused the turn, and the recipient has a place in line. Messages with no agent source, messages for a running recipient, and messages held for any other reason get no such notice; nor does any message in `shadow`.
+**Held notice.** A queued message with a source (an agent message, a finish notice or a pull-request update) gets a notice in its receipt, with its place, the working count and the cap (`markHeld`, `describeHeldTurn`), only when the recipient is not running, the queue refused the turn at enqueue, and the recipient has a place in line. Messages with no source, messages for a running recipient, and messages held for any other reason get no such notice; nor does any message in `shadow`.
 
 ## Idle Cap
 
@@ -50,10 +50,11 @@ The cap counts candidates, not every idle agent. A runtime is not a candidate wh
 
 ## Version History
 
-This section is at 0.3.0.
+This section is at 0.4.0.
 
 | Version | Date       | Changes                                                                              |
 | ------- | ---------- | ------------------------------------------------------------------------------------ |
+| 0.4.0   | 2026-12-17 | Asks at save time as well as dispatch; any message source counts                     |
 | 0.3.0   | 2026-12-17 | Start paths rebuilt from call sites and moved to 008                                 |
 | 0.2.0   | 2026-12-17 | Narrowed admission, held notice and idle cap to the code; files and log moved to 007 |
 | 0.1.0   | 2026-12-17 | First contract                                                                       |
