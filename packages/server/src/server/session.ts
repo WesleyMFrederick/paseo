@@ -242,6 +242,7 @@ import {
   createWorkspaceGitObserverService,
   type WorkspaceGitObserverService,
 } from "./session/workspace-git-observer/workspace-git-observer-service.js";
+import type { WorkspaceGitWatchCache } from "./session/workspace-git-observer/workspace-git-watch-policy.js";
 import {
   createAgentStructuredTextGeneration,
   createGitMetadataGenerator,
@@ -444,6 +445,14 @@ export function resolveWaitForFinishError(options: {
   return typeof message === "string" && message.trim().length > 0 ? message : "Agent failed";
 }
 
+export interface WorkspaceGitWatchPlanMetrics {
+  clientId: string;
+  mode: "off" | "in-use";
+  targetCount: number;
+  inUseTargetCount: number | null;
+  reason?: "autoArchiveAfterMerge";
+}
+
 export interface SessionRuntimeMetrics {
   terminalDirectorySubscriptionCount: number;
   terminalSubscriptionCount: number;
@@ -604,6 +613,7 @@ export interface SessionOptions {
   // defaults to the real checkout-git implementation.
   renameCurrentBranch?: typeof renameCurrentBranchDefault;
   workspaceGitService: WorkspaceGitService;
+  workspaceGitWatchCache?: WorkspaceGitWatchCache;
   workspaceRuntimeStore: WorkspaceRuntimeStore;
   workspaceAutoName: WorkspaceAutoName;
   daemonConfigStore: DaemonConfigStore;
@@ -1006,6 +1016,9 @@ export class Session {
   private readonly workspaceSetupRuntime: WorkspaceSetupRuntime;
   private readonly workspaceArchiveOperations: WorkspaceArchiveOperations;
   private readonly workspaceGitObserver: WorkspaceGitObserverService;
+  private readonly workspaceGitWatchCache?: WorkspaceGitWatchCache;
+  private openAgentWorkspaceIds = new Map<string, string>();
+  private workspaceGitWatchPlan: Omit<WorkspaceGitWatchPlanMetrics, "clientId"> | null = null;
   private readonly workspaceDirectory: WorkspaceDirectory;
   private readonly voiceSessions: VoiceSessions;
   private readonly checkoutSession: CheckoutSession;
@@ -1148,6 +1161,7 @@ export class Session {
       clientId: this.clientId,
       sessionId: this.sessionId,
     });
+    this.workspaceGitWatchCache = options.workspaceGitWatchCache;
     this.workspaceFilesSession = new WorkspaceFilesSession({
       host: {
         emit: (msg, source) => this.emitForSource(msg, source),
@@ -1879,8 +1893,9 @@ export class Session {
     const demanded = [...this.workspaceUpdatesSubscriptions.values()].some((subscription) =>
       this.matchesWorkspaceFilter({ workspace: descriptor, filter: subscription.filter }),
     );
-    if (demanded || this.wantsEvent("checkout_status_update"))
-      this.workspaceGitObserver.syncObservers([descriptor]);
+    if (!demanded && !this.wantsEvent("checkout_status_update")) return;
+    if (!this.isCleanedUp)
+      this.workspaceGitObserver.syncObservers([descriptor], this.gitWatchFilter());
   }
 
   async emitWorkspaceUpdateForWorkspaceId(workspaceId: string): Promise<void> {
@@ -2024,6 +2039,12 @@ export class Session {
     return {
       metadataGeneration: this.daemonConfigStore.get().metadataGeneration,
     };
+  }
+
+  public getWorkspaceGitWatchPlan(): WorkspaceGitWatchPlanMetrics | null {
+    return this.workspaceGitWatchPlan
+      ? { clientId: this.clientId, ...this.workspaceGitWatchPlan }
+      : null;
   }
 
   public getRuntimeMetrics(): SessionRuntimeMetrics {
@@ -8255,10 +8276,87 @@ export class Session {
     return { snapshotByWorkspaceId };
   }
 
+  /** Only the server timer may look up unloaded agents. Re-read live demand after those awaits. */
+  public async refreshWorkspaceGitWatch(
+    lookups = new Map<string, Promise<string | null>>(),
+  ): Promise<void> {
+    const cache = this.workspaceGitWatchCache;
+    if (this.isCleanedUp || !cache) return;
+    const { mode } = cache.settings;
+    let available = cache.promptTimesAvailable;
+    try {
+      const resolved = new Map<string, string>();
+      for (const id of this.openAgentIds()) {
+        if (this.agentManager.getAgent(id)) continue;
+        let lookup = lookups.get(id);
+        if (!lookup) {
+          lookup = this.agentStorage.get(id).then((agent) => agent?.workspaceId ?? null);
+          lookups.set(id, lookup);
+        }
+        const workspaceId = await lookup;
+        if (this.isCleanedUp) return;
+        if (workspaceId) resolved.set(id, workspaceId);
+      }
+      this.openAgentWorkspaceIds = resolved;
+    } catch (err) {
+      if (this.isCleanedUp) return;
+      available = false;
+      this.sessionLogger.warn({ err }, "Workspace git watch agent lookup failed");
+    }
+    const autoArchive = this.daemonConfigStore.get().autoArchiveAfterMerge === true;
+    const counts = this.workspaceGitObserver.refreshObservers(
+      mode,
+      available || autoArchive ? this.gitInUseRule(cache, autoArchive) : null,
+    );
+    this.workspaceGitWatchPlan = {
+      mode,
+      ...counts,
+      ...(autoArchive ? { reason: "autoArchiveAfterMerge" } : {}),
+    };
+  }
+
+  private openAgentIds(): Set<string> {
+    const openAgentIds = new Set<string>();
+    for (const subscription of this.timelineSubscriptions.values()) {
+      for (const id of subscription.agentIds) openAgentIds.add(id);
+    }
+    for (const { activity } of this.clientSources.values()) {
+      if (activity?.focusedAgentId) openAgentIds.add(activity.focusedAgentId);
+    }
+    return openAgentIds;
+  }
+
+  private gitWatchFilter() {
+    const cache = this.workspaceGitWatchCache;
+    if (cache?.filterSettings.mode !== "in-use") return undefined;
+    return this.gitInUseRule(cache, this.daemonConfigStore.get().autoArchiveAfterMerge === true);
+  }
+
+  private gitInUseRule(cache: WorkspaceGitWatchCache, autoArchive: boolean) {
+    // Archival must see a PR open before it can act on the merge.
+    if (autoArchive) return () => true;
+    const ids = new Set<string>();
+    for (const agent of this.agentManager.listAgents()) {
+      if (agent.workspaceId) ids.add(agent.workspaceId);
+    }
+    for (const id of this.openAgentIds()) {
+      const loaded = this.agentManager.getAgent(id);
+      const workspaceId = loaded ? loaded.workspaceId : this.openAgentWorkspaceIds.get(id);
+      if (workspaceId) ids.add(workspaceId);
+    }
+    const cutoff = Date.now() - cache.filterSettings.recentHours * 3_600_000;
+    return (id: string): boolean => {
+      if (ids.has(id)) return true;
+      const prompt = cache.promptTimes.get(id);
+      return prompt !== undefined && Date.parse(prompt) >= cutoff;
+    };
+  }
+
   private async reconcileWorkspaceGitObservers(): Promise<void> {
     const all = this.wantsEvent("checkout_status_update")
       ? await this.workspaceDirectory.listObservationTargets()
       : [];
+    if (this.isCleanedUp) return;
     const entries = [...this.workspaceUpdatesSubscriptions.values()]
       .flatMap((subscription) =>
         [...subscription.lastEmittedByWorkspaceId.values()].flatMap((update) =>
@@ -8266,9 +8364,8 @@ export class Session {
         ),
       )
       .sort(compareWorkspaceObservationPriority);
-    this.workspaceGitObserver.reconcileObservers(
-      this.wantsEvent("checkout_status_update") ? [...entries, ...all] : entries,
-    );
+    const workspaces = this.wantsEvent("checkout_status_update") ? [...entries, ...all] : entries;
+    this.workspaceGitObserver.reconcileObservers(workspaces, this.gitWatchFilter());
   }
 
   private seedWorkspaceSubscriptionSnapshot(

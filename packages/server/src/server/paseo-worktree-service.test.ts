@@ -1389,6 +1389,7 @@ function createWorkspaceGitServiceStub(): WorkspaceGitService {
         };
       }
     },
+    peekSnapshot: () => null,
     getSnapshot: async (cwd) => createWorkspaceGitSnapshot(cwd),
     resolveForge: async () => null,
     resolveRepoRoot: async (cwd) => {
@@ -1474,7 +1475,7 @@ function createGitRepo(): { tempDir: string; repoDir: string } {
 }
 
 function commitAll(repoDir: string, message: string): void {
-  execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
+  execFileSync("git", ["add", "-f", "."], { cwd: repoDir, stdio: "pipe" });
   execFileSync("git", ["commit", "-m", message], { cwd: repoDir, stdio: "pipe" });
 }
 
