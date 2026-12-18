@@ -1,6 +1,6 @@
 # Paseo Server Living Specification
 
-**Version:** 0.1.0
+**Version:** 0.2.0
 **Date:** 2026-12-17
 **Status:** Draft
 
@@ -38,10 +38,11 @@ Each section owns one topic.
 | --- | ------------------------------------------------- | :----: | ------------------------------------------------------------- |
 | 001 | [Vision](001-vision.md)                           | draft  | What the server is, what it is not, its core guarantees       |
 | 002 | [Architecture](002-architecture.md)               | draft  | Map of each area of `packages/server/src`                     |
-| 003 | [Thread Queue](003-thread-queue.md)               | draft  | Working cap, idle cap, modes, files, decision log             |
+| 003 | [Thread Queue](003-thread-queue.md)               | draft  | Working cap, idle cap, modes, turn admission                  |
 | 004 | [Workspace Git Watch](004-workspace-git-watch.md) | draft  | Which workspaces get a Git watch and what clients receive     |
 | 005 | [Restart](005-restart.md)                         | draft  | What survives a daemon restart and what a working agent loses |
 | 006 | [Home Files](006-home-files.md)                   | draft  | Files in the Paseo home folder that other tools read or write |
+| 007 | [Thread Queue Files](007-thread-queue-files.md)   | draft  | Thread-queue settings, order, state and decision log files    |
 | —   | ADRs                                              |  N/A   | No decisions recorded yet for this spec                       |
 | —   | Testing                                           |  N/A   | Repo testing doc owns test rules                              |
 
@@ -57,8 +58,9 @@ One open pull request changes behavior in section 004. It is not merged, so this
 
 ## Change Log
 
-The spec stands at 0.1.0 with six sections.
+The spec stands at 0.2.0 with seven sections.
 
-| Version | Date       | Changes                                               |
-| ------- | ---------- | ----------------------------------------------------- |
-| 0.1.0   | 2026-12-17 | First spec, written against fork `dev` at `92d4e1227` |
+| Version | Date       | Changes                                                                                                                     |
+| ------- | ---------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 0.2.0   | 2026-12-17 | Review fixes: claims narrowed to what the code does in 001 and 003 to 006; map completed; thread-queue files split into 007 |
+| 0.1.0   | 2026-12-17 | First spec, written against fork `dev` at `92d4e1227`                                                                       |
