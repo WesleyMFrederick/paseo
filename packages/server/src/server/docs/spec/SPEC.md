@@ -1,6 +1,6 @@
 # Paseo Server Living Specification
 
-**Version:** 0.4.0
+**Version:** 0.5.0
 **Date:** 2026-12-17
 **Status:** Draft
 
@@ -32,7 +32,7 @@ The repo `docs/` folder owns system-wide facts. This spec links to it and never 
 
 ### Spec Sections
 
-Each section owns one topic. Lists in 003 and 007 to 009 are complete; lists in 002 and 006 are known callers or areas, so search the code before relying on absence.
+Lists in 003 and 007 to 009 are complete; lists in 002 and 006 are known callers or areas only. `agent/thread-queue/index.test.ts` is the authority for row-level queue behavior.
 
 | #   | Section                                              | Status | Description                                                   |
 | --- | ---------------------------------------------------- | :----: | ------------------------------------------------------------- |
@@ -43,8 +43,8 @@ Each section owns one topic. Lists in 003 and 007 to 009 are complete; lists in 
 | 005 | [Restart](005-restart.md)                            | draft  | What survives a daemon restart and what a working agent loses |
 | 006 | [Home Files](006-home-files.md)                      | draft  | Files in the Paseo home folder that other tools read or write |
 | 007 | [Thread Queue Files](007-thread-queue-files.md)      | draft  | Thread-queue settings, order and state files                  |
-| 008 | [Turn Starts](008-turn-starts.md)                    | draft  | Every path that starts a turn and whether it asks the queue   |
-| 009 | [Thread Queue Decision Log](009-thread-queue-log.md) | draft  | Decision log rows per event, ask reason and mode              |
+| 008 | [Turn Starts](008-turn-starts.md)                    | draft  | Where a turn asks the queue and what bypasses the ask         |
+| 009 | [Thread Queue Decision Log](009-thread-queue-log.md) | draft  | Decision log rows per event and ask reason                    |
 | —   | ADRs                                                 |  N/A   | No decisions recorded yet for this spec                       |
 | —   | Testing                                              |  N/A   | Repo testing doc owns test rules                              |
 
@@ -60,11 +60,12 @@ One open pull request changes behavior in section 004. It is not merged, so this
 
 ## Change Log
 
-The spec stands at 0.4.0 with nine sections.
+The spec stands at 0.5.0 with nine sections.
 
-| Version | Date       | Changes                                               |
-| ------- | ---------- | ----------------------------------------------------- |
-| 0.4.0   | 2026-12-17 | Complete vs known lists; 009 split from 007           |
-| 0.3.0   | 2026-12-17 | Lists rebuilt from source; 008 split from 003         |
-| 0.2.0   | 2026-12-17 | Claims narrowed to the code; 007 split from 003       |
-| 0.1.0   | 2026-12-17 | First spec, written against fork `dev` at `92d4e1227` |
+| Version | Date       | Changes                                                    |
+| ------- | ---------- | ---------------------------------------------------------- |
+| 0.5.0   | 2026-12-17 | Row-level tables cut; queue test file is the row authority |
+| 0.4.0   | 2026-12-17 | Complete vs known lists; 009 split from 007                |
+| 0.3.0   | 2026-12-17 | Lists rebuilt from source; 008 split from 003              |
+| 0.2.0   | 2026-12-17 | Claims narrowed to the code; 007 split from 003            |
+| 0.1.0   | 2026-12-17 | First spec, written against fork `dev` at `92d4e1227`      |

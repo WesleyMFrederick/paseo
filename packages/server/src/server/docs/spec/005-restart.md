@@ -12,11 +12,11 @@ This section states what survives a daemon restart and what an agent loses when 
 
 1. **Stop idle cleanup** — no agent is closed for idleness after this point
 2. **Stop socket ingress** — `websocket-server.ts` `prepareForShutdown` refuses new socket connections and drops incoming socket messages
-3. **Close watches** — change-request watches and finish subscriptions close; their files stay
+3. **Close watches** — change-request watches and finish subscriptions close
 4. **Close the message line** — queued messages stay saved; the daemon waits up to 5 seconds (`AGENT_CLOSE_TIMEOUT_MS`) for dispatches in flight, then logs and goes on
 5. **Freeze agent registration** — `agent/agent-manager.ts` `prepareForShutdown` stops accepting new agent registrations
 6. **Capture running agents** — after a storage flush, each eligible record saved as `running` gets `resumeOnStartup` set to the host setting (`captureRunningAgents`)
-7. **Close agents** — `closeAllAgents` asks each agent to close with a 5-second timeout; a close that fails or times out is logged, and shutdown goes on
+7. **Close agents** — `closeAllAgents` asks each agent to close with a 5-second timeout; shutdown goes on after a close fails or times out
 8. **Flush** — agent shutdown tasks get up to 5 seconds, agent records flush to disk, and the provider runtime shuts down
 
 ## What Survives
@@ -38,7 +38,7 @@ At start, messages for a deleted agent are dropped. Messages for an archived age
 
 Two things can prompt an agent after a restart. They are separate.
 
-**Restored queued messages, whatever the setting.** At start the message line restores each recipient's saved queue (`start`, `restore`). Once the recipient has no pending resume, the queue is released (`releaseRestored`) and its first unheld messages are delivered by the normal rules, including the thread queue (section [003](003-thread-queue.md)). So with `agents.resumeOnStartup` off, a saved unheld message can still open an agent and start a turn. A recipient whose saved messages are all held stays held.
+**Restored queued messages, whatever the setting.** At start the message line restores each recipient's saved queue (`start`, `restore`). Once the recipient has no pending resume, the queue is released (`releaseRestored`) and the message line dispatches its unheld messages; section [008](008-turn-starts.md) says when a dispatch asks the thread queue. So with `agents.resumeOnStartup` off, a saved unheld message can still open an agent and start a turn. A recipient whose saved messages are all held stays held.
 
 **Automatic continuation, only with `agents.resumeOnStartup` on (default off).** An agent in the middle of a turn at shutdown loses that turn. With the setting off, nothing continues it; its conversation is intact at the provider. With it on:
 
@@ -50,9 +50,10 @@ Two things can prompt an agent after a restart. They are separate.
 
 ## Version History
 
-This section is at 0.2.0.
+This section is at 0.3.0.
 
 | Version | Date       | Changes                                                                        |
 | ------- | ---------- | ------------------------------------------------------------------------------ |
+| 0.3.0   | 2026-12-17 | Untraced claims cut: file survival at step 3, close log, delivery rules        |
 | 0.2.0   | 2026-12-17 | Split the two shutdown prepare steps; queued delivery and continuation on boot |
 | 0.1.0   | 2026-12-17 | First contract                                                                 |
