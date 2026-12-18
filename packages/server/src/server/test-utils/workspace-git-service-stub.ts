@@ -48,6 +48,7 @@ export function createNoopWorkspaceGitService(
       isPaseoOwnedWorktree: false,
       mainRepoRoot: null,
     }),
+    peekSnapshot: () => null,
     getSnapshot: async (cwd: string) => createNoGitWorkspaceRuntimeSnapshot(cwd),
     getCheckoutDiff: async (): Promise<CheckoutDiffResult> => ({ diff: "" }),
     validateBranchRef: async () => ({ kind: "not-found" }),

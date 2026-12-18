@@ -85,7 +85,12 @@ import {
   type SessionLifecycleIntent,
   type SessionOptions,
   type SessionRuntimeMetrics,
+  type WorkspaceGitWatchPlanMetrics,
 } from "./session.js";
+import {
+  createWorkspaceGitWatchSettingsReader,
+  WorkspaceGitWatchCache,
+} from "./session/workspace-git-observer/workspace-git-watch-policy.js";
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
@@ -221,7 +226,10 @@ interface WebSocketServerConfig {
   startPaused?: boolean;
 }
 
-type WebSocketRuntimeMetrics = SessionRuntimeMetrics & CheckoutDiffMetrics;
+type WebSocketRuntimeMetrics = SessionRuntimeMetrics &
+  CheckoutDiffMetrics & {
+    workspaceGitWatchPlans: WorkspaceGitWatchPlanMetrics[];
+  };
 interface GitRuntimeMetrics {
   commands: GitCommandRuntimeMetricsSnapshot;
   workspaceService: WorkspaceGitServiceMetrics;
@@ -300,6 +308,7 @@ function createFallbackWorkspaceGitService(): WorkspaceGitService {
       isPaseoOwnedWorktree: false,
       mainRepoRoot: null,
     }),
+    peekSnapshot: () => null,
     getSnapshot: async (cwd: string) => createFallbackWorkspaceGitSnapshot(cwd),
     resolveForge: async () => null,
     getCheckoutDiff: async () => ({ diff: "" }),
@@ -651,6 +660,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly checkoutDiffManager: CheckoutDiffManager;
   private readonly github: ForgeService;
   private readonly workspaceGitService: WorkspaceGitService;
+  private readonly workspaceGitWatchCache: WorkspaceGitWatchCache;
+  private refreshingWorkspaceGitWatches = false;
   private readonly workspaceAutoName: WorkspaceAutoName;
   private readonly downloadTokenStore: DownloadTokenStore;
   private readonly paseoHome: string;
@@ -934,6 +945,14 @@ export class VoiceAssistantWebSocketServer {
     this.workspaceAutoName = workspaceAutoName;
     this.downloadTokenStore = downloadTokenStore;
     this.paseoHome = paseoHome;
+    this.workspaceGitWatchCache = new WorkspaceGitWatchCache(
+      createWorkspaceGitWatchSettingsReader({
+        dir: join(paseoHome, "workspace-git-watch"),
+        onError: (err) => this.logger.warn({ err }, "Workspace git watch settings read failed"),
+      }),
+      () => this.agentStorage.lastUserMessageAtByWorkspace(),
+      (err) => this.logger.warn({ err }, "Workspace git watch prompt lookup failed"),
+    );
     this.connectedHosts = new ConnectedHosts(paseoHome, {
       serverId,
       label: getHostName(),
@@ -969,7 +988,20 @@ export class VoiceAssistantWebSocketServer {
       providerSnapshotManager: this.providerSnapshotManager,
       updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
     });
+    let autoArchive = false;
+    const logWatchOverride = (enabled: boolean) => {
+      if (autoArchive === enabled) return;
+      autoArchive = enabled;
+      this.logger.info(
+        { autoArchiveAfterMerge: enabled },
+        enabled
+          ? "Automatic archive after merge keeps all requested workspace git watches active"
+          : "Automatic archive after merge no longer overrides workspace git filtering",
+      );
+    };
+    logWatchOverride(this.daemonConfigStore.get().autoArchiveAfterMerge === true);
     const unsubscribeChange = this.daemonConfigStore.onChange((config) => {
+      logWatchOverride(config.autoArchiveAfterMerge === true);
       this.broadcastDaemonConfigChanged(config);
     });
     this.unsubscribeDaemonConfigChange = () => {
@@ -1081,9 +1113,11 @@ export class VoiceAssistantWebSocketServer {
     this.eventLoopDelayMonitor.enable();
     const runtimeMetricsInterval = setInterval(() => {
       this.flushRuntimeMetrics();
+      void this.refreshWorkspaceGitWatches();
     }, WS_RUNTIME_METRICS_FLUSH_MS);
     this.runtimeMetricsInterval = runtimeMetricsInterval;
     (runtimeMetricsInterval as unknown as { unref?: () => void }).unref?.();
+    void this.refreshWorkspaceGitWatches();
   }
 
   private startApplicationSocketLeaseInterval(): void {
@@ -1901,6 +1935,7 @@ export class VoiceAssistantWebSocketServer {
       checkoutDiffManager: this.checkoutDiffManager,
       github: this.github,
       workspaceGitService: this.workspaceGitService,
+      workspaceGitWatchCache: this.workspaceGitWatchCache,
       workspaceRuntimeStore: this.workspaceRuntimeStore,
       workspaceAutoName: this.workspaceAutoName,
       daemonConfigStore: this.daemonConfigStore,
@@ -3222,8 +3257,30 @@ export class VoiceAssistantWebSocketServer {
     this.runtimeMetrics.recordRequestLatency(type, durationMs);
   }
 
+  private async refreshWorkspaceGitWatches(): Promise<void> {
+    if (this.refreshingWorkspaceGitWatches) return;
+    this.refreshingWorkspaceGitWatches = true;
+    try {
+      await this.workspaceGitWatchCache.refresh();
+      const connections = new Set(this.externalSessionsByKey.values());
+      const agentWorkspaces = new Map<string, Promise<string | null>>();
+      await Promise.all(
+        Array.from(connections, ({ session }) =>
+          session.refreshWorkspaceGitWatch(agentWorkspaces).catch((err) => {
+            this.logger.warn({ err }, "Failed to refresh workspace git watch");
+          }),
+        ),
+      );
+    } catch (err) {
+      this.logger.warn({ err }, "Failed to refresh workspace git watch cache");
+    } finally {
+      this.refreshingWorkspaceGitWatches = false;
+    }
+  }
+
   private collectSessionRuntimeMetrics(): WebSocketRuntimeMetrics {
     const uniqueConnections = new Set<SessionConnection>(this.externalSessionsByKey.values());
+    const workspaceGitWatchPlans: WorkspaceGitWatchPlanMetrics[] = [];
     let terminalDirectorySubscriptionCount = 0;
     let terminalSubscriptionCount = 0;
     let workspaceGitWatchedDirectoryCount = 0;
@@ -3234,6 +3291,8 @@ export class VoiceAssistantWebSocketServer {
 
     for (const connection of uniqueConnections) {
       const sessionMetrics = connection.session.getRuntimeMetrics();
+      const plan = connection.session.getWorkspaceGitWatchPlan();
+      if (plan) workspaceGitWatchPlans.push(plan);
       terminalDirectorySubscriptionCount += sessionMetrics.terminalDirectorySubscriptionCount;
       terminalSubscriptionCount += sessionMetrics.terminalSubscriptionCount;
       workspaceGitWatchedDirectoryCount += sessionMetrics.workspaceGitWatchedDirectoryCount;
@@ -3248,6 +3307,7 @@ export class VoiceAssistantWebSocketServer {
       ...this.checkoutDiffManager.getMetrics(),
       terminalDirectorySubscriptionCount,
       terminalSubscriptionCount,
+      workspaceGitWatchPlans,
       workspaceGitWatchedDirectoryCount,
       workspaceGitWorkspaceRecordCount,
       workspaceGitSubscriptionCount,
