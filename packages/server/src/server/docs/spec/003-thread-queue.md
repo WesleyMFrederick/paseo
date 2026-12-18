@@ -21,15 +21,15 @@ In `shadow`, `status()` returns nothing, so senders see no held notice. With no 
 
 ## Turn Admission
 
-The message line asks the queue (`delivery.ts` `mayStartTurn`) for some agent-created first prompts and some queued messages to a recipient that is not running. Section [008](008-turn-starts.md) names the ask sites and what bypasses the ask. An error thrown by the queue lets the turn start.
+The message line asks the queue (`delivery.ts` `mayStartTurn`) for some agent-created first prompts and some queued messages to a recipient that is not running. Section [008](008-turn-starts.md) names the ask sites and what bypasses the ask. An error thrown by the queue allows the turn to start.
 
 For a turn that asks:
 
-1. **Exempt** — an agent in `exemptAgentIds` starts at once
+1. **Exempt** — an agent in `exemptAgentIds` is allowed to start at once
 2. **Already let in** — an agent recently let in and not yet working can start again without a new slot (`SLOT_HOLD_MS`; read `decideTurnStart`)
-3. **Free slot** — free slots are `workingCap` minus working agents minus agents let in but not yet working; an agent whose place in line is within the free count starts (`admit`)
+3. **Free slot** — free slots are `workingCap` minus working agents minus agents let in but not yet working; an agent whose place in line is within the free count is allowed to start (`admit`)
 4. **Stall** — the first in line can start over the cap after a long wait with nobody let in (`STALL_AFTER_MS`, `stall-admit`; read `decideTurnStart` for the clocks)
-5. **Wait** — otherwise the turn waits and the message line asks again later. In `shadow` the turn starts anyway
+5. **Wait** — otherwise the turn waits and the message line asks again later. In `shadow` the turn is allowed to start anyway
 
 Line order follows `ranks`, lower first; unranked agents go after every ranked agent; ties go to whoever waited longest. Rules that free a slot:
 
@@ -46,14 +46,15 @@ Idle runtime cleanup runs while it is on (`idleRuntimeCleanup` in host config, d
 1. **Ordinary cleanup, any mode** — an eligible runtime idle for about an hour is closed, whatever the queue mode (the exact clock is in `agent/idle-runtime-cleanup/index.ts`)
 2. **Idle-cap close, `both` only** — the remaining eligible runtimes are the candidates; while there are more than `idleCap`, the queue picks one and the pass tries to close it (`enforceIdleCap`, `pickIdleThreadToClose`). The pick order is unranked first, then the highest rank number, then the one idle longest
 
-The cap counts candidates, not every idle agent. A runtime is not a candidate when it has no session, when any agent in its family (it and its descendants) is not eligible, is protected or is vetoed by its provider, or when it has a pending finish notice for its parent (`hasPendingForChild`). Protected means it has a pending finish notice to receive or queued messages not held by a Stop (`isProtected` in `bootstrap.ts`). A close re-checks eligibility first and can be refused.
+The cap counts candidates, not every idle agent. A runtime is not a candidate when it has no session, when any agent in its family (it and its descendants) is not eligible, is protected or is vetoed by its provider, or when `hasPendingForChild` returns true (called in `agent/idle-runtime-cleanup/index.ts`, defined in `agent/finish-subscriptions/index.ts`). Protected means `hasPendingForCaller` returns true (defined in `agent/finish-subscriptions/index.ts`) or it has queued messages not held by a Stop (`isProtected` in `bootstrap.ts`). A close re-checks eligibility first and can be refused.
 
 ## Version History
 
-This section is at 0.6.0.
+This section is at 0.7.0.
 
 | Version | Date       | Changes                                                                                        |
 | ------- | ---------- | ---------------------------------------------------------------------------------------------- |
+| 0.7.0   | 2026-12-17 | Queue answers allow a start; idle veto names `hasPendingForChild` and `hasPendingForCaller`    |
 | 0.6.0   | 2026-12-17 | Cut when `would-close` and `would-wait` are logged and the fixed let-in window                 |
 | 0.5.0   | 2026-12-17 | Audit fixes: would-close needs a new pick; clocks and held-notice conditions point at the code |
 | 0.4.0   | 2026-12-17 | Asks at save time as well as dispatch; any message source counts                               |

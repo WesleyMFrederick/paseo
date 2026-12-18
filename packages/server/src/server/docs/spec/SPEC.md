@@ -1,6 +1,6 @@
 # Paseo Server Living Specification
 
-**Version:** 0.6.0
+**Version:** 0.7.0
 **Date:** 2026-12-17
 **Status:** Draft
 
@@ -60,13 +60,14 @@ One open pull request changes behavior in section 004. It is not merged, so this
 
 ## Change Log
 
-The spec stands at 0.6.0 with nine sections.
+The spec stands at 0.7.0 with nine sections.
 
 | Version | Date       | Changes                                               |
 | ------- | ---------- | ----------------------------------------------------- |
+| 0.7.0   | 2026-12-17 | Start verbs; veto names                               |
 | 0.6.0   | 2026-12-17 | Log table names writers                               |
 | 0.5.0   | 2026-12-17 | Row-level tables cut                                  |
-| 0.4.0   | 2026-12-17 | Complete vs known lists; 009 split                    |
+| 0.4.0   | 2026-12-17 | Known lists; 009 split                                |
 | 0.3.0   | 2026-12-17 | Lists rebuilt; 008 split                              |
-| 0.2.0   | 2026-12-17 | Claims narrowed to the code; 007 split from 003       |
+| 0.2.0   | 2026-12-17 | Claims narrowed; 007 split                            |
 | 0.1.0   | 2026-12-17 | First spec, written against fork `dev` at `92d4e1227` |

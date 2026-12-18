@@ -31,7 +31,7 @@ Each guarantee names the case it covers.
 | Guarantee                         | Description                                                                                                                                                                                  |
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Saved before acknowledged**     | A queued message is on disk before its sender gets a receipt; a failed save returns an error instead                                                                                         |
-| **Fail open on the thread queue** | A thread-queue error lets the asking turn start and is reported                                                                                                                              |
+| **Fail open on the thread queue** | A thread-queue error allows the asking turn to start and is reported                                                                                                                         |
 | **Quiet without settings**        | While no thread-queue settings file has existed, the daemon writes no thread-queue files; a removed or bad settings file adds a row to the decision log (section [003](003-thread-queue.md)) |
 | **Session watch on demand**       | A client session observes a workspace's Git state only while that client asks for it; the shared Git service and project-root watches outlive it (section [004](004-workspace-git-watch.md)) |
 | **Continuation is opt-in**        | A restart continues interrupted agents on its own only when the host config enables it; a saved queued message can still start a turn (section [005](005-restart.md))                        |
@@ -50,9 +50,10 @@ The server succeeds when agents and tools can trust its files and its gates.
 
 ## Version History
 
-The vision is at 0.2.0.
+The vision is at 0.3.0.
 
 | Version | Date       | Changes                                       |
 | ------- | ---------- | --------------------------------------------- |
+| 0.3.0   | 2026-12-17 | Fail-open row: the queue allows a start       |
 | 0.2.0   | 2026-12-17 | Narrowed four guarantees to the cases covered |
 | 0.1.0   | 2026-12-17 | First vision                                  |
