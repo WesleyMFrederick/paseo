@@ -10,12 +10,12 @@ The thread queue limits how many agents work at once (the working cap) and how m
 
 The `mode` field in `settings.json` picks what the queue enforces. The idle-cap column covers only closes the idle cap drives; ordinary idle cleanup (see Idle Cap) runs in any mode.
 
-| Mode      | Working cap                                                              | Idle-cap closes                                                                            |
-| --------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| `off`     | Every ask is allowed; the queue's memory resets when the settings change | None; no pick is made                                                                      |
-| `shadow`  | Every ask is allowed; a turn that would wait logs `would-wait`           | Logs `would-close` when a pass picks an agent different from the last pick; closes nothing |
-| `working` | Enforced                                                                 | Logs `would-close` when a pass picks an agent different from the last pick; closes nothing |
-| `both`    | Enforced                                                                 | May close one more eligible runtime per cleanup pass                                       |
+| Mode      | Working cap                                                              | Idle-cap closes                                                            |
+| --------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| `off`     | Every ask is allowed; the queue's memory resets when the settings change | None; no pick is made                                                      |
+| `shadow`  | Every ask is allowed; an ask that would wait can log `would-wait`        | Closes nothing; can log `would-close` (see [009](009-thread-queue-log.md)) |
+| `working` | Enforced                                                                 | Closes nothing; can log `would-close` (see 009)                            |
+| `both`    | Enforced                                                                 | May close one more eligible runtime per cleanup pass                       |
 
 In `shadow`, `status()` returns nothing, so senders see no held notice. With no settings file the queue behaves as `off`.
 
@@ -26,7 +26,7 @@ The message line asks the queue (`delivery.ts` `mayStartTurn`) for some agent-cr
 For a turn that asks:
 
 1. **Exempt** — an agent in `exemptAgentIds` starts at once
-2. **Already let in** — an agent let in within the last 120 seconds and not yet working starts again without a new slot
+2. **Already let in** — an agent recently let in and not yet working can start again without a new slot (`SLOT_HOLD_MS`; read `decideTurnStart`)
 3. **Free slot** — free slots are `workingCap` minus working agents minus agents let in but not yet working; an agent whose place in line is within the free count starts (`admit`)
 4. **Stall** — the first in line can start over the cap after a long wait with nobody let in (`STALL_AFTER_MS`, `stall-admit`; read `decideTurnStart` for the clocks)
 5. **Wait** — otherwise the turn waits and the message line asks again later. In `shadow` the turn starts anyway
@@ -50,10 +50,11 @@ The cap counts candidates, not every idle agent. A runtime is not a candidate wh
 
 ## Version History
 
-This section is at 0.5.0.
+This section is at 0.6.0.
 
 | Version | Date       | Changes                                                                                        |
 | ------- | ---------- | ---------------------------------------------------------------------------------------------- |
+| 0.6.0   | 2026-12-17 | Cut when `would-close` and `would-wait` are logged and the fixed let-in window                 |
 | 0.5.0   | 2026-12-17 | Audit fixes: would-close needs a new pick; clocks and held-notice conditions point at the code |
 | 0.4.0   | 2026-12-17 | Asks at save time as well as dispatch; any message source counts                               |
 | 0.3.0   | 2026-12-17 | Start paths rebuilt from call sites and moved to 008                                           |
