@@ -2446,7 +2446,10 @@ exit 1
 
       expect(result.worktree.branchName).toBe("feature/base-pr");
       expect(git(result.worktree.worktreePath, "rev-parse", "HEAD")).toBe(pullRequestHeads.base);
-      expect(getBranchUpstream(result.worktree.worktreePath)).toBe("upstream/feature/base-pr");
+      const upstream = getBranchUpstream(result.worktree.worktreePath);
+      const [upstreamRemote, ...upstreamBranchParts] = (upstream ?? "").split("/");
+      expect(upstreamRemote).toMatch(PR_PUSH_REMOTE_NAME(42));
+      expect(upstreamBranchParts.join("/")).toBe("feature/base-pr");
 
       const baseRemote = `--git-dir=${path.join(tempDir, "base.git")}`;
       const nextHead = git(
