@@ -349,36 +349,48 @@ describe("updates across 30 pruned per-Nightly releases followed by a Stable", (
   });
 
   it("resolves versioned Nightly download URLs across macOS, Linux, and Windows", async () => {
-    const github = githubWithStableHistory();
-    const version = "0.21.4-nightly.20261218.1";
-    github.publishNightly(version);
+    const previousTestArch = process.env.TEST_UPDATER_ARCH;
+    process.env.TEST_UPDATER_ARCH = "x64";
+    try {
+      const github = githubWithStableHistory();
+      const version = "0.21.4-nightly.20261218.1";
+      github.publishNightly(version);
 
-    const expectedByPlatform: [NodeJS.Platform, string][] = [
-      [
-        "darwin",
-        `https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-${version}-arm64.zip`,
-      ],
-      [
-        "linux",
-        `https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-x86_64.AppImage`,
-      ],
-      [
-        "win32",
-        `https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-Setup-${version}.exe`,
-      ],
-    ];
+      const expectedByPlatform: [NodeJS.Platform, string][] = [
+        [
+          "darwin",
+          `https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-${version}-arm64.zip`,
+        ],
+        [
+          "linux",
+          `https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-x86_64.AppImage`,
+        ],
+        [
+          "win32",
+          `https://github.com/getpaseo/paseo/releases/download/v${version}/Paseo-Setup-${version}.exe`,
+        ],
+      ];
 
-    for (const [platform, expectedUrl] of expectedByPlatform) {
-      const updater = new HarnessUpdater("0.21.3", userDataPath, github, platform);
-      configureAppUpdateFeed(updater, "nightly");
-      const result = await updater.checkForUpdates();
-      expect(result?.isUpdateAvailable).toBe(true);
-      expect(result?.updateInfo.version).toBe(version);
-      expect(await updater.downloadUpdate(result?.cancellationToken)).toEqual([expectedUrl]);
+      for (const [platform, expectedUrl] of expectedByPlatform) {
+        const updater = new HarnessUpdater("0.21.3", userDataPath, github, platform);
+        configureAppUpdateFeed(updater, "nightly");
+        const result = await updater.checkForUpdates();
+        expect(result?.isUpdateAvailable).toBe(true);
+        expect(result?.updateInfo.version).toBe(version);
+        expect(await updater.downloadUpdate(result?.cancellationToken)).toEqual([expectedUrl]);
+      }
+    } finally {
+      if (previousTestArch === undefined) {
+        delete process.env.TEST_UPDATER_ARCH;
+      } else {
+        process.env.TEST_UPDATER_ARCH = previousTestArch;
+      }
     }
   });
 
   it("downloads and SHA-512 verifies a versioned Nightly installer over HTTP", async () => {
+    const previousTestArch = process.env.TEST_UPDATER_ARCH;
+    process.env.TEST_UPDATER_ARCH = "x64";
     const version = "0.21.4-nightly.20261218.1";
     const tag = `v${version}`;
     const payload = Buffer.from("paseo-nightly-appimage-binary-payload-v1");
@@ -410,6 +422,11 @@ describe("updates across 30 pruned per-Nightly releases followed by a Stable", (
       );
     } finally {
       await fixture.cleanup();
+      if (previousTestArch === undefined) {
+        delete process.env.TEST_UPDATER_ARCH;
+      } else {
+        process.env.TEST_UPDATER_ARCH = previousTestArch;
+      }
     }
   });
 });

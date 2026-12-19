@@ -1745,6 +1745,7 @@ async function assemblePaseoDaemon({
   });
 
   const agentSubscriptions = createAgentSubscriptions({
+    threadQueue,
     store: createSqliteAgentSubscriptionStore(database),
     serverId,
     paseoHome: config.paseoHome,
@@ -1883,6 +1884,7 @@ async function assemblePaseoDaemon({
     threadQueue,
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
+    hasPendingForChild: (agentId) => agentSubscriptions.hasPendingForTarget(agentId),
     isProtected: (agentId) =>
       agentSubscriptions.hasPendingForCaller(agentId) ||
       (wsServer?.agentMessages.hasPending(agentId) ?? false),

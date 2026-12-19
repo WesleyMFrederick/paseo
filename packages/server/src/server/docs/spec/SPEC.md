@@ -1,7 +1,7 @@
 # Paseo Server Living Specification
 
-**Version:** 0.8.0
-**Date:** 2026-12-17
+**Version:** 0.9.0
+**Date:** 2026-12-19
 **Status:** Draft
 
 The server package is the Paseo daemon: it runs agents, stores their state under the Paseo home folder, and streams updates to clients over WebSocket. This spec states what the package guarantees on the fork's `dev` branch. It gives full contracts for the parts this fork adds or changes most, and a map for the rest.
@@ -52,23 +52,22 @@ Lists in 003 and 007 to 009 are complete; lists in 002 and 006 are known callers
 
 ## Pending Changes
 
-One open pull request changes behavior in section 004. It is not merged, so this spec does not describe it. When it merges, update section 004 in the same change.
-
-- [Pull request 17](https://github.com/WesleyMFrederick/paseo/pull/17) — watch Git only for workspaces in use, behind a switch that is off by default
+None. Fork pull request 17 was superseded by upstream's `WorkspaceObservationCoordinator` (upstream PRs #13677, #13704, #13746, #13763) and removed in W2233.
 
 ---
 
 ## Change Log
 
-The spec stands at 0.8.0 with nine sections.
+The spec stands at 0.9.0 with nine sections.
 
-| Version | Date       | Changes                            |
-| ------- | ---------- | ---------------------------------- |
-| 0.8.0   | 2026-12-17 | Vision links                       |
-| 0.7.0   | 2026-12-17 | Start verbs                        |
-| 0.6.0   | 2026-12-17 | Log writers named                  |
-| 0.5.0   | 2026-12-17 | Row-level tables cut               |
-| 0.4.0   | 2026-12-17 | 009 split                          |
-| 0.3.0   | 2026-12-17 | Lists rebuilt; 008 split           |
-| 0.2.0   | 2026-12-17 | Claims narrowed; 007 split         |
-| 0.1.0   | 2026-12-17 | First spec, fork `dev` `92d4e1227` |
+| Version | Date       | Changes                                                                 |
+| ------- | ---------- | ----------------------------------------------------------------------- |
+| 0.9.0   | 2026-12-19 | Updated section 004 for upstream observation coordinator; cleared PR 17 |
+| 0.8.0   | 2026-12-17 | Vision links                                                            |
+| 0.7.0   | 2026-12-17 | Start verbs                                                             |
+| 0.6.0   | 2026-12-17 | Log writers named                                                       |
+| 0.5.0   | 2026-12-17 | Row-level tables cut                                                    |
+| 0.4.0   | 2026-12-17 | 009 split                                                               |
+| 0.3.0   | 2026-12-17 | Lists rebuilt; 008 split                                                |
+| 0.2.0   | 2026-12-17 | Claims narrowed; 007 split                                              |
+| 0.1.0   | 2026-12-17 | First spec, fork `dev` `92d4e1227`                                      |

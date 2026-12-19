@@ -127,6 +127,7 @@ export interface QueuedMessageDroppedInput {
 }
 
 export interface AgentSubscriptionsDependencies extends SubscriptionObservation {
+  threadQueue?: { noteClosedNotice(agentId: string): void };
   store: AgentSubscriptionStore;
   messages(): SubscriptionMessages;
   callerIsActive(agentId: string): Promise<boolean>;
@@ -160,6 +161,8 @@ export interface AgentSubscriptions {
   onAwaitedChange(listener: (subscriberAgentId: string) => void): () => void;
   /** True while `agentId` awaits active targets, is registering, recovering, or receiving delivery. */
   hasPendingForCaller(agentId: string): boolean;
+  /** True while a local target has a pending watch, active handoff/delivery, or is registering/recovering. */
+  hasPendingForTarget(agentId: string): boolean;
   /** Eagerly removes `boundToParent: true` subscriptions targeting `targetAgentId` on human detach. */
   onAgentDetached(targetAgentId: string): Promise<void>;
   /** Marks a local target as archiving so intermediate `turn_canceled` does not fire before `onAgentClosed`. */
@@ -232,6 +235,7 @@ export function createAgentSubscriptions(deps: AgentSubscriptionsDependencies): 
   const lastAwaitedCounts = new Map<string, number>();
   const lastLocalAwaitedCounts = new Map<string, number>();
   const registering = new Map<string, number>();
+  const registeringTargets = new Map<string, number>();
   const archivingTargets = new Map<string, number>();
 
   let closed = false;
@@ -537,6 +541,7 @@ export function createAgentSubscriptions(deps: AgentSubscriptionsDependencies): 
     const serverId = input.targetServerId ?? deps.serverId;
     if (input.watch) input.watch.activeDeliveries += 1;
     try {
+      const event = subscriptionNotificationEvents[input.reason];
       const receipt = await deps.messages().enqueue({
         recipientId: input.subscriberAgentId,
         messageId: input.messageId,
@@ -555,11 +560,14 @@ export function createAgentSubscriptions(deps: AgentSubscriptionsDependencies): 
           agentId: input.targetAgentId,
           serverId,
           title: input.title,
-          event: subscriptionNotificationEvents[input.reason],
+          event,
         },
         activeTurnBehavior: "steer",
         unarchive: false,
       });
+      if (event === "closed") {
+        deps.threadQueue?.noteClosedNotice(input.targetAgentId);
+      }
       const acknowledged = receipt.dispatched.catch((error) => {
         if (!(error instanceof DOMException) || error.name !== "AbortError") throw error;
       });
@@ -1219,11 +1227,18 @@ export function createAgentSubscriptions(deps: AgentSubscriptionsDependencies): 
       }),
 
     subscribe: (input) => {
+      const normalizedTargetServerId = normalizeServerId(input.targetServerId);
       registering.set(input.subscriberAgentId, (registering.get(input.subscriberAgentId) ?? 0) + 1);
+      if (!normalizedTargetServerId) {
+        registeringTargets.set(
+          input.targetAgentId,
+          (registeringTargets.get(input.targetAgentId) ?? 0) + 1,
+        );
+      }
       return serialize(async () => {
         if (closed) throw new Error("Agent subscriptions are closed");
         ensureEventHooks();
-        const targetServerId = normalizeServerId(input.targetServerId);
+        const targetServerId = normalizedTargetServerId;
         const initiallyActive = input.initiallyActive ?? false;
         const existing =
           input.boundToParent === undefined
@@ -1248,6 +1263,11 @@ export function createAgentSubscriptions(deps: AgentSubscriptionsDependencies): 
         const remaining = (registering.get(input.subscriberAgentId) ?? 1) - 1;
         if (remaining > 0) registering.set(input.subscriberAgentId, remaining);
         else registering.delete(input.subscriberAgentId);
+        if (!normalizedTargetServerId) {
+          const remainingTarget = (registeringTargets.get(input.targetAgentId) ?? 1) - 1;
+          if (remainingTarget > 0) registeringTargets.set(input.targetAgentId, remainingTarget);
+          else registeringTargets.delete(input.targetAgentId);
+        }
       });
     },
 
@@ -1320,6 +1340,21 @@ export function createAgentSubscriptions(deps: AgentSubscriptionsDependencies): 
       if (recovering || registering.has(agentId) || awaitedCount(agentId) > 0) return true;
       for (const watch of outgoingWatches(agentId)) {
         if (watch.activeDeliveries > 0) return true;
+      }
+      return false;
+    },
+
+    hasPendingForTarget(agentId) {
+      if (recovering || registeringTargets.has(agentId)) return true;
+      for (const watch of incomingLocalWatches(agentId)) {
+        if (
+          watch.wasActive ||
+          watch.awaitingInitialRun ||
+          watch.pendingHandoff ||
+          watch.activeDeliveries > 0
+        ) {
+          return true;
+        }
       }
       return false;
     },
