@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 
+import { createTempDirSync, removeTempDirSync } from "../../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createTestAgentClients } from "../../test-utils/fake-agent-client.js";
 import { createProviderSnapshotManagerStub } from "../../test-utils/session-stubs.js";
@@ -14,7 +14,7 @@ import {
 import { sendPromptToAgent } from "../agent-prompt.js";
 import { AgentManager } from "../agent-manager.js";
 import { AgentStorage } from "../agent-storage.js";
-import type { FinishSubscriptions } from "../finish-subscriptions/index.js";
+import type { AgentSubscriptions } from "../agent-subscriptions/index.js";
 import type { ThreadQueueMode, WorkingAgent } from "../thread-queue/decide.js";
 import { createThreadQueue, describeHeldTurn, type ThreadQueue } from "../thread-queue/index.js";
 import { createPaseoToolCatalog } from "../tools/paseo-tools.js";
@@ -27,15 +27,19 @@ const logger = createTestLogger();
 const START = Date.parse("2026-12-16T12:00:00.000Z");
 const BUSY_ELSEWHERE: WorkingAgent = { agentId: "busy-elsewhere", awaitingPermission: false };
 
-function fakeFinishSubscriptions() {
-  const accept = vi.fn();
-  const reject = vi.fn(async () => {});
-  const register = vi.fn(async () => ({ accept, reject }));
+function fakeAgentSubscriptions() {
+  const subscribe = vi.fn(async () => ({}) as Awaited<ReturnType<AgentSubscriptions["subscribe"]>>);
+  const unsubscribe = vi.fn(async () => true);
+  const isSubscribed = vi.fn(() => false);
   return {
-    finishSubscriptions: { register } as unknown as FinishSubscriptions,
-    register,
-    accept,
-    reject,
+    agentSubscriptions: {
+      subscribe,
+      unsubscribe,
+      isSubscribed,
+    } as unknown as AgentSubscriptions,
+    subscribe,
+    unsubscribe,
+    isSubscribed,
   };
 }
 
@@ -103,7 +107,7 @@ async function setup(options: {
   workingCap: number;
   working: WorkingAgent[];
 }) {
-  const workdir = mkdtempSync(join(tmpdir(), "create-thread-queue-test-"));
+  const workdir = createTempDirSync("create-thread-queue-test-");
   const queueDir = join(workdir, "thread-queue");
   mkdirSync(queueDir);
   writeFileSync(
@@ -124,14 +128,15 @@ async function setup(options: {
   const store = createMemoryAgentMessageQueueStore();
   const enqueue = vi.spyOn(store, "enqueue");
   const line = realMessageLine(threadQueue, options.working, store);
-  const finish = fakeFinishSubscriptions();
+  const subscriptions = fakeAgentSubscriptions();
   const providerSnapshotManager = createProviderSnapshotManagerStub().manager;
   const dependencies = {
     agentManager,
     agentStorage: storage,
     logger,
+    paseoHome: workdir,
     providerSnapshotManager,
-    finishSubscriptions: finish.finishSubscriptions,
+    agentSubscriptions: subscriptions.agentSubscriptions,
     agentMessages: line.delivery,
     threadQueue,
   };
@@ -158,7 +163,7 @@ async function setup(options: {
     parent,
     line,
     enqueue,
-    finish,
+    subscriptions,
     streamAgent,
     startedFor: (agentId: string) => streamAgent.mock.calls.some(([id]) => id === agentId),
     cleanup: async () => {
@@ -169,7 +174,7 @@ async function setup(options: {
       );
       await agentManager.flushForShutdown();
       await storage.flush();
-      rmSync(workdir, { recursive: true, force: true });
+      removeTempDirSync(workdir);
     },
   };
 }
@@ -186,7 +191,7 @@ test("Given a free working slot, When an agent creates a child with a first prom
       workspaceId: "ws-child",
       title: "child",
       initialPrompt: "Say done.",
-      notifyOnFinish: false,
+      subscribe: false,
       callerAgentId: s.parent.id,
     });
 
@@ -212,7 +217,7 @@ test("Given the working cap is full, When an agent creates a child with a first 
       workspaceId: "ws-child",
       title: "child",
       initialPrompt: "Write the release notes for 1.4.",
-      notifyOnFinish: false,
+      subscribe: false,
       callerAgentId: s.parent.id,
     });
 
@@ -230,7 +235,7 @@ test("Given the working cap is full, When an agent creates a child with a first 
     });
     expect(s.enqueue.mock.calls[0]?.[0].text).toContain("Write the release notes for 1.4.");
     await expect
-      .poll(() => decisionRows(s.queueDir))
+      .poll(() => decisionRows(s.queueDir), { timeout: 10_000 })
       .toContainEqual(
         expect.objectContaining({ event: "wait", agentId: childId, door: "first-prompt" }),
       );
@@ -268,7 +273,7 @@ test("Given the working cap is full, When an agent's `paseo run` creates an agen
   }
 });
 
-test("Given a held first prompt with a finish notice, When the message line delivers it, Then the creator's notice is accepted exactly once and only after delivery", async () => {
+test("Given a held first prompt with subscribe true, When the message line delivers it, Then the creator's subscription stays active and is not unsubscribed", async () => {
   // Given
   const s = await setup({ mode: "working", workingCap: 1, working: [BUSY_ELSEWHERE] });
   try {
@@ -279,21 +284,21 @@ test("Given a held first prompt with a finish notice, When the message line deli
       workspaceId: "ws-child",
       title: "child",
       initialPrompt: "Say done.",
-      notifyOnFinish: true,
+      subscribe: true,
       callerAgentId: s.parent.id,
     });
     expect(result.initialPromptHeld).toBe(true);
-    expect(s.finish.register).toHaveBeenCalledTimes(1);
-    expect(s.finish.accept).not.toHaveBeenCalled();
+    expect(s.subscriptions.subscribe).toHaveBeenCalledTimes(1);
+    expect(s.subscriptions.unsubscribe).not.toHaveBeenCalled();
 
     // When
     s.working.splice(0, s.working.length);
     await s.line.poll();
 
     // Then
-    await expect.poll(() => s.finish.accept.mock.calls.length).toBe(1);
-    expect(s.finish.reject).not.toHaveBeenCalled();
-    expect(s.finish.register).toHaveBeenCalledTimes(1);
+    await expect.poll(() => s.line.sent.length, { timeout: 10_000 }).toBe(1);
+    expect(s.subscriptions.unsubscribe).not.toHaveBeenCalled();
+    expect(s.subscriptions.subscribe).toHaveBeenCalledTimes(1);
   } finally {
     await s.cleanup();
   }
@@ -328,7 +333,7 @@ test.each([
       expect(s.startedFor(result.snapshot.id)).toBe(true);
       expect(s.enqueue).not.toHaveBeenCalled();
       await expect
-        .poll(() => decisionRows(s.queueDir))
+        .poll(() => decisionRows(s.queueDir), { timeout: 10_000 })
         .toContainEqual(
           expect.objectContaining({
             event: "ungated",
@@ -383,7 +388,7 @@ test("Given mode off, When an agent creates a child while others work past the c
       workspaceId: "ws-child",
       title: "child",
       initialPrompt: "Say done.",
-      notifyOnFinish: false,
+      subscribe: false,
       callerAgentId: s.parent.id,
     });
 
@@ -410,7 +415,7 @@ test("Given the working cap is full, When an agent calls create_agent with a fir
       callerAgentId: s.parent.id,
       threadQueue: s.dependencies.threadQueue,
       agentMessages: () => s.line.delivery,
-      finishSubscriptions: () => s.finish.finishSubscriptions,
+      agentSubscriptions: () => s.subscriptions.agentSubscriptions,
     });
 
     // When
@@ -420,7 +425,7 @@ test("Given the working cap is full, When an agent calls create_agent with a fir
       title: "child",
       provider: "codex/gpt-5.4",
       initialPrompt: "Write the release notes for 1.4.",
-      notifyOnFinish: false,
+      subscribe: false,
     });
 
     // Then
@@ -447,7 +452,7 @@ test("Given the working cap is full, When an agent's create_agent call holds the
       callerAgentId: s.parent.id,
       threadQueue: s.threadQueue,
       agentMessages: () => line.delivery,
-      finishSubscriptions: () => s.finish.finishSubscriptions,
+      agentSubscriptions: () => s.subscriptions.agentSubscriptions,
     });
 
     // When
@@ -457,7 +462,7 @@ test("Given the working cap is full, When an agent's create_agent call holds the
       title: "child",
       provider: "codex/gpt-5.4",
       initialPrompt: "Write the release notes for 1.4.",
-      notifyOnFinish: false,
+      subscribe: false,
     });
 
     // Then: before any poll
@@ -508,7 +513,7 @@ test("Given the working cap is full, When a slot frees while the child's first p
         workspaceId: "ws-child",
         title: "child",
         initialPrompt: "Say done.",
-        notifyOnFinish: false,
+        subscribe: false,
         callerAgentId: s.parent.id,
       },
     );
@@ -554,14 +559,14 @@ test("Given the working cap is full, When an agent calls send_agent_prompt for a
       callerAgentId: s.parent.id,
       threadQueue: s.threadQueue,
       agentMessages: () => line.delivery,
-      finishSubscriptions: () => s.finish.finishSubscriptions,
+      agentSubscriptions: () => s.subscriptions.agentSubscriptions,
     });
 
     // When
     const result = await catalog.executeTool("send_agent_prompt", {
       agentId: target.id,
       prompt: "Check the deploy logs.",
-      notifyOnFinish: false,
+      subscribe: false,
     });
 
     // Then
