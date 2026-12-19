@@ -1,51 +1,22 @@
 import { resolve } from "node:path";
 import type pino from "pino";
+import type { ProjectConfigStore } from "../../../utils/paseo-config-file.js";
 import type { WorkspaceDescriptorPayload } from "../../messages.js";
 import type {
   WorkspaceGitRuntimeSnapshot,
   WorkspaceGitService,
 } from "../../workspace-git-service.js";
 
-type WatchCandidate = Pick<
-  WorkspaceDescriptorPayload,
-  "id" | "workspaceDirectory" | "workspaceKind"
->;
-type InUse = (id: string) => boolean;
-type WatchTargets = Map<string, Set<string>>;
-
-/** Later active records supersede subscription snapshots, even when no longer Git workspaces. */
-export function selectWorkspaceGitTargets<T extends WatchCandidate>(
-  workspaces: Iterable<T> | Map<string, T>,
-) {
-  const byId = workspaces instanceof Map ? workspaces : new Map<string, T>();
-  if (!(workspaces instanceof Map)) {
-    for (const workspace of workspaces) byId.set(workspace.id, workspace);
-  }
-  const targets: WatchTargets = new Map();
-  for (const workspace of byId.values()) {
-    if (workspace.workspaceKind === "directory") continue;
-    const cwd = resolve(workspace.workspaceDirectory);
-    const ids = targets.get(cwd);
-    if (ids) ids.add(workspace.id);
-    else targets.set(cwd, new Set([workspace.id]));
-  }
-  return { byId, targets };
+interface WorkspaceCwdTarget {
+  workspaceIds: Set<string>;
+  gitWorkspaceIds: Set<string>;
+  unsubscribeConfig: () => void;
+  unsubscribeGit: (() => void) | null;
 }
 
-// Empty groups still represent demand. They need a catch-up if they become active.
-function retainInUse(targets: WatchTargets, inUse: InUse): number {
-  let kept = 0;
-  for (const ids of targets.values()) {
-    for (const id of ids) {
-      if (!inUse(id)) ids.delete(id);
-    }
-    if (ids.size) kept++;
-  }
-  return kept;
-}
-
-interface WorkspaceGitWatchState {
+interface WorkspaceWatchState {
   cwd: string;
+  isGit: boolean;
   lastBranchName: string | null;
 }
 
@@ -53,41 +24,50 @@ export interface WorkspaceGitObserverMetrics {
   watchedDirectoryCount: number;
   workspaceRecordCount: number;
   subscriptionCount: number;
+  forgeObservationCount: number;
 }
 
+export type ObservedWorkspaceInput = Pick<
+  WorkspaceDescriptorPayload,
+  "id" | "workspaceDirectory" | "workspaceKind"
+>;
+
 /**
- * Observes a workspace's git state on disk (via WorkspaceGitService) and drives the
- * live update fan-out: branch-change notifications, workspace-card refreshes, and
- * checkout status updates. It owns the per-cwd watch targets and the WorkspaceGitService
- * subscription handles. Filesystem subscriptions are keyed by cwd while descriptor and
- * branch state remain keyed by workspace id, so same-directory workspace records share one
- * watch without sharing identity or teardown lifetime.
+ * Observes a workspace's git state on disk (via WorkspaceGitService) and its paseo.json
+ * (via ProjectConfigStore), driving live update fan-out: branch-change notifications,
+ * workspace-card refreshes, and checkout status updates. Filesystem subscriptions are keyed by
+ * cwd while descriptor and branch state remain keyed by workspace id, so same-directory
+ * workspace records share one watch without sharing identity or teardown lifetime.
  *
  * Branch changes reach `onBranchChanged` from two paths that share `lastBranchName`: the
  * on-disk snapshot listener (handleBranchSnapshot) and the workspace-emit loop's Git runtime
  * projection (recordDescriptorState). Both stay inside this module so the shared state is coherent.
+ *
+ * Every workspace, Git or not, watches its paseo.json through the daemon's ProjectConfigStore
+ * and refreshes its workspace cards when the effective config changes.
  */
 export interface WorkspaceGitObserverService {
-  syncObservers(workspaces: Iterable<WorkspaceDescriptorPayload>, inUse?: InUse): void;
-  reconcileObservers(workspaces: Iterable<WatchCandidate>, inUse?: InUse): void;
-  refreshObservers(
-    mode: "off" | "in-use",
-    inUse: InUse | null,
-  ): {
-    targetCount: number;
-    inUseTargetCount: number | null;
-  };
+  syncObservers(workspaces: Iterable<WorkspaceDescriptorPayload>): void;
+  reconcileObservers(
+    workspaces: Iterable<ObservedWorkspaceInput>,
+    options?: { forgePoll?: Iterable<ObservedWorkspaceInput> },
+  ): void;
   recordDescriptorState(workspaceId: string, workspace: WorkspaceDescriptorPayload | null): void;
   handleBranchSnapshot(cwd: string, branchName: string | null): void;
+  isObservingCwd(cwd: string): boolean;
+  isObservingGitCwd(cwd: string): boolean;
+  isObservingForgeCwd(cwd: string): boolean;
   getMetrics(): WorkspaceGitObserverMetrics;
   removeForWorkspaceId(workspaceId: string): void;
   dispose(): void;
 }
 
 export function createWorkspaceGitObserverService(deps: {
-  workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace" | "peekSnapshot">;
+  workspaceGitService: Pick<WorkspaceGitService, "registerWorkspace" | "observeForge">;
+  projectConfigStore: Pick<ProjectConfigStore, "observe">;
   emitWorkspaceUpdateForCwd: (cwd: string) => Promise<void>;
   emitStatusUpdate: (cwd: string, snapshot: WorkspaceGitRuntimeSnapshot) => void;
+  onSnapshot?: (cwd: string, snapshot: WorkspaceGitRuntimeSnapshot) => void;
   onBranchChanged?: (
     workspaceId: string,
     oldBranch: string | null,
@@ -97,25 +77,24 @@ export function createWorkspaceGitObserverService(deps: {
 }): WorkspaceGitObserverService {
   const {
     workspaceGitService,
+    projectConfigStore,
     emitWorkspaceUpdateForCwd,
     emitStatusUpdate,
+    onSnapshot,
     onBranchChanged,
     logger,
   } = deps;
 
-  // Keep demand separate from active watches so a timer can restore filtered workspaces.
-  let demand = new Map<string, WatchCandidate>();
-  let filtered = false;
-  const watchTargets: WatchTargets = new Map();
-  const workspaceStates = new Map<string, WorkspaceGitWatchState>();
-  const subscriptions = new Map<string, () => void>();
+  const cwdTargets = new Map<string, WorkspaceCwdTarget>();
+  const workspaces = new Map<string, WorkspaceWatchState>();
+  const forgeSubscriptions = new Map<string, () => void>();
 
   function rememberDescriptorState(
     workspaceId: string,
     workspace: WorkspaceDescriptorPayload | null,
   ): void {
-    const state = workspaceStates.get(workspaceId);
-    if (!state) {
+    const state = workspaces.get(workspaceId);
+    if (!state?.isGit) {
       return;
     }
     const currentBranch = workspace?.gitRuntime?.currentBranch;
@@ -124,30 +103,51 @@ export function createWorkspaceGitObserverService(deps: {
     }
   }
 
-  function detach(workspaceId: string): void {
-    const state = workspaceStates.get(workspaceId);
+  function removeGitMembership(workspaceId: string, state: WorkspaceWatchState): void {
+    if (!state.isGit) {
+      return;
+    }
+    state.isGit = false;
+    state.lastBranchName = null;
+    const target = cwdTargets.get(state.cwd);
+    if (!target) {
+      return;
+    }
+    target.gitWorkspaceIds.delete(workspaceId);
+    if (target.gitWorkspaceIds.size === 0 && target.unsubscribeGit) {
+      const unsubscribe = target.unsubscribeGit;
+      target.unsubscribeGit = null;
+      unsubscribe();
+    }
+  }
+
+  function removeForWorkspaceId(workspaceId: string): void {
+    const state = workspaces.get(workspaceId);
     if (!state) {
       return;
     }
-    workspaceStates.delete(workspaceId);
-    const target = watchTargets.get(state.cwd);
-    target?.delete(workspaceId);
-    if (target?.size === 0) {
-      watchTargets.delete(state.cwd);
-      subscriptions.get(state.cwd)?.();
-      subscriptions.delete(state.cwd);
+    removeGitMembership(workspaceId, state);
+    workspaces.delete(workspaceId);
+    const target = cwdTargets.get(state.cwd);
+    if (!target) {
+      return;
+    }
+    target.workspaceIds.delete(workspaceId);
+    if (target.workspaceIds.size === 0) {
+      cwdTargets.delete(state.cwd);
+      target.unsubscribeConfig();
     }
   }
 
   function handleBranchSnapshot(cwd: string, branchName: string | null): void {
-    const target = watchTargets.get(cwd);
+    const target = cwdTargets.get(resolve(cwd));
     if (!target) {
       return;
     }
 
-    for (const workspaceId of target) {
-      const state = workspaceStates.get(workspaceId);
-      if (!state) {
+    for (const workspaceId of target.gitWorkspaceIds) {
+      const state = workspaces.get(workspaceId);
+      if (!state?.isGit) {
         continue;
       }
       const previousBranchName = state.lastBranchName;
@@ -159,100 +159,159 @@ export function createWorkspaceGitObserverService(deps: {
     }
   }
 
-  function attach(cwd: string, ids: Set<string>, priorDemand: WatchTargets | null): void {
-    if (!ids.size) return;
-    const target = watchTargets.get(cwd) ?? new Set<string>();
-    watchTargets.set(cwd, target);
-    for (const id of ids) {
-      target.add(id);
-      if (!workspaceStates.has(id)) workspaceStates.set(id, { cwd, lastBranchName: null });
+  function syncObserver(cwd: string, options: { isGit: boolean; workspaceId: string }): void {
+    const normalizedCwd = resolve(cwd);
+    const existingState = workspaces.get(options.workspaceId);
+    if (existingState && existingState.cwd !== normalizedCwd) {
+      removeForWorkspaceId(options.workspaceId);
     }
-    if (subscriptions.has(cwd)) return;
 
-    const listener = (snapshot: WorkspaceGitRuntimeSnapshot) => {
-      handleBranchSnapshot(cwd, snapshot.git.currentBranch ?? null);
-      void emitWorkspaceUpdateForCwd(cwd).catch((err) => {
-        logger.warn({ err, cwd }, "Failed to emit workspace update after git branch snapshot");
+    let target = cwdTargets.get(normalizedCwd);
+    if (!target) {
+      const unsubscribeConfig = projectConfigStore.observe({
+        repoRoot: normalizedCwd,
+        onChange: () => {
+          void emitWorkspaceUpdateForCwd(normalizedCwd).catch((error) => {
+            logger.warn(
+              { err: error, cwd: normalizedCwd },
+              "Failed to emit workspace update after paseo.json change",
+            );
+          });
+        },
       });
-      emitStatusUpdate(cwd, snapshot);
-    };
+      target = {
+        workspaceIds: new Set<string>(),
+        gitWorkspaceIds: new Set<string>(),
+        unsubscribeConfig,
+        unsubscribeGit: null,
+      };
+      cwdTargets.set(normalizedCwd, target);
+    }
+    target.workspaceIds.add(options.workspaceId);
+
+    let state = workspaces.get(options.workspaceId);
+    if (!state) {
+      state = {
+        cwd: normalizedCwd,
+        isGit: false,
+        lastBranchName: null,
+      };
+      workspaces.set(options.workspaceId, state);
+    }
+
+    if (!options.isGit) {
+      removeGitMembership(options.workspaceId, state);
+      return;
+    }
+
+    state.isGit = true;
+    target.gitWorkspaceIds.add(options.workspaceId);
+    if (target.unsubscribeGit) {
+      return;
+    }
+
+    let subscription: ReturnType<WorkspaceGitService["registerWorkspace"]>;
     try {
-      const subscription = workspaceGitService.registerWorkspace({ cwd }, listener);
-      subscriptions.set(cwd, subscription.unsubscribe);
+      subscription = workspaceGitService.registerWorkspace({ cwd: normalizedCwd }, (snapshot) => {
+        handleBranchSnapshot(normalizedCwd, snapshot.git.currentBranch ?? null);
+        onSnapshot?.(normalizedCwd, snapshot);
+        void emitWorkspaceUpdateForCwd(normalizedCwd).catch((error) => {
+          logger.warn(
+            { err: error, cwd: normalizedCwd },
+            "Failed to emit workspace update after git branch snapshot",
+          );
+        });
+        emitStatusUpdate(normalizedCwd, snapshot);
+      });
     } catch (error) {
-      for (const id of ids) detach(id);
+      removeGitMembership(options.workspaceId, state);
       throw error;
     }
-    // With filtering off, demand already has subscriptions except on retry after registerWorkspace threw, when replay is correct.
-    if (priorDemand?.has(cwd)) {
-      const snapshot = workspaceGitService.peekSnapshot(cwd);
-      if (snapshot) listener(snapshot);
+    target.unsubscribeGit = subscription.unsubscribe;
+  }
+
+  function ensureForgeObserver(normalizedCwd: string): void {
+    if (forgeSubscriptions.has(normalizedCwd)) {
+      return;
+    }
+    const subscription = workspaceGitService.observeForge({ cwd: normalizedCwd }, (snapshot) => {
+      onSnapshot?.(normalizedCwd, snapshot);
+      void emitWorkspaceUpdateForCwd(normalizedCwd).catch((error) => {
+        logger.warn(
+          { err: error, cwd: normalizedCwd },
+          "Failed to emit workspace update after forge PR snapshot",
+        );
+      });
+      emitStatusUpdate(normalizedCwd, snapshot);
+    });
+    forgeSubscriptions.set(normalizedCwd, subscription.unsubscribe);
+  }
+
+  function syncObservers(descriptors: Iterable<WorkspaceDescriptorPayload>): void {
+    for (const workspace of descriptors) {
+      syncObserver(workspace.workspaceDirectory, {
+        isGit: workspace.workspaceKind !== "directory",
+        workspaceId: workspace.id,
+      });
+      rememberDescriptorState(workspace.id, workspace);
     }
   }
 
-  function apply(targets: WatchTargets, priorDemand: WatchTargets): void {
-    for (const [id, state] of workspaceStates) {
-      if (targets.get(state.cwd)?.has(id)) continue;
-      if (targets.get(state.cwd)?.size) {
-        // The directory is still wanted, even if all of its workspace identities changed.
-        workspaceStates.delete(id);
-        watchTargets.get(state.cwd)?.delete(id);
-      } else {
-        detach(id);
-      }
-    }
-    for (const [cwd, ids] of targets) attach(cwd, ids, priorDemand);
+  function isObservingGitCwd(cwd: string): boolean {
+    const target = cwdTargets.get(resolve(cwd));
+    return Boolean(target?.unsubscribeGit);
   }
 
   return {
-    reconcileObservers(workspaces, inUse) {
-      const priorDemand = selectWorkspaceGitTargets(demand).targets;
-      const { byId, targets } = selectWorkspaceGitTargets(workspaces);
-      demand = byId;
-      if (inUse) retainInUse(targets, inUse);
-      apply(targets, priorDemand);
-      filtered = Boolean(inUse);
-    },
-    syncObservers(workspaces, inUse) {
-      const { byId, targets } = selectWorkspaceGitTargets(workspaces);
-      if (inUse) {
-        retainInUse(targets, inUse);
-        filtered = true;
-      }
-      for (const id of byId.keys()) {
-        const previous = workspaceStates.get(id);
-        if (previous && !targets.get(previous.cwd)?.has(id)) detach(id);
-      }
-      let priorDemand: WatchTargets | null = null;
-      for (const [cwd, ids] of targets) {
-        if (ids.size && !subscriptions.has(cwd)) {
-          priorDemand = selectWorkspaceGitTargets(demand).targets;
-          break;
+    reconcileObservers(nextWorkspaces, options) {
+      const retainedLive = new Map<string, ObservedWorkspaceInput>();
+      const liveGitCwds = new Set<string>();
+      for (const workspace of nextWorkspaces) {
+        retainedLive.set(workspace.id, workspace);
+        if (workspace.workspaceKind !== "directory") {
+          liveGitCwds.add(resolve(workspace.workspaceDirectory));
         }
       }
-      for (const [id, workspace] of byId) demand.set(id, workspace);
-      for (const [cwd, ids] of targets) attach(cwd, ids, priorDemand);
-      for (const [id, workspace] of byId) rememberDescriptorState(id, workspace);
-    },
-    refreshObservers(mode, inUse) {
-      const { targets } = selectWorkspaceGitTargets(demand);
-      const targetCount = targets.size;
-      if (mode === "off" && filtered) {
-        apply(targets, targets);
-        filtered = false;
+      const desiredForgeCwds = new Set<string>();
+      for (const workspace of options?.forgePoll ?? []) {
+        if (workspace.workspaceKind === "directory") {
+          continue;
+        }
+        const normalizedCwd = resolve(workspace.workspaceDirectory);
+        if (!liveGitCwds.has(normalizedCwd)) {
+          desiredForgeCwds.add(normalizedCwd);
+        }
       }
-      if (!inUse) return { targetCount, inUseTargetCount: null };
-      const inUseTargetCount = retainInUse(targets, inUse);
-      if (mode === "in-use") {
-        apply(targets, targets);
-        filtered = true;
+
+      // Attach new live watches and Forge-only polls before releasing old ones so upgrades
+      // (Forge-only -> full watch) and downgrades (full watch -> Forge-only) overlap briefly
+      // and keep the underlying batched Forge PR poll uninterrupted.
+      for (const workspace of retainedLive.values()) {
+        syncObserver(workspace.workspaceDirectory, {
+          isGit: workspace.workspaceKind !== "directory",
+          workspaceId: workspace.id,
+        });
       }
-      return { targetCount, inUseTargetCount };
+      for (const cwd of desiredForgeCwds) {
+        ensureForgeObserver(cwd);
+      }
+      for (const workspaceId of Array.from(workspaces.keys())) {
+        if (!retainedLive.has(workspaceId)) {
+          removeForWorkspaceId(workspaceId);
+        }
+      }
+      for (const [cwd, unsubscribe] of Array.from(forgeSubscriptions.entries())) {
+        if (!desiredForgeCwds.has(cwd)) {
+          forgeSubscriptions.delete(cwd);
+          unsubscribe();
+        }
+      }
     },
+    syncObservers,
     recordDescriptorState(workspaceId, nextWorkspace) {
-      const state = workspaceStates.get(workspaceId);
+      const state = workspaces.get(workspaceId);
       const newBranchName = nextWorkspace?.gitRuntime?.currentBranch;
-      if (state && onBranchChanged && newBranchName !== undefined) {
+      if (state?.isGit && onBranchChanged && newBranchName !== undefined) {
         if (newBranchName !== state.lastBranchName) {
           onBranchChanged(workspaceId, state.lastBranchName, newBranchName);
         }
@@ -260,29 +319,51 @@ export function createWorkspaceGitObserverService(deps: {
       rememberDescriptorState(workspaceId, nextWorkspace);
     },
 
-    handleBranchSnapshot: (cwd, branchName) => handleBranchSnapshot(resolve(cwd), branchName),
+    handleBranchSnapshot,
+
+    isObservingCwd(cwd: string): boolean {
+      return cwdTargets.has(resolve(cwd));
+    },
+
+    isObservingGitCwd,
+
+    isObservingForgeCwd(cwd: string): boolean {
+      const normalized = resolve(cwd);
+      return forgeSubscriptions.has(normalized) || isObservingGitCwd(normalized);
+    },
 
     getMetrics() {
+      let watchedDirectoryCount = 0;
+      let subscriptionCount = 0;
+      for (const target of cwdTargets.values()) {
+        if (target.gitWorkspaceIds.size > 0) watchedDirectoryCount += 1;
+        if (target.unsubscribeGit) subscriptionCount += 1;
+      }
+      let workspaceRecordCount = 0;
+      for (const state of workspaces.values()) {
+        if (state.isGit) workspaceRecordCount += 1;
+      }
       return {
-        watchedDirectoryCount: watchTargets.size,
-        workspaceRecordCount: workspaceStates.size,
-        subscriptionCount: subscriptions.size,
+        watchedDirectoryCount,
+        workspaceRecordCount,
+        subscriptionCount,
+        forgeObservationCount: forgeSubscriptions.size,
       };
     },
 
-    removeForWorkspaceId(workspaceId) {
-      demand.delete(workspaceId);
-      detach(workspaceId);
-    },
+    removeForWorkspaceId,
 
     dispose() {
-      for (const unsubscribe of subscriptions.values()) {
+      for (const unsubscribe of forgeSubscriptions.values()) {
         unsubscribe();
       }
-      subscriptions.clear();
-      demand.clear();
-      watchTargets.clear();
-      workspaceStates.clear();
+      forgeSubscriptions.clear();
+      for (const target of cwdTargets.values()) {
+        target.unsubscribeGit?.();
+        target.unsubscribeConfig();
+      }
+      cwdTargets.clear();
+      workspaces.clear();
     },
   };
 }
