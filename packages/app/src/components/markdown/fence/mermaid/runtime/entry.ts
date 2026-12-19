@@ -131,6 +131,22 @@ function measureDiagram(host: HTMLElement, svg: SVGSVGElement | null): DiagramSi
   };
 }
 
+// Mermaid/Pele default tick intervals can leave date labels overlapping even at column width.
+// Keep the grid and omit only labels that collide with the previous visible label.
+function thinGanttLabels(svg: SVGSVGElement): void {
+  for (const grid of svg.querySelectorAll(".grid")) {
+    let previousRight = -Infinity;
+    for (const label of grid.querySelectorAll<SVGTextElement>(".tick text")) {
+      const rect = label.getBoundingClientRect();
+      if (rect.left < previousRight) {
+        label.style.visibility = "hidden";
+      } else {
+        previousRight = rect.right;
+      }
+    }
+  }
+}
+
 function render(message: MermaidRuntimeRenderMessage): void {
   try {
     const { svg } = renderDiagram(message.source, {
@@ -150,6 +166,9 @@ function render(message: MermaidRuntimeRenderMessage): void {
     const element = host.querySelector("svg");
     if (element) {
       stretchToFrame(element);
+      if (message.thinGanttLabels) {
+        thinGanttLabels(element);
+      }
     }
     const size = measureDiagram(host, element);
     sendToHost({

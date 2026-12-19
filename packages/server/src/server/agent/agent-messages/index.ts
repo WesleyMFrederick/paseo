@@ -1,16 +1,24 @@
 export {
   formatAgentMessage,
+  getNotificationOnlySourceAgentIds,
+  isNotificationOnlyPrompt,
   parseAgentMessage,
   parseAgentMessages,
   prepareAgentMessage,
+  prepareAuthoredMessage,
   projectAgentMessages,
   formatSystemNotificationPrompt,
   type AgentPromptSource,
 } from "./envelope.js";
 export {
+  AgentMessageWithdrawnError,
   createAgentMessageDelivery,
+  RECIPIENT_CLOSURE_REASONS,
   type AgentMessageDelivery,
+  type AgentMessageRemovalReason,
   type Dispatched,
+  type RecipientClosureReason,
+  type RecipientStartupStatus,
 } from "./delivery.js";
 export type { AgentMessageBehavior } from "./guidance.js";
 export {
@@ -24,5 +32,8 @@ export {
   type QueuedMessageUrgency,
   type WithdrawStoreResult,
 } from "./store.js";
-export { createJsonAgentMessageQueueStore, type CorruptQueueFile } from "./internal/json-store.js";
 export { createMemoryAgentMessageQueueStore } from "./internal/memory-store.js";
+export {
+  agentMessageQueueSchema,
+  createSqliteAgentMessageQueueStore,
+} from "./internal/sqlite-store.js";

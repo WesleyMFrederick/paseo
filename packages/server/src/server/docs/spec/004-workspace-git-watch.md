@@ -4,21 +4,21 @@
 
 Each client session keeps a watch list: the workspaces whose Git state that session observes. A workspace on a session's list sends live branch and checkout updates to that session. This section covers the session's list; the shared Git service and the daemon's project-root watches have their own lifetimes (see Watch Lifetimes).
 
-**Sources:** `session.ts` (`reconcileWorkspaceGitObservers`, `syncWorkspaceGitObserverForWorkspace`, `wantsEvent`, `emitSubscribedEvent`, `emitWorkspaceUpdateForCwd`, `legacyWantsEvent`), `session/workspace-git-observer/workspace-git-observer-service.ts` (`createWorkspaceGitObserverService`), `workspace-git-service.ts` (`removeWorkspaceListener`, `WORKSPACE_GIT_RELEASE_GRACE_MS`), `workspace-reconciliation-service.ts` (`syncProjectRootWatches`), `workspace-directory.ts` (`listObservationTargets`), `session/checkout/checkout-session.ts` (`emitStatusUpdate`). Paths are relative to `packages/server/src/server/`.
+**Sources:** `session.ts` (`workspaceObservation`, `refreshObservationProducers`, `wantsEvent`, `emitSubscribedEvent`, `emitWorkspaceUpdateForCwd`, `legacyWantsEvent`), `session/workspace-git-observer/workspace-observation-coordinator.ts` (`createWorkspaceObservationCoordinator`, `reconcileNow`), `session/workspace-git-observer/active-workspace-policy.ts` (`planWorkspaceObservation`), `session/workspace-git-observer/workspace-git-observer-service.ts` (`createWorkspaceGitObserverService`), `workspace-git-service.ts` (`removeWorkspaceListener`, `WORKSPACE_GIT_RELEASE_GRACE_MS`), `workspace-reconciliation-service.ts` (`syncProjectRootWatches`), `workspace-directory.ts` (`listObservationTargets`), `session/checkout/checkout-session.ts` (`emitStatusUpdate`). Paths are relative to `packages/server/src/server/`.
 
 ## Watch List Inputs
 
-`reconcileWorkspaceGitObservers` builds the list from two inputs and drops every session watch not on it.
+`createWorkspaceObservationCoordinator` (`reconcileNow` and debounced reconciliation) plans which workspaces get live Git watches, light open-PR polling, or one-shot refreshes from the session's demand inputs and drops watches no longer selected.
 
-| Input                       | Turned on by                                                                                                                      | Workspaces it adds                                                                     |
+| Input                       | Turned on by                                                                                                                      | Workspaces it feeds into observation planning                                          |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | **Workspace subscriptions** | `fetch_workspaces_request` with `subscribe`                                                                                       | Each workspace the session last sent as an upsert on any workspace subscription        |
 | **Checkout status demand**  | `session.events.set_subscription.request` naming `checkout_status_update`, or implicitly for a legacy client (`legacyWantsEvent`) | Every active workspace in an active project, except ones whose publication is deferred |
+| **Active / viewed demand**  | Focused agents, focused terminals, subscribed timelines, running agents, and recent explicit requests                             | Elevated to live Git watches (`planWorkspaceObservation`)                              |
 
-- The session joins both inputs (`reconcileWorkspaceGitObservers`)
-- With neither input, the list is empty and the session observes nothing
-- The list is rebuilt when a workspace subscription starts or ends, and when an event subscription naming `checkout_status_update` starts or ends
-- A single workspace created, changed or imported is added only when a workspace subscription's filter matches it or checkout status demand is on (`syncWorkspaceGitObserverForWorkspace`)
+- The observation coordinator joins subscription and checkout demand, then applies `planWorkspaceObservation`: active/viewed/running workspaces receive live watches, open-PR workspaces receive light polling without file watches, and remaining idle workspaces receive bounded one-shot refreshes
+- With neither workspace subscription nor checkout status demand, the session observes nothing
+- Reconciliation runs when a workspace subscription starts or ends, when an event subscription naming `checkout_status_update` starts or ends (`refreshObservationProducers` + `workspaceObservation.reconcileNow`), and as focus or agent state changes
 - An archived or removed workspace leaves the list (`removeForWorkspaceId`)
 
 ## Session Watch Rules
@@ -51,16 +51,13 @@ Each Git snapshot for a folder on a session's list triggers three actions in tha
 
 A workspace-card subscription alone does not deliver `checkout_status_update` to a client that uses event subscriptions.
 
-## Pending Changes
-
-Pull request 17 changes this section's inputs and is not merged; the index describes it. See [Pending Changes](SPEC.md#Pending%20Changes).
-
 ## Version History
 
-This section is at 0.3.0.
+This section is at 0.4.0.
 
-| Version | Date       | Changes                                                                 |
-| ------- | ---------- | ----------------------------------------------------------------------- |
-| 0.3.0   | 2026-12-17 | Fingerprint skip, default grace, both inputs joined                     |
-| 0.2.0   | 2026-12-17 | Split session demand from watch lifetimes; named the two delivery gates |
-| 0.1.0   | 2026-12-17 | First contract                                                          |
+| Version | Date       | Changes                                                                                        |
+| ------- | ---------- | ---------------------------------------------------------------------------------------------- |
+| 0.4.0   | 2026-12-19 | Adopted upstream `WorkspaceObservationCoordinator` / `planWorkspaceObservation`; dropped PR 17 |
+| 0.3.0   | 2026-12-17 | Fingerprint skip, default grace, both inputs joined                                            |
+| 0.2.0   | 2026-12-17 | Split session demand from watch lifetimes; named the two delivery gates                        |
+| 0.1.0   | 2026-12-17 | First contract                                                                                 |
