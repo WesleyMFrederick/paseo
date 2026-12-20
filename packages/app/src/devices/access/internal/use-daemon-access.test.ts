@@ -1,14 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DaemonRpcError } from "@getpaseo/client";
-import type { AccessAccountEntry } from "@getpaseo/protocol/access";
-import {
-  messageOf,
-  resolveAccessState,
-  watchDirectory,
-  type AccessSources,
-  type Directory,
-  type DirectorySource,
-} from "./use-daemon-access";
+import { resolveAccessState, type AccessSources } from "./use-daemon-access";
 
 type StatusData = NonNullable<AccessSources["statusData"]>;
 
@@ -18,7 +9,7 @@ function status(accountId: string): StatusData {
     policy: { mode: "protected", relayRequiresAuth: false, updatedAt: "2026-12-19T00:00:00Z" },
     currentAccount: {
       id: accountId,
-      kind: "user",
+      service: false,
       label: accountId,
       avatarRevision: null,
       permissions: [],
@@ -93,59 +84,5 @@ describe("resolveAccessState", () => {
         }),
       ).status,
     ).toBe("ready");
-  });
-});
-
-describe("messageOf", () => {
-  it("prefers the message the host wrote for people", () => {
-    const error = new DaemonRpcError({
-      requestId: "r1",
-      error: "Only owners can do that.",
-      requestType: "access.policy.set.request",
-      code: "forbidden",
-    });
-    expect(messageOf(error)).not.toContain("requestType");
-    expect(messageOf(error)).toBe("Only owners can do that.");
-  });
-
-  it("falls back to the plain message", () => {
-    expect(messageOf(new Error("offline"))).toBe("offline");
-    expect(messageOf("boom")).toBe("boom");
-  });
-});
-
-describe("watchDirectory", () => {
-  it("tags answers with its connection and drops the ones that arrive after it closes", () => {
-    let send: (accounts: AccessAccountEntry[]) => void = () => {};
-    let released = false;
-    let fail: (cause: unknown) => void = () => {};
-    const source: DirectorySource = {
-      observeAccessAccounts: (listener) => {
-        send = (accounts) => listener({ accounts });
-        return {
-          subscribe: (handlers) => {
-            fail = handlers.error;
-            return () => {};
-          },
-          ready: new Promise(() => {}),
-          release: () => {
-            released = true;
-          },
-        };
-      },
-    };
-    const seen: Directory[] = [];
-    const stop = watchDirectory(source, 1, (published) => seen.push(published));
-    send([]);
-    expect(seen.map((published) => published.epoch)).toEqual([1]);
-
-    fail(new Error("lost"));
-    expect(seen.map((published) => published.error)).toEqual([null, "lost"]);
-
-    stop();
-    send([]);
-    fail(new Error("late"));
-    expect(seen).toHaveLength(2);
-    expect(released).toBe(true);
   });
 });

@@ -114,6 +114,7 @@ import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import { WorkspaceArchiveOperations } from "./workspace-archive-operations.js";
 import type { WorkspaceArchiveFactory } from "./workspace-archive/index.js";
+import { terminalAttentionTitle, type TerminalAttentionReason } from "./terminal-attention.js";
 import { ProjectIconStore } from "../utils/project-custom-icon.js";
 
 function resolveWorkspaceArchiveOperations(
@@ -187,6 +188,7 @@ import { DaemonPasswordStore } from "./auth/daemon-password-store.js";
 import { isOwnerSocket } from "./owner-ipc.js";
 import {
   isValidEd25519PublicKeyB64,
+  type AccessCallerIdentity,
   type AccessChallenge,
   type AccessService,
   type AccessTransport,
@@ -338,8 +340,6 @@ type WebSocketRuntimeDiagnosticPayload = WebSocketRuntimeDiagnosticSnapshot<
 >;
 type WebSocketRuntimeMetricsLogPayload = Omit<WebSocketRuntimeDiagnosticPayload, "collectedAt">;
 
-type TerminalAttentionReason = "finished" | "needs_input";
-
 function resolveTerminalAttentionReason(input: {
   attentionReason?: TerminalActivity["attentionReason"];
   previousState: "working" | "idle" | "attention" | null;
@@ -350,10 +350,6 @@ function resolveTerminalAttentionReason(input: {
   if (input.state === "attention") return "needs_input";
   if (input.previousState === "working" && input.state === "idle") return "finished";
   return null;
-}
-
-function terminalAttentionTitle(reason: TerminalAttentionReason): string {
-  return reason === "needs_input" ? "Terminal needs input" : "Terminal finished";
 }
 
 function createFallbackWorkspaceGitSnapshot(cwd: string): WorkspaceGitRuntimeSnapshot {
@@ -2167,27 +2163,12 @@ export class VoiceAssistantWebSocketServer {
         }
         return this.handleSessionSetDaemonPassword(connection, input);
       },
-      getAccessCallerContext: () => ({
-        accountId: connection?.accountId,
-        provenDevice: connection?.provenDevice,
-        transport: connection ? this.accessTransportOf(connection) : undefined,
-        sessionId: connection?.session.getSessionId(),
-      }),
+      getAccessCallerContext: () => (connection ? this.accessCallerOf(connection) : {}),
       onAccessPolicyApplied: (event) => {
         if (!connection) {
           throw new Error("Session connection is not initialized");
         }
-        if (event.enrolledCredential) {
-          connection.credentialId = event.enrolledCredential.id;
-          this.networkTunnel.bindSessionToCredential(
-            connection.session.getSessionId(),
-            event.enrolledCredential.id,
-          );
-          if (connection.authMethod === "unprotected") {
-            connection.authMethod = "device_key";
-          }
-          this.rekeyReconnectableSession(connection);
-        }
+        this.adoptEnrolledCredential(connection, event.enrolledCredential);
         // The policy listener already started this change's eviction when the service emitted it.
         return this.latestPolicyEviction;
       },
@@ -2543,6 +2524,12 @@ export class VoiceAssistantWebSocketServer {
     }
 
     pending.authenticating = true;
+    if (
+      pending.admission &&
+      this.accessService?.helloSupersedesUpgrade(pending.admission, message)
+    ) {
+      pending.admission = null;
+    }
     if (!pending.admission) {
       const admissionStatus = await this.admitPendingHello(ws, message, pending);
       if (admissionStatus !== "admitted") {
@@ -3195,6 +3182,8 @@ export class VoiceAssistantWebSocketServer {
         pushTokenRevocation: true,
         // COMPAT(pushNotificationPreferences): added in v0.18.0, remove gate after 2027-06-01.
         pushNotificationPreferences: true,
+        // COMPAT(pushNotificationHidePreviews): added in v0.22.0, remove gate after 2027-06-18.
+        pushNotificationHidePreviews: true,
         // COMPAT(plugins): added in v0.3.0, remove gate after 2027-08-07.
         plugins: true,
         pluginManagement: true,
@@ -3451,10 +3440,15 @@ export class VoiceAssistantWebSocketServer {
       };
     }
     if (result.passwordConfigured) {
-      const disconnectedSessionCount = await this.evictSessionsAfterPasswordChange({
+      const eviction = this.evictSessionsAfterPasswordChange({
         exceptSessionId: connection.session.getSessionId(),
         closeReason: result.previousConfigured ? "Incorrect password" : "Password required",
       });
+      const change = this.accessService?.recordPasswordLogin(this.accessCallerOf(connection));
+      if (change) {
+        this.adoptEnrolledCredential(connection, change.enrolledCredential);
+      }
+      const disconnectedSessionCount = await eviction;
       return {
         passwordConfigured: true,
         disconnectedSessionCount,
@@ -3465,6 +3459,22 @@ export class VoiceAssistantWebSocketServer {
       passwordConfigured: false,
       disconnectedSessionCount: 0,
     };
+  }
+
+  // A change the caller made may have enrolled its device; its live session now stands on that.
+  private adoptEnrolledCredential(
+    connection: SessionConnection,
+    credential: { id: string } | null,
+  ): void {
+    if (!credential) {
+      return;
+    }
+    connection.credentialId = credential.id;
+    this.networkTunnel.bindSessionToCredential(connection.session.getSessionId(), credential.id);
+    if (connection.authMethod === "unprotected") {
+      connection.authMethod = "device_key";
+    }
+    this.rekeyReconnectableSession(connection);
   }
 
   private resolvePasswordStore(
@@ -3490,6 +3500,7 @@ export class VoiceAssistantWebSocketServer {
             closeReason: event.previousConfigured ? "Incorrect password" : "Password required",
           }),
         );
+        this.accessService?.recordPasswordLogin();
       } else {
         this.broadcastServerInfoUpdate();
       }
@@ -3600,6 +3611,15 @@ export class VoiceAssistantWebSocketServer {
     return 0;
   }
 
+  private accessCallerOf(connection: SessionConnection): AccessCallerIdentity {
+    return {
+      accountId: connection.accountId,
+      provenDevice: connection.provenDevice,
+      transport: this.accessTransportOf(connection),
+      sessionId: connection.session.getSessionId(),
+    };
+  }
+
   private accessTransportOf(connection: SessionConnection): AccessTransport {
     if (connection.authMethod === "local_credential") {
       return "local_ipc";
@@ -3631,6 +3651,11 @@ export class VoiceAssistantWebSocketServer {
     exceptSessionId?: string;
     closeReason: "Password required" | "Incorrect password";
   }): Promise<number> {
+    // A password means access control, and tunnels outlive the session that issued them.
+    this.networkTunnel.revokeUnprotected({
+      relayOnly: false,
+      exceptSessionId: options.exceptSessionId,
+    });
     return this.evictSessionsMatching({
       shouldEvict: (connection) =>
         !this.shouldPreserveSessionOnPasswordChange(connection, options.exceptSessionId),

@@ -6,7 +6,7 @@ import Link from "lucide-react-native/icons/link";
 import Plus from "lucide-react-native/icons/plus";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { DaemonSessionSummary } from "@getpaseo/protocol/daemon-clients";
-import { AccountAvatar } from "@/components/account-avatar";
+import { HostAccountAvatar } from "@/accounts";
 import {
   SettingsCard,
   SettingsCollapsibleRow,
@@ -25,6 +25,7 @@ import {
 } from "@/devices/device-display";
 import { StatusDot } from "@/devices/status-dot";
 import { ICON_SIZE } from "@/styles/theme";
+import type { InviteTargetAccount } from "./invite-form-model";
 import {
   describeInviteExpiry,
   type AccountRole,
@@ -83,37 +84,50 @@ export type AccountsSectionActions = Pick<
 >;
 
 export function YourAccountSection({
+  serverId,
   account,
   nowMs,
   actions,
+  onEditProfile,
 }: {
+  serverId: string;
   account: AccountView;
   nowMs: number;
   actions: AccountsSectionActions;
+  onEditProfile: () => void;
 }) {
   const { t } = useTranslation();
   return (
     <SettingsSection title={t("devices.access.yourAccountTitle")}>
       <SettingsCard testID="devices-your-account-card">
-        <AccountRow account={account} nowMs={nowMs} actions={actions} defaultExpanded />
+        <AccountRow
+          serverId={serverId}
+          account={account}
+          nowMs={nowMs}
+          actions={actions}
+          defaultExpanded
+          onEditProfile={onEditProfile}
+        />
       </SettingsCard>
     </SettingsSection>
   );
 }
 
 export function SharedAccessSection({
+  serverId,
   accounts,
   invitations,
   nowMs,
   actions,
   onAddDeviceForAccount,
 }: {
+  serverId: string;
   accounts: readonly AccountView[];
   invitations: readonly InvitationView[];
   nowMs: number;
   actions: AccountsSectionActions;
   /** Offers `Add device` on each shared account. Without it the button is not drawn. */
-  onAddDeviceForAccount?: (accountId: string) => void;
+  onAddDeviceForAccount?: (account: InviteTargetAccount) => void;
 }) {
   const { t } = useTranslation();
   if (accounts.length === 0 && invitations.length === 0) return null;
@@ -123,6 +137,7 @@ export function SharedAccessSection({
         {accounts.map((account) => (
           <AccountRow
             key={account.id}
+            serverId={serverId}
             account={account}
             nowMs={nowMs}
             actions={actions}
@@ -141,7 +156,7 @@ export function SharedAccessSection({
   );
 }
 
-/** Live sessions admitted without a device credential: local, hub, password or legacy. */
+/** Live sessions no account card stands for: local, hub, password, legacy and service accounts. */
 export function OtherConnectionsSection({
   sessions,
 }: {
@@ -172,17 +187,22 @@ export function OtherConnectionsSection({
 }
 
 function AccountRow({
+  serverId,
   account,
   nowMs,
   actions,
   defaultExpanded = false,
   onAddDevice,
+  onEditProfile,
 }: {
+  serverId: string;
   account: AccountView;
   nowMs: number;
   actions: AccountsSectionActions;
   defaultExpanded?: boolean;
-  onAddDevice?: (accountId: string) => void;
+  onAddDevice?: (account: InviteTargetAccount) => void;
+  /** Offers `Edit` on the row. Only your own account has a profile you can change. */
+  onEditProfile?: () => void;
 }) {
   const { t } = useTranslation();
   const isCompact = useIsCompactFormFactor();
@@ -191,8 +211,24 @@ function AccountRow({
   const showRevokeAccount = account.canRevokeAccount;
   // `react-perf/jsx-no-jsx-as-prop` wants an element passed as a prop to be stable.
   const avatar = useMemo(
-    () => <AccountAvatar accountId={account.id} label={account.label} />,
-    [account.id, account.label],
+    () => (
+      <HostAccountAvatar
+        serverId={serverId}
+        accountId={account.id}
+        label={account.label}
+        avatarRevision={account.avatarRevision}
+      />
+    ),
+    [account.avatarRevision, account.id, account.label, serverId],
+  );
+  const editButton = useMemo(
+    () =>
+      onEditProfile ? (
+        <Button variant="outline" size="sm" onPress={onEditProfile} testID="devices-edit-profile">
+          {t("accounts.profile.edit")}
+        </Button>
+      ) : undefined,
+    [onEditProfile, t],
   );
   const roleBadge = useMemo(() => <RoleBadge role={account.role} />, [account.role]);
   return (
@@ -200,6 +236,7 @@ function AccountRow({
       label={account.label}
       leading={avatar}
       labelAccessory={roleBadge}
+      control={editButton}
       hint={isCompact ? summary : undefined}
       summary={isCompact ? undefined : summary}
       defaultExpanded={defaultExpanded}
@@ -278,11 +315,11 @@ function AccountActionsRow({
   onRevokeAccess,
 }: {
   account: AccountView;
-  onAddDevice?: (accountId: string) => void;
+  onAddDevice?: (account: InviteTargetAccount) => void;
   onRevokeAccess?: AccountsSectionActions["revokeAccount"];
 }) {
   const { t } = useTranslation();
-  const handleAddDevice = useCallback(() => onAddDevice?.(account.id), [account.id, onAddDevice]);
+  const handleAddDevice = useCallback(() => onAddDevice?.(account), [account, onAddDevice]);
   const handleRevokeAccess = useCallback(() => {
     void onRevokeAccess?.(account);
   }, [account, onRevokeAccess]);
