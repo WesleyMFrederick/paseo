@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
+import { createTempDir } from "../../../test-utils/temp-dir.js";
 import {
   createAgentMessageDelivery,
   createJsonAgentMessageQueueStore,
@@ -423,8 +423,7 @@ function openDaemon(paseoHome: string) {
 }
 
 test("Given messages held by the rule, When the daemon restarts, Then they are still saved, keep their wait start, and all go out once the rule says yes", async () => {
-  const home = await mkdtemp(join(tmpdir(), "paseo-thread-queue-line-"));
-  onTestFinished(() => rm(home, { recursive: true, force: true }));
+  const home = await createTempDir("paseo-thread-queue-line-");
   const peer = { kind: "agent-message" as const, agentId: "worker" };
 
   const first = openDaemon(home);
@@ -459,8 +458,7 @@ test("Given messages held by the rule, When the daemon restarts, Then they are s
 // its answer, and the later delivery takes no second slot.
 test("Given an idle recipient and a working cap full with another thread, When an agent sends to it, Then the receipt names place 1 before the clock moves, and once a slot frees it is delivered once with one wait and one admit row", async () => {
   // Given
-  const dir = await mkdtemp(join(tmpdir(), "delivery-thread-queue-real-"));
-  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const dir = await createTempDir("delivery-thread-queue-real-");
   await writeFile(
     join(dir, "settings.json"),
     JSON.stringify({ version: 1, mode: "working", workingCap: 1, idleCap: 10 }),
@@ -551,8 +549,7 @@ async function createCappedLine(options: { running?: boolean } = {}) {
   onTestFinished(() => {
     vi.useRealTimers();
   });
-  const dir = await mkdtemp(join(tmpdir(), "delivery-thread-queue-capped-"));
-  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const dir = await createTempDir("delivery-thread-queue-capped-");
   const writeSettings = (mode: "off" | "shadow" | "working" | "both") =>
     writeFile(
       join(dir, "settings.json"),

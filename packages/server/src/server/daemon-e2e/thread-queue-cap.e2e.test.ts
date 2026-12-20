@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "vitest";
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
 import type { AgentPromptInput } from "../agent/agent-sdk-types.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { createDaemonTestContext, type DaemonTestContext } from "../test-utils/index.js";
@@ -35,7 +35,7 @@ test("Given a working cap of 2, When an agent sends 8 messages to 8 idle agents,
   const turnsOpen: Array<() => void> = [];
   let working = 0;
   let mostWorking = 0;
-  const cwd = await mkdtemp(path.join(tmpdir(), "thread-queue-cap-e2e-"));
+  const cwd = await createTempDir("thread-queue-cap-e2e-", { cleanup: "manual" });
   let ctx: DaemonTestContext | undefined;
   try {
     ctx = await createDaemonTestContext({
@@ -136,6 +136,6 @@ test("Given a working cap of 2, When an agent sends 8 messages to 8 idle agents,
   } finally {
     for (const release of turnsOpen.splice(0)) release();
     await ctx?.cleanup();
-    await rm(cwd, { recursive: true, force: true });
+    await removeTempDir(cwd);
   }
 }, 180_000);

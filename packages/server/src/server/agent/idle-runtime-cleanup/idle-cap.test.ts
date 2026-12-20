@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
+import { createTempDirSync } from "../../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import type { ThreadQueueMode, WorkingAgent } from "../thread-queue/decide.js";
 import { createThreadQueue } from "../thread-queue/index.js";
@@ -55,8 +55,7 @@ function scenario(options: {
   /** Agents a pending finish subscription names as the child. */
   pendingForChildIds?: string[];
 }) {
-  const dir = mkdtempSync(join(tmpdir(), "idle-cap-test-"));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = createTempDirSync("idle-cap-test-");
   if (options.mode !== "no settings file") {
     writeFileSync(
       join(dir, "settings.json"),

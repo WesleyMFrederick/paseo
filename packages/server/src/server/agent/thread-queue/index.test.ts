@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { createTempDirSync, removeTempDirSync } from "../../../test-utils/temp-dir.js";
 import { SLOT_HOLD_MS, STALL_AFTER_MS, type ThreadQueueMode, type WorkingAgent } from "./decide.js";
 import { createThreadQueue, describeHeldTurn, type ThreadQueue } from "./index.js";
 
@@ -27,14 +27,14 @@ let working: WorkingAgent[];
 let queue: ThreadQueue;
 
 beforeEach(() => {
-  dir = mkdtempSync(path.join(tmpdir(), "thread-queue-"));
+  dir = createTempDirSync("thread-queue-", { cleanup: "manual" });
   clock = START;
   working = [];
   queue = createThreadQueue({ dir, now: () => clock, workingAgents: () => working });
 });
 
 afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
+  removeTempDirSync(dir);
 });
 
 function busy(...agentIds: string[]): WorkingAgent[] {
