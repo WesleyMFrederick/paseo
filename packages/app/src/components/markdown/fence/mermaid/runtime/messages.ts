@@ -7,6 +7,7 @@ export interface MermaidRuntimeRenderMessage {
   colorScheme: DiagramColorScheme;
   interactive: boolean;
   thinGanttLabels?: boolean;
+  availableWidth?: number;
 }
 
 export type MermaidRuntimeMessage =
@@ -17,7 +18,7 @@ export type MermaidRuntimeMessage =
       source: string;
       colorScheme: DiagramColorScheme;
     } & DiagramDimensions)
-  | { type: "renderError"; revision: number };
+  | { type: "renderError"; revision: number; line: number | null };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -25,6 +26,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isColorScheme(value: unknown): value is DiagramColorScheme {
   return value === "light" || value === "dark";
+}
+
+function isSourceLine(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
 export function parseMermaidRuntimeRenderMessage(
@@ -48,6 +53,11 @@ export function parseMermaidRuntimeRenderMessage(
     colorScheme: value.colorScheme,
     interactive: value.interactive,
     ...(value.thinGanttLabels === true ? { thinGanttLabels: true } : {}),
+    ...(typeof value.availableWidth === "number" &&
+    Number.isFinite(value.availableWidth) &&
+    value.availableWidth > 0
+      ? { availableWidth: value.availableWidth }
+      : {}),
   };
 }
 
@@ -63,7 +73,11 @@ export function parseMermaidRuntimeMessage(value: unknown): MermaidRuntimeMessag
     typeof value.revision === "number" &&
     Number.isInteger(value.revision)
   ) {
-    return { type: "renderError", revision: value.revision };
+    return {
+      type: "renderError",
+      revision: value.revision,
+      line: isSourceLine(value.line) ? value.line : null,
+    };
   }
   if (
     value.type === "rendered" &&

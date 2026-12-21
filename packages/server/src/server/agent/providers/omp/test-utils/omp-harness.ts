@@ -621,6 +621,10 @@ export class OmpHarness {
     return this.requireSession().stopBackgroundWork(id);
   }
 
+  isAwaitingBackgroundWork(): boolean {
+    return this.requireSession().isAwaitingBackgroundWork();
+  }
+
   backgroundWorkUpdates() {
     return this.events.flatMap((event) => (event.type === "background_work" ? [event.items] : []));
   }

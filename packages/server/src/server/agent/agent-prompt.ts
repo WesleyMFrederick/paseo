@@ -1,3 +1,4 @@
+import type { ThreadQueue } from "./thread-queue/index.js";
 import { resolveAgentTitle } from "./agent-projections.js";
 import {
   prepareAgentMessage,
@@ -10,7 +11,12 @@ import type { Logger } from "pino";
 import type { UploadedImage } from "@getpaseo/protocol/agent-types";
 import type { ActiveTurnBehavior, AgentAttachment } from "@getpaseo/protocol/messages";
 import type { AgentPromptInput, AgentRunOptions } from "./agent-sdk-types.js";
-import type { AgentManager, AgentPromptSubmissionOptions, ManagedAgent } from "./agent-manager.js";
+import type {
+  AgentManager,
+  AgentPromptSteerOptions,
+  AgentPromptSubmissionOptions,
+  ManagedAgent,
+} from "./agent-manager.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
 import type { AgentStorage } from "./agent-storage.js";
 import { ensureAgentLoaded } from "./agent-loading.js";
@@ -26,6 +32,7 @@ export type AgentRunController = Pick<
   | "reloadStalePluginSession"
   | "replaceAgentRun"
   | "steerOrReplaceActiveTurn"
+  | "steerWhileAwaitingBackgroundWork"
   | "streamAgent"
 > & {
   reloadAgentSession(agentId: string): Promise<unknown>;
@@ -41,6 +48,13 @@ export class AgentModeUnavailableError extends Error {}
 
 /** The provider took a queued prompt and then refused to start a turn with it. */
 export class AgentTurnStartRejectedError extends Error {}
+
+/**
+ * A steer into a turn kept open only for background work was not admitted: the provider refused
+ * it, could not take it, or the turn was no longer waiting only on background work. Nothing was
+ * delivered, and the turn was neither replaced nor interrupted.
+ */
+export class AgentSteerNotAdmittedError extends Error {}
 
 export interface StartAgentRunOptions {
   idleOnly?: boolean;
@@ -60,6 +74,11 @@ export interface StartAgentRunOptions {
   clearPendingPermissions?: boolean;
   /** Exclusive switch reservation token handed off from `switchAgentProvider` into `streamAgent`. */
   switchReservationToken?: string;
+  /**
+   * Steer only, into a turn kept open only for background work. Never starts, replaces or
+   * interrupts a turn; throws {@link AgentSteerNotAdmittedError} when the steer is not admitted.
+   */
+  whileAwaitingBackgroundWork?: boolean;
 }
 
 function toSubmissionOptions(
@@ -105,19 +124,7 @@ async function steerOrReplaceActiveRun(
   if (options?.activeTurnBehavior !== "steer") {
     return null;
   }
-  const submissionOptions = toSubmissionOptions(
-    options.runOptions,
-    options.uploadedImages,
-    options.uploadedImagesByMessageId,
-  );
-  const steerOptions =
-    submissionOptions || options.clearPendingPermissions || options.replaceRunning === false
-      ? {
-          ...submissionOptions,
-          ...(options.clearPendingPermissions ? { clearPendingPermissions: true } : {}),
-          ...(options.replaceRunning === false ? { allowReplace: false } : {}),
-        }
-      : undefined;
+  const steerOptions = toSteerOptions(options);
   const result = await agentManager.steerOrReplaceActiveTurn(
     agentId,
     prompt,
@@ -134,6 +141,21 @@ async function steerOrReplaceActiveRun(
     return { disposition: "turn_started", iterator: result.iterator };
   }
   return null;
+}
+
+function toSteerOptions(options: StartAgentRunOptions): AgentPromptSteerOptions | undefined {
+  const submissionOptions = toSubmissionOptions(
+    options.runOptions,
+    options.uploadedImages,
+    options.uploadedImagesByMessageId,
+  );
+  return submissionOptions || options.clearPendingPermissions || options.replaceRunning === false
+    ? {
+        ...submissionOptions,
+        ...(options.clearPendingPermissions ? { clearPendingPermissions: true } : {}),
+        ...(options.replaceRunning === false ? { allowReplace: false } : {}),
+      }
+    : undefined;
 }
 
 async function startOrReplaceRun(
@@ -255,6 +277,11 @@ async function startAgentRunInner(
   promptStart: ForegroundPromptStart,
 ): Promise<PromptDispatchResult> {
   const snapshot = agentManager.getAgent(agentId);
+  if (options?.whileAwaitingBackgroundWork) {
+    await agentManager.steerWhileAwaitingBackgroundWork(agentId, prompt, toSteerOptions(options));
+    options.onDispatch?.("steered");
+    return { disposition: "steered" };
+  }
   const steered = options?.idleOnly
     ? null
     : await steerOrReplaceActiveRun(agentManager, agentId, prompt, options, promptStart);
@@ -371,11 +398,14 @@ export interface SendPromptToAgentParams {
   unarchive?: boolean;
   /** See {@link StartAgentRunOptions.clearPendingPermissions}. */
   clearPendingPermissions?: boolean;
+  /** See {@link StartAgentRunOptions.whileAwaitingBackgroundWork}. */
+  whileAwaitingBackgroundWork?: boolean;
   logger: Logger;
 }
 
 /** A prompt that does not wait its turn. */
 export interface SendDirectPromptParams extends SendPromptToAgentParams {
+  threadQueue?: Pick<ThreadQueue, "noteUnaskedStart">;
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
   /** Raw message text when the caller has it, used if queueing behind a boundary. */
   text?: string;
@@ -495,8 +525,17 @@ async function resolvePromptSource(
 export async function sendPromptToAgent(
   params: SendDirectPromptParams,
 ): Promise<SendDirectPromptResult> {
-  const { agentMessages, source, messageId, text, attachments, fingerprint, resumesTurn, ...send } =
-    params;
+  const {
+    agentMessages,
+    source,
+    messageId,
+    text,
+    attachments,
+    fingerprint,
+    resumesTurn,
+    threadQueue,
+    ...send
+  } = params;
   return agentMessages.sendDirect(
     {
       recipientId: params.agentId,
@@ -514,8 +553,9 @@ export async function sendPromptToAgent(
       onDispatch: params.onDispatch,
       resumesTurn,
     },
-    (joined) =>
-      sendPreparedPromptToAgent({
+    (joined) => {
+      threadQueue?.noteUnaskedStart(params.agentId, "direct", "user");
+      return sendPreparedPromptToAgent({
         ...send,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
@@ -524,7 +564,8 @@ export async function sendPromptToAgent(
         runOptions: joined.messageId
           ? { ...send.runOptions, clientMessageId: joined.messageId }
           : send.runOptions,
-      }),
+      });
+    },
   );
 }
 
@@ -584,6 +625,7 @@ export async function sendPreparedPromptToAgent(
     onDispatch: params.onDispatch,
     activeTurnBehavior: params.activeTurnBehavior,
     clearPendingPermissions: params.clearPendingPermissions,
+    whileAwaitingBackgroundWork: params.whileAwaitingBackgroundWork,
     runOptions: params.runOptions,
     uploadedImages: params.uploadedImages,
     uploadedImagesByMessageId: params.uploadedImagesByMessageId,

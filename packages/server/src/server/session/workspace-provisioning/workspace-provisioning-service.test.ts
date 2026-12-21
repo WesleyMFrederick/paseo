@@ -25,6 +25,7 @@ import {
   createPersistedWorkspaceRecord,
   type WorkspaceRegistry,
 } from "../../workspace-registry.js";
+import { writeJsonFileAtomic } from "../../atomic-file.js";
 import { checkoutLiteFromGitSnapshot } from "../../workspace-registry-model.js";
 import type { CreatePaseoWorktreeWorkflowResult } from "../../worktree-session.js";
 import {
@@ -208,6 +209,97 @@ test("fresh non-git directory creates a directory workspace at the exact path", 
   const workspace = await provisioning.findOrCreateWorkspaceForDirectory(dir);
 
   expect(workspace.cwd).toBe(dir);
+});
+
+test("Given a directory with no project, When a workspace is created for it, Then its checkout is looked up once, so the cancel check after that lookup guards the project write", async () => {
+  // Given
+  const dir = path.join(tmpDir, "plain");
+  const git = gitService();
+  const lookups: string[] = [];
+  const service = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
+    workspaceRegistry,
+    projectRegistry,
+    workspaceGitService: {
+      ...git,
+      getCheckout: async (cwd) => {
+        lookups.push(cwd);
+        return git.getCheckout(cwd);
+      },
+    },
+    isDirectory,
+    logger,
+  });
+
+  // When
+  await service.createWorkspaceForDirectory(dir, null, undefined, {
+    signal: new AbortController().signal,
+  });
+
+  // Then
+  expect(lookups).toEqual([dir]);
+  expect(await projectRegistry.list()).toHaveLength(1);
+});
+
+test("Given a project allocation already in the registry queue, When a workspace create is cancelled while it waits there, Then it writes no project", async () => {
+  // Given
+  const dir = path.join(tmpDir, "plain");
+  const writeStarted = Promise.withResolvers<void>();
+  const releaseWrite = Promise.withResolvers<void>();
+  const createQueued = Promise.withResolvers<void>();
+  let firstWrite = true;
+  class QueueProbeRegistry extends FileBackedProjectRegistry {
+    override getOrCreateActiveByRoot(
+      input: Parameters<FileBackedProjectRegistry["getOrCreateActiveByRoot"]>[0],
+    ): Promise<PersistedProjectRecord> {
+      const allocation = super.getOrCreateActiveByRoot(input);
+      if (input.rootPath === dir) createQueued.resolve();
+      return allocation;
+    }
+  }
+  const queuedProjects = new QueueProbeRegistry(
+    path.join(tmpDir, "projects", "queued-projects.json"),
+    logger,
+    {
+      writeRecords: async (filePath, records) => {
+        if (firstWrite) {
+          firstWrite = false;
+          writeStarted.resolve();
+          await releaseWrite.promise;
+        }
+        await writeJsonFileAtomic(filePath, records);
+      },
+    },
+  );
+  const service = createWorkspaceProvisioningService({
+    unarchiveWorkspaceAgents: async () => {},
+    workspaceRegistry,
+    projectRegistry: queuedProjects,
+    workspaceGitService: gitService(),
+    isDirectory,
+    logger,
+  });
+  const blocker = queuedProjects.getOrCreateActiveByRoot({
+    rootPath: path.join(tmpDir, "blocker"),
+    kind: "non_git",
+    displayName: "blocker",
+    timestamp: ARCHIVED_AT,
+  });
+  await writeStarted.promise;
+
+  // When
+  const controller = new AbortController();
+  const created = service.createWorkspaceForDirectory(dir, null, undefined, {
+    signal: controller.signal,
+  });
+  await createQueued.promise;
+  controller.abort();
+  releaseWrite.resolve();
+
+  // Then
+  await expect(created).rejects.toThrow();
+  await blocker;
+  expect((await queuedProjects.list()).map((project) => project.displayName)).toEqual(["blocker"]);
 });
 
 test("a managed worktree without a source workspace can inherit its repository project", async () => {

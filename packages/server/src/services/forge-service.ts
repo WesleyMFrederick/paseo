@@ -258,6 +258,8 @@ export type ListIssuesOptions = {
 export type GetPullRequestOptions = {
   cwd: string;
   number: number;
+  /** Repository that owns the change request (`owner/name`); defaults to the checkout's repository. */
+  projectPath?: string;
 } & ForgeReadOptions;
 
 export type GetPullRequestTimelineOptions = {
@@ -519,6 +521,28 @@ export interface ForgeService {
    * Others reject a cross-repo checkout that carries no refs.
    */
   supportsCrossRepoCheckoutWithoutRefs?: boolean;
+  /**
+   * True when `getPullRequestCheckoutTarget` honors `projectPath` and looks the
+   * change request up in that repository. Checkout with a named repository is
+   * rejected on adapters that would ignore it and resolve the number elsewhere.
+   */
+  supportsNamedChangeRequestCheckout?: boolean;
+  /**
+   * Repository path the adapter looks change-request numbers up in when no
+   * repository is named, as the forge CLI resolves it from the checkout.
+   * Adapters without `supportsNamedChangeRequestCheckout` implement it so a
+   * request naming this same repository is accepted.
+   */
+  getChangeRequestRepository?(options: { cwd: string }): Promise<string>;
+  /**
+   * The checkout's remotes on the forge host the adapter looks change-request
+   * numbers up on, in git config order, with the `owner/name` repository each
+   * points at. Change-request checkout fetches from these same remotes, so a
+   * bare number is ambiguous when they span several repositories.
+   */
+  listCheckoutRemoteRepositories?(options: {
+    cwd: string;
+  }): Promise<Array<{ remoteName: string; repo: string }>>;
   /**
    * Repository path that owns the issue and change-request numbers of the
    * checkout's origin repository when that is a different repository, such as a

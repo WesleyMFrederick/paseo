@@ -94,6 +94,13 @@
           "error",
           {
             "allow": {
+              // requestTurnStart answers the message poll synchronously, rereading small settings.json and order.json files on every ask.
+              "server/agent/thread-queue/index.ts": [
+                "appendFileSync",
+                "readFileSync",
+                "renameSync",
+                "writeFileSync"
+              ],
               // TODO: literal executableExists is a synchronous public capability; move its callers and Windows existence predicates to async together.
               "executable-resolution/executable-resolution.ts": ["existsSync"],
               // TODO: live file-change classification is a synchronous event mapper; move the probe to async event ingestion.

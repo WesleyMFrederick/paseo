@@ -59,6 +59,8 @@ export type PluginWorktreeCreateRequest = {
       checkoutRefs?: { remoteName?: string; remoteRef: string }[];
       pushRemoteUrl?: string;
       trackOriginHead?: boolean;
+      /** The repository (`owner/name`) the caller named for the change request number. */
+      namedRepository?: string;
     }
   | {
       kind: "checkout-github-pr";

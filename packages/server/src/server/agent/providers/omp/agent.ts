@@ -6,8 +6,10 @@ import {
   MessageContentStream,
   type AssistantMessageContentChunk,
 } from "../message-content-stream.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
+import path from "node:path";
 import { homedir } from "node:os";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
 import type { Logger } from "pino";
@@ -145,6 +147,7 @@ import {
   mapOmpRpcUiPermissionRequest,
 } from "./rpc-ui-permission-mapper.js";
 import { DEFAULT_OMP_THINKING_LEVEL, mapOmpModel } from "./map-omp-model.js";
+import { getGitCommonDirForWorktreeRoot } from "../../../../utils/worktree-metadata.js";
 import {
   OmpMountNoticeLedger,
   OmpMountNoticeLedgers,
@@ -224,6 +227,7 @@ interface OmpPersistenceMetadata {
   thinkingOptionId?: string;
   modeId?: string;
   systemPrompt?: string;
+  agent?: string;
   bridgedTools: Map<string, McpToolIdentity>;
 }
 
@@ -459,19 +463,38 @@ function parsePersistenceMetadata(metadata: AgentMetadata | undefined): OmpPersi
       : {}),
     ...(typeof metadata.modeId === "string" ? { modeId: metadata.modeId } : {}),
     ...(typeof metadata.systemPrompt === "string" ? { systemPrompt: metadata.systemPrompt } : {}),
+    ...(typeof metadata.agent === "string" && metadata.agent.trim()
+      ? { agent: metadata.agent }
+      : {}),
   };
 }
 
+/**
+ * Agent precedence: a caller-chosen agent, then the agent saved in the handle, then a
+ * configured default. Without callerProviderOptions (a direct call, not through the
+ * registry), overrides.providerOptions stands in for the caller's options.
+ */
 function buildResumeConfig(
   metadata: OmpPersistenceMetadata,
   overrides: Partial<AgentSessionConfig> | undefined,
   provider: AgentProvider,
+  callerProviderOptions?: ProviderOptions,
 ): OmpResumeConfig {
   const overrideConfig = overrides ?? {};
   const cwd = overrideConfig.cwd ?? metadata.cwd ?? process.cwd();
   const model = overrideConfig.model ?? metadata.model;
   const thinkingOptionId = overrideConfig.thinkingOptionId ?? metadata.thinkingOptionId;
   const modeId = overrideConfig.modeId ?? metadata.modeId;
+  const callerAgent = resolveOmpProviderOptions(
+    callerProviderOptions ?? overrideConfig.providerOptions,
+  ).agent;
+  const agent =
+    callerAgent ??
+    metadata.agent ??
+    resolveOmpProviderOptions(overrideConfig.providerOptions).agent;
+  const providerOptions = agent
+    ? { ...overrideConfig.providerOptions, agent }
+    : overrideConfig.providerOptions;
   return {
     cwd,
     model,
@@ -485,6 +508,7 @@ function buildResumeConfig(
       thinkingOptionId,
       modeId,
       systemPrompt: overrideConfig.systemPrompt ?? metadata.systemPrompt,
+      ...(providerOptions ? { providerOptions } : {}),
     },
   };
 }
@@ -501,6 +525,7 @@ function buildResumeStartInput(input: {
     env: input.launchContext?.env,
     wrap: input.launchContext?.wrap,
     session: input.sessionFile,
+    agent: resolveOmpProviderOptions(input.resumeConfig.config.providerOptions).agent,
     thinkingOptionId: normalizeOmpThinkingOption(input.resumeConfig.thinkingOptionId) ?? undefined,
     ...(input.launchMode.modeId ? { modeId: input.launchMode.modeId } : {}),
     ...(input.launchMode.extraArgs ? { extraArgs: input.launchMode.extraArgs } : {}),
@@ -1105,10 +1130,27 @@ export class OmpAgentSession implements AgentSession {
     if (this.closed || this.activeTurnId !== options.expectedTurnId)
       return { status: "unavailable" };
     if (this.parseSlashCommandInput(payload.text)) return { status: "unavailable" };
+    // Local precheck only: OMP repeats the check atomically with its enqueue, because a job that
+    // ends while the steer is in flight starts a model run. An OMP without that check gets no steer.
+    if (
+      options.onlyWhileAwaitingBackgroundWork &&
+      (!this.runtimeSession.supportsConditionalSteer || !this.isAwaitingBackgroundWork())
+    )
+      return { status: "unavailable" };
     const submission = this.rememberClientMessage(options.clientMessageId ?? null, payload.text);
     this.lastProviderActivityAt = Date.now();
     try {
-      await this.runtimeSession.steer(payload.text, payload.images);
+      if (options.onlyWhileAwaitingBackgroundWork) {
+        const outcome = await this.runtimeSession.steerWhileAwaitingBackgroundWork(
+          payload.text,
+          payload.images,
+        );
+        // handled_locally: an OMP extension consumed it, so no echo will claim the entry.
+        if (outcome !== "queued") this.forgetClientMessage(submission);
+        if (outcome === "not_queued") return { status: "unavailable" };
+      } else {
+        await this.runtimeSession.steer(payload.text, payload.images);
+      }
     } catch (error) {
       this.forgetClientMessage(submission);
       if (isOmpSteerTransportFailure(error)) throw error;
@@ -1327,6 +1369,7 @@ export class OmpAgentSession implements AgentSession {
   }
 
   describePersistence(): AgentPersistenceHandle | null {
+    const agent = resolveOmpProviderOptions(this.config.providerOptions).agent;
     return {
       provider: this.provider,
       sessionId: this.state.sessionId,
@@ -1339,8 +1382,13 @@ export class OmpAgentSession implements AgentSession {
         ...(this.config.model ? { model: this.config.model } : {}),
         ...(this.config.thinkingOptionId ? { thinkingOptionId: this.config.thinkingOptionId } : {}),
         ...(this.currentModeId ? { modeId: this.currentModeId } : {}),
+        ...(agent ? { agent } : {}),
       },
     };
+  }
+
+  isAwaitingBackgroundWork(): boolean {
+    return this.messagesAwaitingAsyncWork !== null;
   }
 
   async stopBackgroundWork(id: string): Promise<void> {
@@ -2834,6 +2882,88 @@ export class OmpAgentSession implements AgentSession {
   }
 }
 
+async function findGitCommonDir(dir: string): Promise<string | null> {
+  const commonDir = await getGitCommonDirForWorktreeRoot(dir);
+  if (commonDir) return commonDir;
+  const parent = path.dirname(dir);
+  return parent === dir ? null : findGitCommonDir(parent);
+}
+
+async function realpathOrSelf(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return target;
+  }
+}
+
+/**
+ * Project settings files omp reads from its launch cwd (no parent walk): the native `.omp`
+ * files plus the project files of the claude, codex, cursor, gemini and opencode providers.
+ */
+const OMP_PROJECT_SETTINGS_FILES = [
+  ".omp/settings.json",
+  ".omp/config.yml",
+  ".claude/settings.json",
+  ".codex/config.toml",
+  ".cursor/settings.json",
+  ".gemini/settings.json",
+  "opencode.json",
+  "opencode.jsonc",
+  ".opencode/opencode.json",
+  ".opencode/opencode.jsonc",
+];
+
+/** Hashes the project settings omp would read in `folder`; a missing file hashes as `null`. */
+async function hashOmpProjectSettings(folder: string): Promise<string> {
+  const contents = await Promise.all(
+    OMP_PROJECT_SETTINGS_FILES.map((file) =>
+      readFile(path.join(folder, file), "utf8").catch(() => null),
+    ),
+  );
+  return createHash("sha256").update(JSON.stringify(contents)).digest("hex");
+}
+
+/**
+ * Resolves the catalogue cache context for one launch: global, one repository, or one folder.
+ * Paths are resolved through symlinks so one repository reached by two paths shares one key.
+ * The repository context also carries a hash of the folder's project settings files, which may
+ * be untracked, so worktrees share a key only while their project settings match.
+ * A folder that cannot be resolved, or a relative launch command (resolved against the cwd),
+ * keys by folder alone.
+ *
+ * Known limits: omp settings can scope `enabledModels`/`disabledProviders` to a path inside one
+ * settings file; the key ignores that scope, so folders of one repository with identical
+ * settings files get the catalogue of whichever folder probed first. A bare repository root
+ * keys by folder, so it does not share a probe with its linked worktrees (one extra probe).
+ */
+async function resolveOmpCatalogContext(
+  options: FetchCatalogOptions,
+  launchCommand: string | null,
+): Promise<string[]> {
+  if (options.scope === "global") return ["global"];
+  const requested = path.resolve(options.cwd);
+  const folder = await realpath(requested).catch(() => null);
+  if (folder === null) return ["folder", requested];
+  const relativeLaunch =
+    launchCommand !== null &&
+    !path.isAbsolute(launchCommand) &&
+    (launchCommand.includes("/") || launchCommand.includes(path.sep));
+  if (relativeLaunch) return ["folder", folder];
+  try {
+    const commonDir = await findGitCommonDir(folder);
+    return commonDir
+      ? [
+          "repository",
+          await realpathOrSelf(path.resolve(commonDir)),
+          await hashOmpProjectSettings(folder),
+        ]
+      : ["folder", folder];
+  } catch {
+    return ["folder", folder];
+  }
+}
+
 function isRemovedRecordedModelError(error: unknown): boolean {
   return error instanceof Error && /Could not restore model \S+/.test(error.message);
 }
@@ -2928,6 +3058,7 @@ export class OmpAgentClient implements AgentClient {
       cwd: config.cwd,
       protocolMode: "rpc-ui",
       model: config.model,
+      agent: resolveOmpProviderOptions(config.providerOptions).agent,
       thinkingOptionId: normalizeOmpThinkingOption(config.thinkingOptionId) ?? undefined,
       noSession: config.internal === true,
       modeId: launchMode.modeId,
@@ -2993,7 +3124,12 @@ export class OmpAgentClient implements AgentClient {
     }
 
     const persistenceMetadata = parsePersistenceMetadata(handle.metadata);
-    const resumeConfig = buildResumeConfig(persistenceMetadata, overrides, this.provider);
+    const resumeConfig = buildResumeConfig(
+      persistenceMetadata,
+      overrides,
+      this.provider,
+      options?.callerProviderOptions,
+    );
 
     if (options?.purpose === "history") {
       return new OmpHistorySession(
@@ -3225,6 +3361,49 @@ export class OmpAgentClient implements AgentClient {
       context?.signal.removeEventListener("abort", handleAbort);
       await closeSession();
     }
+  }
+
+  /**
+   * Keys the catalogue by repository, not folder, so worktrees and subfolders of one repository
+   * whose project settings files match share one catalogue probe (see
+   * {@link resolveOmpCatalogContext}). {@link OmpAgentClient.fetchCatalog} runs in the cwd of the
+   * first workspace bound to the key.
+   * Binary, launch args, provider env (profile) and provider options stay in the key.
+   */
+  async getCatalogCacheKey(options: FetchCatalogOptions): Promise<string> {
+    const launchModeArgs = this.resolveLaunchMode(undefined, options.providerOptions).extraArgs;
+    const sortedEnv = Object.entries(this.runtimeSettings?.env ?? {}).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    let command: string;
+    let args: string[];
+    let launchCommand: string | null = null;
+    try {
+      const launch = await this.resolveOmpLaunch();
+      launchCommand = launch.command;
+      const availability = await checkProviderLaunchAvailable(launch, undefined, { probe: false });
+      command = availability.resolvedPath
+        ? path.resolve(availability.resolvedPath)
+        : `unresolved:${launch.command}`;
+      args = launch.args;
+    } catch {
+      command = "unresolved:omp";
+      args = [];
+    }
+    const context = await resolveOmpCatalogContext(options, launchCommand);
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          "omp:catalog/1",
+          command,
+          args,
+          launchModeArgs,
+          options.providerOptions ?? null,
+          sortedEnv,
+          context,
+        ]),
+      )
+      .digest("hex");
   }
 
   async listControls(config: AgentSessionConfig): Promise<AgentDraftControls> {

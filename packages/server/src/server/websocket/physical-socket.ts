@@ -6,6 +6,9 @@ export const MAX_PHYSICAL_SOCKET_BUFFERED_BYTES = 64 * 1024 * 1024;
 // lease without making an abandoned application socket linger for minutes.
 export const APPLICATION_SOCKET_LEASE_MS = 45_000;
 export const APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS = 10_000;
+// Clients count progress only when a whole WebSocket message arrives, so chunking
+// peers get large replies in pieces this size on both direct and relay sockets.
+export const TRANSPORT_FRAME_BYTES = 512 * 1024;
 
 type Clock = () => number;
 

@@ -3,6 +3,7 @@ import { changeRequestStatusSchema } from "../../../services/change-request-sour
 import { registerPluginTools } from "./plugin-tools.js";
 import type { AgentSubscriptions } from "../agent-subscriptions/index.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
+import type { ThreadQueue } from "../thread-queue/index.js";
 import type { AgentMessageReceipt } from "../agent-messages/delivery.js";
 import {
   describeSubscribedUpdates,
@@ -161,6 +162,7 @@ export interface PaseoToolHostDependencies {
     targets: { provider: string; model?: string }[],
   ) => Promise<TargetUsageReport[][]>;
   agentMessages?: () => AgentMessageDelivery;
+  threadQueue?: ThreadQueue;
   changeRequestWatches?: ChangeRequestWatches;
   agentSubscriptions?: () => AgentSubscriptions;
   serverId?: string;
@@ -175,7 +177,12 @@ export interface PaseoToolHostDependencies {
   github?: ForgeService;
   workspaceGitService?: Pick<
     WorkspaceGitService,
-    "listWorktrees" | "resolveRepoRoot" | "invalidateWorktrees" | "scheduleRefreshForCwd"
+    | "getSnapshot"
+    | "listWorktrees"
+    | "resolveRepoRoot"
+    | "invalidateWorktrees"
+    | "resolveForge"
+    | "scheduleRefreshForCwd"
   >;
   projectConfigStore: ArchiveDependencies["projectConfigStore"];
   findWorkspaceIdForCwd?: ArchiveDependencies["findWorkspaceIdForCwd"];
@@ -214,11 +221,12 @@ export interface PaseoToolHostDependencies {
   clearWorkspaceArchiving?: ArchiveDependencies["clearWorkspaceArchiving"];
   lifecycle?: ArchiveDependencies["lifecycle"];
   createPaseoWorktree?: CreatePaseoWorktreeWorkflowFn;
-  // Mints a fresh directory workspace for a cwd and returns its id.
+  // Mints a fresh directory workspace for a cwd and returns its id. `signal` aborts the mint up to
+  // the moment the workspace is saved.
   ensureWorkspaceForCreate?: (
     cwd: string,
     firstAgentContext?: FirstAgentContext,
-    context?: { background?: boolean; callerWorkspaceId?: string },
+    context?: { background?: boolean; callerWorkspaceId?: string; signal?: AbortSignal },
   ) => Promise<string>;
   toolsConfig?: ResolvedDaemonToolsConfig;
   allowedPermissions?: ReadonlySet<DaemonPermission>;
@@ -335,6 +343,63 @@ interface WorkspaceWorktreeOptions {
   branch?: string;
   prNumber?: number;
   forge?: string;
+  repository?: string;
+}
+
+export class AmbiguousPullRequestRepositoryError extends PaseoToolInputError {
+  readonly prNumber: number;
+  readonly repositories: Array<{ repo: string; remoteName: string }>;
+
+  constructor(params: {
+    prNumber: number;
+    repositories: Array<{ repo: string; remoteName: string }>;
+  }) {
+    super(
+      `Pull request #${params.prNumber} is ambiguous: this checkout has GitHub remotes for ${params.repositories
+        .map(({ repo, remoteName }) => `${repo} (${remoteName})`)
+        .join(", ")}. Pass repository as owner/name.`,
+    );
+    this.name = "AmbiguousPullRequestRepositoryError";
+    this.prNumber = params.prNumber;
+    this.repositories = params.repositories;
+  }
+}
+
+/**
+ * A fork and its upstream number pull requests independently, so a bare number is ambiguous when
+ * the checkout has remotes for more than one repository on the GitHub host `gh` queries. The
+ * remotes come from the same service the checkout fetches through, so both agree on the host,
+ * Enterprise included, and on SSH aliases. Other forges resolve numbers in one repository, so the
+ * forge is resolved first and only GitHub checkouts are checked.
+ */
+async function assertPullRequestRepositoryUnambiguous(
+  options: Pick<PaseoToolHostDependencies, "github" | "workspaceGitService">,
+  cwd: string,
+  prNumber: number,
+  forge: string | undefined,
+): Promise<void> {
+  const effectiveForge =
+    forge ?? (await options.workspaceGitService?.resolveForge(cwd))?.forge ?? "github";
+  if (effectiveForge !== "github") {
+    return;
+  }
+  const github = options.github;
+  if (!github?.listCheckoutRemoteRepositories) {
+    throw new Error("GitHub service is not configured for pull request checkout");
+  }
+  const repositories = new Map<string, { repo: string; remoteName: string }>();
+  for (const remote of await github.listCheckoutRemoteRepositories({ cwd })) {
+    const key = remote.repo.toLowerCase();
+    if (!repositories.has(key)) {
+      repositories.set(key, { repo: remote.repo, remoteName: remote.remoteName });
+    }
+  }
+  if (repositories.size > 1) {
+    throw new AmbiguousPullRequestRepositoryError({
+      prNumber,
+      repositories: Array.from(repositories.values()),
+    });
+  }
 }
 
 type WorkspaceWorktreeTarget = Pick<
@@ -373,8 +438,9 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           ["branch", input.branch],
           ["prNumber", input.prNumber],
           ["forge", input.forge],
+          ["repository", input.repository],
         ],
-        "branch, prNumber, and forge require a checkout mode",
+        "branch, prNumber, forge, and repository require a checkout mode",
       );
       return {
         action: "branch-off",
@@ -391,8 +457,9 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           ["baseBranch", input.baseBranch],
           ["prNumber", input.prNumber],
           ["forge", input.forge],
+          ["repository", input.repository],
         ],
-        "branchName, baseBranch, prNumber, and forge are not valid for checkout-branch mode",
+        "branchName, baseBranch, prNumber, forge, and repository are not valid for checkout-branch mode",
       );
       return { action: "checkout", refName: input.branch };
     case "checkout-pr":
@@ -413,6 +480,7 @@ function resolveWorkspaceWorktreeTarget(input: WorkspaceWorktreeOptions): Worksp
           kind: "change_request",
           ...(input.forge ? { forge: input.forge } : {}),
           number: input.prNumber,
+          ...(input.repository ? { projectPath: input.repository } : {}),
         },
       };
   }
@@ -1106,8 +1174,9 @@ function createToolCatalog(
   const resolveCreateAgentConfig = (
     selectedProvider: string,
     rawSystemPrompt?: string,
+    requestedAgent?: string,
   ): Partial<AgentSessionConfig> | undefined => {
-    const inheritedConfig = resolveInheritedProviderConfig(selectedProvider);
+    const inheritedConfig = resolveCreateAgentProviderConfig(selectedProvider, requestedAgent);
     const systemPrompt = rawSystemPrompt?.trim();
     if (!inheritedConfig && !systemPrompt) {
       return undefined;
@@ -1126,6 +1195,20 @@ function createToolCatalog(
       return undefined;
     }
     return { providerOptions: callerAgent.config.providerOptions };
+  };
+
+  // `settings.agent` names a provider-owned task-agent definition. It must be
+  // merged with inherited options from the caller, not replace them, because it
+  // travels as a provider-native option.
+  const resolveCreateAgentProviderConfig = (
+    selectedProvider: string,
+    requestedAgent: string | undefined,
+  ): Pick<AgentSessionConfig, "providerOptions"> | undefined => {
+    const inherited = resolveInheritedProviderConfig(selectedProvider);
+    if (!requestedAgent) {
+      return inherited;
+    }
+    return { providerOptions: { ...inherited?.providerOptions, agent: requestedAgent } };
   };
 
   const resolveScopedCwd = (requestedCwd?: string, opts?: { required?: boolean }): string => {
@@ -1353,6 +1436,14 @@ function createToolCatalog(
     .object({
       modeId: z.string().optional().describe("Session mode to configure before the first run."),
       thinkingOptionId: z.string().optional().describe("Thinking option ID."),
+      agent: z
+        .string()
+        .trim()
+        .min(1, "settings.agent cannot be empty")
+        .optional()
+        .describe(
+          "OMP task-agent definition name, for example scout. Separate from the model choice.",
+        ),
       features: z
         .record(z.string(), z.unknown())
         .optional()
@@ -1658,6 +1749,69 @@ function createToolCatalog(
     }),
   );
 
+  async function resolveCreateWorkspaceSourceCwd(
+    path: string | undefined,
+    projectId: string | undefined,
+  ): Promise<string> {
+    if (path !== undefined || !projectId) {
+      return resolveScopedCwd(path, { required: true });
+    }
+    if (!options.projectRegistry) {
+      throw new Error("Project registry is not configured");
+    }
+    return resolveWorktreeSourceCwd({ projectId }, options.projectRegistry);
+  }
+
+  async function createWorktreeWorkspace(input: {
+    cwd: string;
+    projectId: string | undefined;
+    title: string | undefined;
+    background: boolean | undefined;
+    initialMetadata: Parameters<typeof createPaseoWorktreeCommand>[1]["metadata"];
+    mode: "branch-off" | "checkout-branch" | "checkout-pr" | undefined;
+    worktreeSlug: string | undefined;
+    branchName: string | undefined;
+    baseBranch: string | undefined;
+    branch: string | undefined;
+    prNumber: number | undefined;
+    forge: Parameters<typeof resolveWorkspaceWorktreeTarget>[0]["forge"];
+    repository: string | undefined;
+  }): Promise<PersistedWorkspaceRecord> {
+    const worktreeTarget = resolveWorkspaceWorktreeTarget({
+      mode: input.mode,
+      worktreeSlug: input.worktreeSlug,
+      branchName: input.branchName,
+      baseBranch: input.baseBranch,
+      branch: input.branch,
+      prNumber: input.prNumber,
+      forge: input.forge,
+      repository: input.repository,
+    });
+    if (input.mode === "checkout-pr" && input.prNumber !== undefined && !input.repository) {
+      await assertPullRequestRepositoryUnambiguous(options, input.cwd, input.prNumber, input.forge);
+    }
+    const result = await createPaseoWorktreeCommand(
+      {
+        paseoHome: options.paseoHome,
+        worktreesRoot: options.worktreesRoot,
+        createPaseoWorktreeWorkflow: options.createPaseoWorktree,
+      },
+      {
+        cwd: input.cwd,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.worktreeSlug ? { worktreeSlug: input.worktreeSlug } : {}),
+        ...worktreeTarget,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.initialMetadata !== undefined ? { metadata: input.initialMetadata } : {}),
+        ...workspaceBackgroundIntent(input.background),
+      },
+    );
+    if (!result.ok) {
+      throw result.cause;
+    }
+    return result.createdWorktree.workspace;
+  }
+
   registerTool(
     "create_workspace",
     {
@@ -1720,6 +1874,14 @@ function createToolCatalog(
           .min(1)
           .optional()
           .describe("Forge for checkout-pr mode. Defaults to the source checkout."),
+        repository: z
+          .string()
+          .trim()
+          .min(1)
+          .optional()
+          .describe(
+            "Repository that owns the pull request in checkout-pr mode, as owner/name (from the PR URL). Required when the source checkout has GitHub remotes for more than one repository, such as a fork and its upstream. On GitLab and Gitea it must name the checkout's own project.",
+          ),
         metadata: z
           .record(z.string(), z.unknown())
           .optional()
@@ -1742,6 +1904,7 @@ function createToolCatalog(
       branch,
       prNumber,
       forge,
+      repository,
       metadata,
     }) => {
       const initialMetadata =
@@ -1757,6 +1920,7 @@ function createToolCatalog(
         ["branch", branch],
         ["prNumber", prNumber],
         ["forge", forge],
+        ["repository", repository],
       ];
       if (isolation === "managed") {
         assertOptionsAbsent([["path", path]], "path cannot be set when isolation is managed");
@@ -1787,15 +1951,12 @@ function createToolCatalog(
           ...(initialMetadata !== undefined ? { metadata: initialMetadata } : {}),
         });
       } else {
-        let cwd =
-          path !== undefined || !projectId ? resolveScopedCwd(path, { required: true }) : null;
-        if (!cwd) {
-          if (!options.projectRegistry) {
-            throw new Error("Project registry is not configured");
-          }
-          cwd = await resolveWorktreeSourceCwd({ projectId }, options.projectRegistry);
-        }
-        const worktreeTarget = resolveWorkspaceWorktreeTarget({
+        workspace = await createWorktreeWorkspace({
+          cwd: await resolveCreateWorkspaceSourceCwd(path, projectId),
+          projectId,
+          title,
+          background,
+          initialMetadata,
           mode,
           worktreeSlug,
           branchName,
@@ -1803,27 +1964,8 @@ function createToolCatalog(
           branch,
           prNumber,
           forge,
+          repository,
         });
-        const result = await createPaseoWorktreeCommand(
-          {
-            paseoHome: options.paseoHome,
-            worktreesRoot: options.worktreesRoot,
-            createPaseoWorktreeWorkflow: options.createPaseoWorktree,
-          },
-          {
-            cwd,
-            ...(projectId ? { projectId } : {}),
-            ...(worktreeSlug ? { worktreeSlug } : {}),
-            ...worktreeTarget,
-            ...(title ? { title } : {}),
-            ...(initialMetadata !== undefined ? { metadata: initialMetadata } : {}),
-            ...workspaceBackgroundIntent(background),
-          },
-        );
-        if (!result.ok) {
-          throw result.cause;
-        }
-        workspace = result.createdWorktree.workspace;
       }
 
       return {
@@ -2128,7 +2270,7 @@ function createToolCatalog(
         guidance: z.string().optional(),
       },
     },
-    async (args: unknown) => {
+    async (args: unknown, context: PaseoToolExecutionContext = {}) => {
       const resolvedArgs = await resolveCreateAgentToolArgs(args);
       const { parsedArgs } = resolvedArgs;
       const settings = parsedArgs.settings ?? {};
@@ -2136,12 +2278,29 @@ function createToolCatalog(
       const subscribe =
         resolvedArgs.kind === "agent-scoped" ? (parsedArgs.subscribe ?? !detached) : false;
       const selectedProvider = resolveRequiredProviderModel(parsedArgs.provider).provider;
-      const createConfig = resolveCreateAgentConfig(selectedProvider, settings.systemPrompt);
+      const createConfig = resolveCreateAgentConfig(
+        selectedProvider,
+        settings.systemPrompt,
+        settings.agent,
+      );
       callerPolicy.assertMutableLabels(parsedArgs.labels);
-      const { snapshot } = await createAgentCommand(
+      // A host drops a cancelled call's result, so any committed agent must be reported, even when
+      // its initial prompt then fails to start.
+      let createdAgentId: string | undefined;
+      const reportIfCancelledAfterCreate = (): boolean => {
+        if (!createdAgentId || context.signal?.aborted !== true) return false;
+        const created = agentManager.getAgent(createdAgentId);
+        reportCreatedAfterCancel(createdAgentId, created?.config.title ?? undefined);
+        return true;
+      };
+      const { snapshot, heldNotice } = await createAgentCommand(
         {
           agentManager,
           agentStorage,
+          threadQueue: options.threadQueue,
+          get agentMessages() {
+            return agentMessages();
+          },
           agentSubscriptions: options.agentSubscriptions?.(),
           logger: childLogger,
           paseoHome: options.paseoHome,
@@ -2161,6 +2320,7 @@ function createToolCatalog(
           config: createConfig,
           cwd: resolvedArgs.cwd,
           workspaceId: resolvedArgs.workspaceId,
+          createWorkspace: resolvedArgs.createWorkspace,
           thinking: settings.thinkingOptionId,
           providerOptions: settings.features,
           labels: {
@@ -2176,13 +2336,26 @@ function createToolCatalog(
           detached,
           callerAgentId,
           callerContext,
+          signal: context.signal,
+          onCreated: ({ agentId }) => {
+            createdAgentId = agentId;
+          },
         },
-      );
+      ).catch((error: unknown) => {
+        reportIfCancelledAfterCreate();
+        throw error;
+      });
 
       // Return immediately for async creation.
       const currentSnapshot = agentManager.getAgent(snapshot.id) ?? snapshot;
       const subscribed = Boolean(callerAgentId && subscribe);
-      const guidance = createAgentGuidance(subscribed);
+      const cancelledAfterCreate = reportIfCancelledAfterCreate();
+      const guidance = formatCreatedAgentGuidance({
+        agentId: currentSnapshot.id,
+        cancelledAfterCreate,
+        subscribed,
+        heldNotice,
+      });
       const response = {
         content: [],
         structuredContent: ensureValidJson({
@@ -2202,21 +2375,64 @@ function createToolCatalog(
     },
   );
 
-  type ResolvedCreateAgentToolArgs =
-    | {
-        kind: "agent-scoped";
-        parsedArgs: AgentToAgentCreateAgentArgs | LegacyAgentToAgentCreateAgentArgs;
-        detached: boolean;
-        cwd: string | undefined;
-        workspaceId: string | undefined;
-      }
-    | {
-        kind: "top-level";
-        parsedArgs: TopLevelCreateAgentArgs | LegacyTopLevelCreateAgentArgs;
-        detached: boolean;
-        cwd: string | undefined;
-        workspaceId: string | undefined;
-      };
+  function formatCreatedAgentGuidance(input: {
+    agentId: string;
+    cancelledAfterCreate: boolean;
+    subscribed: boolean;
+    heldNotice?: string;
+  }): string {
+    if (input.cancelledAfterCreate) {
+      return `This create_agent call was cancelled after it had already created agent ${input.agentId}. The agent exists; archive it with archive_agent if you do not want it.`;
+    }
+    const base = createAgentGuidance(input.subscribed);
+    return input.heldNotice ? `${input.heldNotice} ${base}` : base;
+  }
+
+  // A host drops the result of a cancelled call, so a message is the caller's only way to learn
+  // the id of an agent the call created before it saw the cancellation.
+  function reportCreatedAfterCancel(agentId: string, title: string | undefined): void {
+    childLogger.warn(
+      { agentId, callerAgentId },
+      "create_agent was cancelled after it created an agent",
+    );
+    if (!callerAgentId || !options.agentMessages) return;
+    void agentMessages()
+      .enqueue({
+        recipientId: callerAgentId,
+        source: { kind: "agent-message", agentId, title },
+        text: `Your create_agent call was cancelled after it had already created agent ${agentId}${
+          title ? ` ("${title}")` : ""
+        }. The agent exists; archive it with archive_agent if you do not want it.`,
+      })
+      .then((receipt) => receipt.dispatched)
+      .catch((error) =>
+        childLogger.error(
+          { err: error, agentId, callerAgentId },
+          "Failed to tell the caller about an agent created after cancel",
+        ),
+      );
+  }
+
+  interface CreateAgentToolPlacement {
+    cwd: string | undefined;
+    workspaceId: string | undefined;
+    /** Mints the workspace once create_agent has validated the provider; see createAgentCommand. */
+    createWorkspace?: (signal?: AbortSignal) => Promise<string>;
+  }
+
+  type ResolvedCreateAgentToolArgs = CreateAgentToolPlacement &
+    (
+      | {
+          kind: "agent-scoped";
+          parsedArgs: AgentToAgentCreateAgentArgs | LegacyAgentToAgentCreateAgentArgs;
+          detached: boolean;
+        }
+      | {
+          kind: "top-level";
+          parsedArgs: TopLevelCreateAgentArgs | LegacyTopLevelCreateAgentArgs;
+          detached: boolean;
+        }
+    );
 
   async function resolveCreateAgentToolArgs(args: unknown): Promise<ResolvedCreateAgentToolArgs> {
     const placement = args as {
@@ -2247,15 +2463,14 @@ function createToolCatalog(
         // COMPAT(nestedCreateAgentPlacement): accept the old relationship/workspace shape without
         // advertising it to models. Added in v0.2.0; remove after 2027-01-17.
         const parsed = parseToolArguments(legacyAgentToAgentCreateAgentArgsSchema, args);
-        const { cwd, workspaceId } = await resolveCreateAgentWorkspace(parsed.workspace, {
+        const workspacePlacement = await resolveCreateAgentWorkspace(parsed.workspace, {
           prompt: parsed.initialPrompt,
         });
         return {
           kind: "agent-scoped",
           parsedArgs: parsed,
           detached: parsed.relationship.kind === "detached",
-          cwd,
-          workspaceId,
+          ...workspacePlacement,
         };
       }
       const parsed = parseToolArguments(agentToAgentCreateAgentArgsSchema, args);
@@ -2283,28 +2498,25 @@ function createToolCatalog(
       if (!parsedArgs.workspace) {
         throw new PaseoToolInputError("Legacy create_agent placement could not be resolved");
       }
-      const { cwd, workspaceId } = await resolveCreateAgentWorkspace(parsedArgs.workspace, {
+      const workspacePlacement = await resolveCreateAgentWorkspace(parsedArgs.workspace, {
         prompt: parsedArgs.initialPrompt,
       });
       return {
         kind: "top-level",
         parsedArgs,
         detached: true,
-        cwd,
-        workspaceId,
+        ...workspacePlacement,
       };
     }
     const parsedArgs = parseToolArguments(canonicalTopLevelCreateAgentArgsSchema, args);
-    const { cwd, workspaceId } = await resolveCanonicalCreateAgentWorkspace(
-      parsedArgs.workspaceId,
-      { prompt: parsedArgs.initialPrompt },
-    );
+    const workspacePlacement = await resolveCanonicalCreateAgentWorkspace(parsedArgs.workspaceId, {
+      prompt: parsedArgs.initialPrompt,
+    });
     return {
       kind: "top-level",
       parsedArgs,
       detached: parsedArgs.detached ?? false,
-      cwd,
-      workspaceId,
+      ...workspacePlacement,
     };
   }
 
@@ -2328,10 +2540,7 @@ function createToolCatalog(
   async function resolveCanonicalCreateAgentWorkspace(
     workspaceId?: string,
     firstAgentContext?: FirstAgentContext,
-  ): Promise<{
-    cwd: string | undefined;
-    workspaceId: string;
-  }> {
+  ): Promise<CreateAgentToolPlacement> {
     if (workspaceId) {
       const resolved = await resolveCreateAgentWorkspace(
         { kind: "existing", workspaceId },
@@ -2340,18 +2549,7 @@ function createToolCatalog(
       return { cwd: resolved.cwd, workspaceId };
     }
     if (!callerAgentId) {
-      if (!options.ensureWorkspaceForCreate) {
-        throw new Error("Workspace creation is not configured");
-      }
-      const cwd = process.cwd();
-      return {
-        cwd,
-        workspaceId: await options.ensureWorkspaceForCreate(
-          cwd,
-          firstAgentContext,
-          workspaceBackgroundIntent(undefined),
-        ),
-      };
+      return deferCreateAgentWorkspace(process.cwd(), firstAgentContext);
     }
     const caller = resolveCallerAgent();
     if (!caller?.workspaceId) {
@@ -2404,10 +2602,7 @@ function createToolCatalog(
       | LegacyAgentToAgentCreateAgentArgs["workspace"]
       | NonNullable<LegacyTopLevelCreateAgentArgs["workspace"]>,
     firstAgentContext: FirstAgentContext | undefined,
-  ): Promise<{
-    cwd: string | undefined;
-    workspaceId: string | undefined;
-  }> {
+  ): Promise<CreateAgentToolPlacement> {
     if (workspace.kind === "current") {
       if (!callerAgentId) {
         throw new PaseoToolInputError("workspace current requires an agent-scoped tool session");
@@ -2448,23 +2643,36 @@ function createToolCatalog(
     }
 
     if (workspace.source.kind === "directory") {
-      const cwd = resolveScopedCwd(workspace.source.path, { required: true });
-      if (!options.ensureWorkspaceForCreate) {
-        throw new Error("Workspace creation is not configured");
-      }
-      return {
-        cwd,
-        workspaceId: await options.ensureWorkspaceForCreate(
-          cwd,
-          firstAgentContext,
-          workspaceBackgroundIntent(undefined),
-        ),
-      };
+      return deferCreateAgentWorkspace(
+        resolveScopedCwd(workspace.source.path, { required: true }),
+        firstAgentContext,
+      );
     }
 
     throw new PaseoToolInputError(
       "Use create_workspace first, then create_agent with workspaceId.",
     );
+  }
+
+  // Resolves a new workspace's placement without writing it: create_agent mints it only after
+  // the provider is validated and the call is not cancelled.
+  function deferCreateAgentWorkspace(
+    cwd: string,
+    firstAgentContext: FirstAgentContext | undefined,
+  ): CreateAgentToolPlacement {
+    const ensureWorkspaceForCreate = options.ensureWorkspaceForCreate;
+    if (!ensureWorkspaceForCreate) {
+      throw new Error("Workspace creation is not configured");
+    }
+    return {
+      cwd,
+      workspaceId: undefined,
+      createWorkspace: (signal) =>
+        ensureWorkspaceForCreate(cwd, firstAgentContext, {
+          ...workspaceBackgroundIntent(undefined),
+          signal,
+        }),
+    };
   }
 
   const subscribedPromptGuidance = (callerCanSteer: boolean) =>
@@ -2554,6 +2762,7 @@ function createToolCatalog(
       }
 
       const dispatch = await sendPromptToAgent({
+        threadQueue: options.threadQueue,
         agentMessages: agentMessages(),
         agentManager,
         agentStorage,

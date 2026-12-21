@@ -16,7 +16,8 @@ import type { MarkdownFenceRendererProps } from "./types";
 import { MermaidFullscreenViewer } from "./fullscreen-viewer.web";
 import { MermaidIframeRuntime, type MermaidRenderedMessage } from "./iframe-runtime.web";
 import { useMermaidRenderModel } from "./use-render-model";
-import { getDiagramBoxStyle } from "./presentation";
+import { DiagramFailureNote } from "./failure-note";
+import { getDiagramBoxStyle, splitFenceMargins } from "./presentation";
 
 interface MermaidFenceHostImplProps extends MarkdownFenceRendererProps {
   colorScheme?: "light" | "dark";
@@ -30,7 +31,7 @@ function MermaidFenceHostImpl({
   colorScheme = "dark",
 }: MermaidFenceHostImplProps) {
   const { t } = useTranslation();
-  const { state, request, rendered, renderFailed } = useMermaidRenderModel({
+  const { state, request, failure, rendered, renderFailed } = useMermaidRenderModel({
     source: code,
     phase,
     colorScheme,
@@ -93,6 +94,7 @@ function MermaidFenceHostImpl({
         : { width: Math.max(containerWidth, 1), height: MEASURING_HEIGHT },
     [containerWidth, hasRuntimeContent, visible],
   );
+  const sourceView = useMemo(() => splitFenceMargins(textStyle), [textStyle]);
   const sourceVisible = !diagramVisible;
   // A visible diagram stands in for its fence, so copying the surrounding block takes
   // the source from here: the revision on screen, which lags `code` while a streamed
@@ -109,13 +111,14 @@ function MermaidFenceHostImpl({
   return (
     <View onLayout={handleLayout} style={hostStyle}>
       {sourceVisible ? (
-        <View style={sourceContainerStyle}>
+        <View style={[sourceView.margins, sourceContainerStyle]}>
           <HighlightedCodeBlock
             code={code}
             language="mermaid"
             inheritedStyles={inheritedStyles}
-            textStyle={textStyle}
+            textStyle={sourceView.text}
           />
+          {failure ? <DiagramFailureNote failure={failure} /> : null}
           {showSource && canShowDiagram ? (
             <Pressable
               accessibilityLabel={t("message.diagram.viewDiagram")}
@@ -136,7 +139,7 @@ function MermaidFenceHostImpl({
       ) : null}
       <div inert={!diagramVisible} style={boundaryStyle} {...diagramCopyAttributes}>
         <ZoomableViewport
-          accessibilityLabel={t("message.diagram.diagram")}
+          accessibilityLabel={diagramVisible ? t("message.diagram.diagram") : undefined}
           actions={actions}
           contentSize={diagramSize}
           style={viewportStyle}
@@ -145,6 +148,7 @@ function MermaidFenceHostImpl({
         >
           <MermaidIframeRuntime
             request={containerWidth > 0 ? request : null}
+            availableWidth={containerWidth}
             onRendered={handleRendered}
             onRenderFailed={renderFailed}
           />
@@ -161,7 +165,6 @@ function MermaidFenceHostImpl({
   );
 }
 
-// Gantt charts use the iframe width during rendering. Measure at the message column width.
 const MEASURING_HEIGHT = 240;
 /**
  * The toolbar overlays the top of the box (8px offset + 32px compact buttons) and the box clips

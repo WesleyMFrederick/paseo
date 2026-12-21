@@ -135,7 +135,7 @@ class OmpHostToolHarness {
 }
 
 describe("OMP host tools", () => {
-  test("marks every caller-scoped Paseo tool essential for direct invocation", () => {
+  test("marks common caller-scoped Paseo tools essential for direct invocation", () => {
     const catalog = createCatalog([
       {
         name: "create_agent",
@@ -165,6 +165,31 @@ describe("OMP host tools", () => {
         loadMode: "essential",
         parameters: expect.objectContaining({ type: "object" }),
       },
+    ]);
+  });
+
+  test("Given a rare and a common tool, When serialized, Then only the rare tool is discoverable", () => {
+    // Given
+    const catalog = createCatalog([
+      {
+        name: "create_schedule",
+        description: "Create a schedule.",
+        handler: async () => ({ content: [] }),
+      },
+      {
+        name: "send_agent_prompt",
+        description: "Send a prompt to an agent.",
+        handler: async () => ({ content: [] }),
+      },
+    ]);
+
+    // When
+    const definitions = serializeOmpHostTools(catalog);
+
+    // Then
+    expect(definitions.map(({ name, loadMode }) => ({ name, loadMode }))).toEqual([
+      { name: "create_schedule", loadMode: "discoverable" },
+      { name: "send_agent_prompt", loadMode: "essential" },
     ]);
   });
 

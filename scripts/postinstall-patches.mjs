@@ -161,12 +161,6 @@ const patchedPackages = [
     nodeModulesPath: "node_modules/@mattermost/react-native-paste-input",
     patchPrefix: "@mattermost+react-native-paste-input+",
   },
-  // Backport of https://github.com/mermaid-js/mermaid/pull/8459 (lexer half): a flowchart label
-  // with an "@" parses. The patch header has the details. Remove when the app uses mermaid 12.
-  {
-    nodeModulesPath: "node_modules/mermaid",
-    patchPrefix: "mermaid+",
-  },
   // Windows installer: the NSIS check for a running app counted a single matching process as none
   // in Windows PowerShell 5.1, so a silent update installed over the running app and failed
   // (getpaseo/paseo#13138). Wraps the process query in @(...).
