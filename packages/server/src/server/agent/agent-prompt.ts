@@ -4,7 +4,9 @@ import {
   prepareAuthoredMessage,
   type AgentMessageDelivery,
   type AgentPromptSource,
+  type PromptCallerIdentity,
 } from "./agent-messages/index.js";
+import type { DaemonCaller } from "../authorization/index.js";
 import type { DirectSendResult } from "./agent-messages/delivery.js";
 import type { Logger } from "pino";
 
@@ -72,6 +74,8 @@ export interface StartAgentRunOptions {
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
   /** The account behind each person's message, keyed by message id; recorded on its timeline row. */
   authorsByMessageId?: ReadonlyMap<string, UserMessageAuthor>;
+  /** Initiating caller context for lifecycle hooks; never forwarded to providers. */
+  caller?: DaemonCaller;
   /** Ask the provider to deny permissions blocking this steer. */
   clearPendingPermissions?: boolean;
   /** Exclusive switch reservation token handed off from `switchAgentProvider` into `streamAgent`. */
@@ -86,19 +90,24 @@ export interface StartAgentRunOptions {
 /** What the daemon records about a prompt's rows in the timeline; never forwarded to providers. */
 type TimelineMetadataOptions = Pick<
   StartAgentRunOptions,
-  "uploadedImages" | "uploadedImagesByMessageId" | "authorsByMessageId"
+  "uploadedImages" | "uploadedImagesByMessageId" | "authorsByMessageId" | "caller"
 >;
 
 function toSubmissionOptions(
   runOptions: AgentRunOptions | undefined,
-  { uploadedImages, uploadedImagesByMessageId, authorsByMessageId }: TimelineMetadataOptions,
+  {
+    uploadedImages,
+    uploadedImagesByMessageId,
+    authorsByMessageId,
+    caller,
+  }: TimelineMetadataOptions,
 ): AgentPromptSubmissionOptions | undefined {
   const hasImages = Boolean(uploadedImages && uploadedImages.length > 0);
   const hasPerMessageImages = Boolean(
     uploadedImagesByMessageId && uploadedImagesByMessageId.size > 0,
   );
   const hasAuthors = Boolean(authorsByMessageId && authorsByMessageId.size > 0);
-  if (!hasImages && !hasPerMessageImages && !hasAuthors) {
+  if (!hasImages && !hasPerMessageImages && !hasAuthors && !caller) {
     return runOptions;
   }
   return {
@@ -106,6 +115,7 @@ function toSubmissionOptions(
     ...(hasImages ? { uploadedImages } : {}),
     ...(hasPerMessageImages ? { uploadedImagesByMessageId } : {}),
     ...(hasAuthors ? { authorsByMessageId } : {}),
+    ...(caller ? { caller } : {}),
   };
 }
 
@@ -385,6 +395,8 @@ export interface SendPromptToAgentParams {
   uploadedImagesByMessageId?: ReadonlyMap<string, readonly UploadedImage[]>;
   /** The account behind each person's message, keyed by message id; recorded on its timeline row. */
   authorsByMessageId?: ReadonlyMap<string, UserMessageAuthor>;
+  /** Initiating caller context for lifecycle hooks; never forwarded to providers. */
+  caller?: DaemonCaller;
   source?: AgentPromptSource;
   messageId?: string;
   activeTurnBehavior?: ActiveTurnBehavior;
@@ -407,11 +419,11 @@ export interface SendPromptToAgentParams {
 }
 
 /** A prompt that does not wait its turn. */
-export interface SendDirectPromptParams extends SendPromptToAgentParams {
+export interface SendDirectPromptParams extends Omit<SendPromptToAgentParams, "caller"> {
   threadQueue?: Pick<ThreadQueue, "noteUnaskedStart">;
   agentMessages: Pick<AgentMessageDelivery, "sendDirect">;
-  /** The account that sent this prompt. Leave unset for agents and the daemon itself. */
-  author?: UserMessageAuthor;
+  /** Single caller identity; delivery derives the persisted sender if the prompt queues. */
+  identity?: PromptCallerIdentity;
   /** Raw message text when the caller has it, used if queueing behind a boundary. */
   text?: string;
   /** Raw message attachments when the caller has them, used if queueing behind a boundary. */
@@ -434,6 +446,8 @@ export interface StartCreatedAgentInitialPromptParams {
   source?: AgentPromptSource;
   /** The account that sent the initial prompt. Leave unset for agents and the daemon itself. */
   author?: UserMessageAuthor;
+  /** Initiating caller context for lifecycle hooks. */
+  caller?: DaemonCaller;
   runOptions?: AgentRunOptions;
   logger: Logger;
 }
@@ -535,7 +549,7 @@ export async function sendPromptToAgent(
   const {
     agentMessages,
     source,
-    author,
+    identity,
     messageId,
     text,
     attachments,
@@ -552,7 +566,7 @@ export async function sendPromptToAgent(
       attachments,
       uploadedImages: params.uploadedImages,
       source: await resolvePromptSource(source, params.agentManager, params.agentStorage),
-      author,
+      identity,
       messageId,
       sessionMode: params.sessionMode,
       activeTurnBehavior: params.activeTurnBehavior === "steer" ? "steer" : "interrupt",
@@ -571,6 +585,7 @@ export async function sendPromptToAgent(
         ...(joined.authorsByMessageId.size > 0
           ? { authorsByMessageId: joined.authorsByMessageId }
           : {}),
+        caller: identity?.caller,
         sessionMode: joined.sessionMode,
         unarchive: joined.unarchive,
         runOptions: joined.messageId
@@ -602,6 +617,7 @@ export async function sendPreparedPromptToAgent(
     await ensureAgentLoaded(params.agentId, {
       agentManager: params.agentManager,
       agentStorage: params.agentStorage,
+      caller: params.caller,
       logger: params.logger,
     });
   } catch (error) {
@@ -642,6 +658,7 @@ export async function sendPreparedPromptToAgent(
     uploadedImages: params.uploadedImages,
     uploadedImagesByMessageId: params.uploadedImagesByMessageId,
     authorsByMessageId: params.authorsByMessageId,
+    caller: params.caller,
   });
 }
 
@@ -672,6 +689,7 @@ export async function startCreatedAgentInitialPrompt(
       runOptions: { ...params.runOptions, clientMessageId: delivery.messageId },
       uploadedImages: params.uploadedImages,
       authorsByMessageId: delivery.authorsByMessageId,
+      caller: params.caller,
     },
   );
 

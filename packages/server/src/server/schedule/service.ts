@@ -3,12 +3,12 @@ import type { ThreadQueue } from "../agent/thread-queue/index.js";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { Logger } from "pino";
+import { SCHEDULE_PLUGIN_ACCOUNT, type DaemonCaller } from "../authorization/index.js";
 import type { AgentManager } from "../agent/agent-manager.js";
 import type { AgentSessionConfig } from "../agent/agent-sdk-types.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
 import { curateAgentActivity } from "../agent/activity-curator.js";
-import { ensureAgentLoaded } from "../agent/agent-loading.js";
+import { ensureAgentLoaded, type AgentLoaderManager } from "../agent/agent-loading.js";
 import { startAgentRun, type AgentRunController } from "../agent/agent-prompt.js";
 import { resolveCreateAgentTitles } from "../agent/create-agent-title.js";
 import { type BoundCreateAgentCommand, formatProviderModel } from "../agent/create-agent/create.js";
@@ -272,23 +272,23 @@ type ScheduleAgentManager = Pick<
   | "steerWhileAwaitingBackgroundWork"
   | "streamAgent"
 > &
+  AgentLoaderManager &
   Pick<
     AgentManager,
-    | "createAgentFromRecord"
-    | "getRegisteredProviderIds"
-    | "resumeAgentFromPersistence"
-    | "runAgent"
-    | "waitForAgentEvent"
-    | "waitForAgentClose"
-    | "setDaemonBackgroundWork"
-    | "removeDaemonBackgroundWork"
+    "runAgent" | "waitForAgentEvent" | "setDaemonBackgroundWork" | "removeDaemonBackgroundWork"
   >;
 
 interface ScheduleWorkspaceCreateInput {
   cwd: string;
   firstAgentContext: FirstAgentContext;
+  caller?: DaemonCaller;
 }
 
+import type { Logger } from "pino";
+
+function defaultScheduleCaller(scheduleId: string): DaemonCaller {
+  return { account: SCHEDULE_PLUGIN_ACCOUNT, origin: { scheduleId } };
+}
 export interface ScheduleServiceOptions {
   threadQueue?: Pick<ThreadQueue, "noteUnaskedStart">;
   paseoHome: string;
@@ -1053,13 +1053,14 @@ export class ScheduleService {
     requireSchedule(updatedSchedule, params.scheduleId);
   }
 
-  private async loadScheduleTarget(agentId: string) {
+  private async loadScheduleTarget(agentId: string, caller: DaemonCaller) {
     const record = await this.agentStorage.get(agentId);
     if (!record) throw new ScheduleTargetGoneError(`Agent ${agentId} no longer exists`);
     if (record.archivedAt) throw new ScheduleTargetGoneError(`Agent ${agentId} is archived`);
     return ensureAgentLoaded(agentId, {
       agentManager: this.agentManager,
       agentStorage: this.agentStorage,
+      caller,
       logger: this.logger,
     });
   }
@@ -1070,7 +1071,8 @@ export class ScheduleService {
   ): Promise<ScheduleExecutionResult> {
     if (schedule.target.type === "agent") {
       const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
-      const agent = await this.loadScheduleTarget(schedule.target.agentId);
+      const caller = defaultScheduleCaller(schedule.id);
+      const agent = await this.loadScheduleTarget(schedule.target.agentId, caller);
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
@@ -1078,6 +1080,7 @@ export class ScheduleService {
       await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
         replaceRunning: true,
         activeTurnBehavior: "steer",
+        caller,
       });
       const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
         waitForActive: true,
@@ -1103,10 +1106,11 @@ export class ScheduleService {
       throw new Error(`Schedule ${schedule.id} target changed during execution`);
     }
     await this.assertNewAgentCwdDirectory(config.cwd);
+    const caller = defaultScheduleCaller(schedule.id);
     let workspace: PersistedWorkspaceRecord | null = null;
     let agentId: string | null = null;
     try {
-      workspace = await this.createScheduleRunWorkspace(config, schedule.prompt);
+      workspace = await this.createScheduleRunWorkspace(config, schedule.prompt, caller);
       await this.recordRunWorkspace({
         scheduleId: schedule.id,
         runId,
@@ -1130,6 +1134,7 @@ export class ScheduleService {
         unattended: true,
         promptFailure: "return-error",
         subscribe: false,
+        caller,
       });
       const agent = created.snapshot;
       agentId = agent.id;
@@ -1142,7 +1147,7 @@ export class ScheduleService {
       if (created.initialPromptError) {
         throw created.initialPromptError;
       }
-      const result = await this.agentManager.runAgent(agent.id, schedule.prompt);
+      const result = await this.agentManager.runAgent(agent.id, schedule.prompt, { caller });
       const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
         waitForActive: true,
       });
@@ -1190,14 +1195,16 @@ export class ScheduleService {
   private async createScheduleRunWorkspace(
     config: Extract<ScheduleTarget, { type: "new-agent" }>["config"],
     prompt: string,
+    caller: DaemonCaller,
   ): Promise<PersistedWorkspaceRecord> {
     const firstAgentContext = { prompt };
     switch (config.isolation ?? "local") {
       case "local":
-        return this.createDirectoryWorkspace({ cwd: config.cwd, firstAgentContext });
+        return this.createDirectoryWorkspace({ cwd: config.cwd, firstAgentContext, caller });
       case "worktree":
-        return (await this.createPaseoWorktreeWorkspace({ cwd: config.cwd, firstAgentContext }))
-          .workspace;
+        return (
+          await this.createPaseoWorktreeWorkspace({ cwd: config.cwd, firstAgentContext, caller })
+        ).workspace;
     }
   }
 

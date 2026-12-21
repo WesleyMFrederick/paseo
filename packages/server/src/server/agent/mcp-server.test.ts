@@ -29,7 +29,9 @@ import { WorkspaceInspectPayloadSchema } from "./discovery-projections.js";
 import { PaseoToolInputError } from "./tools/types.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { ensureAgentLoaded } from "./agent-loading.js";
+import { createTestEnsureAgentInitialized } from "./test-utils/agent-loading.js";
 import { AgentManager, type ManagedAgent } from "./agent-manager.js";
+import { AgentProjector } from "./agent-projections.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent-storage.js";
 import { createTestAgentClients } from "../test-utils/fake-agent-client.js";
 import { OmpAgentClient } from "./providers/omp/agent.js";
@@ -277,6 +279,7 @@ interface TestDeps {
 }
 
 function buildAgentManagerSpies() {
+  const getAgent = vi.fn();
   return {
     createAgent: vi.fn(),
     waitForAgentEvent: vi.fn().mockResolvedValue({
@@ -294,7 +297,8 @@ function buildAgentManagerSpies() {
     updateAgentMetadata: vi.fn().mockResolvedValue(undefined),
     archiveAgent: vi.fn().mockResolvedValue({ archivedAt: new Date().toISOString() }),
     notifyAgentState: vi.fn(),
-    getAgent: vi.fn(),
+    getAgent,
+    getActiveCaller: vi.fn().mockReturnValue(null),
     getAgentBackgroundWorkSummary: vi.fn().mockReturnValue(undefined),
     listAgentBackgroundWork: vi.fn().mockReturnValue([]),
     getAgentWaitingOn: vi.fn().mockReturnValue(0),
@@ -308,6 +312,8 @@ function buildAgentManagerSpies() {
     emitLiveTimelineItem: vi.fn().mockResolvedValue(undefined),
     getPluginTools: () => [],
     effectiveOptionsFor: (_provider: string, own?: Record<string, unknown>) => own ?? {},
+    resolveCapabilitiesFor: () => null,
+    ensureAgentInitialized: createTestEnsureAgentInitialized(getAgent),
     reloadStalePluginSession: async () => {},
     hasInFlightRun: vi.fn().mockReturnValue(false),
     hasPendingTurnWork: vi.fn().mockReturnValue(false),
@@ -728,6 +734,10 @@ class BoundaryProviderSnapshotManagerFake {
     return [];
   }
 
+  public peek(): { modes: [] } {
+    return { modes: [] };
+  }
+
   public hasProvider(): boolean {
     return false;
   }
@@ -970,6 +980,10 @@ async function createAgentMcpServer(
       logger: options.logger,
       ...createSubscriptionObservation({
         ...options,
+        agentProjector: new AgentProjector({
+          agentManager: options.agentManager,
+          providerSnapshotManager: options.providerSnapshotManager,
+        }),
         waitForResume: async () => {},
         messages: () => messages,
         serverId: options.serverId ?? "self",
@@ -1096,14 +1110,25 @@ describe("bundled Paseo skill", () => {
       );
       const section = skill.split("Materialize the selected profile into the call:")[1]!;
       const bullets = section.split(/\r?\n\r?\n/)[1]!;
-      const fieldNames = (text: string) =>
-        new Set([...text.matchAll(/`([a-zA-Z]+)`/g)].map((match) => match[1]!));
       const { tools } = await client.listTools();
       const tool = tools.find((entry) => entry.name === "list_profiles")!;
-      // The description names the fields to copy between "copy its" and "into create_agent".
-      const copyClause = tool.description!.split("copy its")[1]!.split("into create_agent")[0]!;
-      const advertised = [...fieldNames(copyClause)];
-      expect([...fieldNames(bullets)].sort()).toEqual(advertised.sort());
+      const expected = [
+        ["provider", "model", "provider/model", "provider"],
+        ["modeId", "settings.modeId"],
+        ["thinkingOptionId", "settings.thinkingOptionId"],
+        ["systemPrompt", "settings.systemPrompt"],
+        ["options", "settings.features"],
+      ];
+      const instructions = tool.description!.split("create_agent")[1]!.split(/\.\s/)[0]!;
+      const mappingFields = (clause: string) =>
+        [...clause.matchAll(/`([^`]+)`/g)]
+          .map((match) => match[1]!.replace(/^create_agent\./, ""))
+          .filter((field) => field !== "profile");
+      for (const clauses of [instructions.split(","), bullets.split(/\r?\n/)]) {
+        const mappings = clauses.map(mappingFields);
+        expect(mappings).toHaveLength(expected.length);
+        expect(mappings).toEqual(expect.arrayContaining(expected));
+      }
       // Every `settings.X` destination must be a setting create_agent accepts.
       const createAgent = tools.find((entry) => entry.name === "create_agent")!;
       const settingsSchema = (
@@ -1114,9 +1139,6 @@ describe("bundled Paseo skill", () => {
       ).settings;
       const accepted = Object.keys(settingsSchema?.properties ?? {});
       const destinations = [...bullets.matchAll(/`settings\.([a-zA-Z]+)`/g)].map((m) => m[1]!);
-      const mappings = bullets.split(/\r?\n/);
-      expect(mappings).toContain("- copy `systemPrompt` to `settings.systemPrompt`");
-      expect(mappings).toContain("- copy `options` to `settings.features`");
       for (const destination of destinations) expect(accepted).toContain(destination);
     } finally {
       await client.close();
@@ -1859,7 +1881,7 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: existingCwd }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2002,7 +2024,7 @@ describe("create_agent MCP tool", () => {
         cwd: existingCwd,
       }),
       undefined,
-      { workspaceId: "wks_existing", background: false },
+      expect.objectContaining({ workspaceId: "wks_existing", background: false }),
     );
   });
 
@@ -2046,7 +2068,7 @@ describe("create_agent MCP tool", () => {
         providerOptions: { fast_mode: true },
       }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2242,7 +2264,7 @@ describe("create_agent MCP tool", () => {
         title: "Fix auth bug",
       }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2277,7 +2299,7 @@ describe("create_agent MCP tool", () => {
         title: "Fix auth",
       }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -2318,11 +2340,11 @@ describe("create_agent MCP tool", () => {
         thinkingOptionId: "think-hard",
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: { source: "mcp" },
         workspaceId: "workspace-created",
         background: false,
-      },
+      }),
     );
   });
 
@@ -2425,7 +2447,10 @@ describe("create_agent MCP tool", () => {
           title: "Directory agent",
         }),
         undefined,
-        { workspaceId: "workspace-directory-auto-title", background: false },
+        expect.objectContaining({
+          workspaceId: "workspace-directory-auto-title",
+          background: false,
+        }),
       );
       expect(workspaceRecords.get("workspace-directory-auto-title")).toMatchObject({
         title: "Directory Workspace Title",
@@ -2964,6 +2989,9 @@ describe("create_agent MCP tool", () => {
       expect(archiveWorkspaceRecord).toHaveBeenCalledWith(
         "ws-archive-tool-worktree",
         expect.any(String),
+        expect.objectContaining({
+          caller: expect.objectContaining({ account: expect.objectContaining({ id: "system" }) }),
+        }),
       );
       expect(markWorkspaceArchiving).toHaveBeenCalledWith(
         ["ws-archive-tool-worktree"],
@@ -3680,7 +3708,12 @@ describe("create_agent MCP tool", () => {
       background: true,
     });
     expect(created.structuredContent.workspaceId).toBe("ws-background");
-    expect(createCalls).toEqual([{ cwd: process.cwd(), context: { background: true } }]);
+    expect(createCalls).toEqual([
+      {
+        cwd: process.cwd(),
+        context: expect.objectContaining({ background: true }),
+      },
+    ]);
 
     const listed = await registeredTool(server, "list_workspaces").handler({});
     expect(listed.structuredContent.workspaces).toEqual([]);
@@ -3892,14 +3925,14 @@ describe("create_agent MCP tool", () => {
         cwd: subdir,
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: {
           [PARENT_AGENT_ID_LABEL]: "voice-agent",
           source: "voice",
         },
         workspaceId: "wks_voice",
         background: false,
-      },
+      }),
     );
     await rm(baseDir, { recursive: true, force: true });
   });
@@ -4428,13 +4461,13 @@ describe("create_agent MCP tool", () => {
         cwd: existingCwd,
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: {
           source: "handoff",
         },
         workspaceId: "wks_parent",
         background: false,
-      },
+      }),
     );
   });
 
@@ -4490,13 +4523,13 @@ describe("create_agent MCP tool", () => {
         providerOptions: { fast_mode: true },
       }),
       undefined,
-      {
+      expect.objectContaining({
         labels: {
           [PARENT_AGENT_ID_LABEL]: "parent-agent",
         },
         workspaceId: "wks_parent",
         background: false,
-      },
+      }),
     );
   });
 
@@ -4683,10 +4716,12 @@ describe("create_agent MCP tool", () => {
     });
     expect(configArg.mcpServers).toBeUndefined();
     expect(agentIdArg).toBeUndefined();
-    expect(optionsArg).toEqual({
-      workspaceId: "workspace-created",
-      background: false,
-    });
+    expect(optionsArg).toEqual(
+      expect.objectContaining({
+        workspaceId: "workspace-created",
+        background: false,
+      }),
+    );
   });
 
   it("rejects an explicit mode that is not valid for the target provider", async () => {
@@ -4763,7 +4798,7 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ modeId: "dynamic" }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -4802,7 +4837,7 @@ describe("create_agent MCP tool", () => {
     expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ modeId: "build", providerOptions: { auto_accept: true } }),
       undefined,
-      { workspaceId: "workspace-created", background: false },
+      expect.objectContaining({ workspaceId: "workspace-created", background: false }),
     );
   });
 
@@ -7597,7 +7632,6 @@ describe("update_workspace MCP tool", () => {
       kind: "local_checkout",
       title: null,
       background: false,
-      parentWorkspaceId: null,
       metadata: {
         existing: "keep",
         issues: [

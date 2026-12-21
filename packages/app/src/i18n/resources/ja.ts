@@ -2459,6 +2459,7 @@ export const ja: TranslationResources = {
       pairLink: "招待リンクを貼り付け",
       scanQr: "QRコードをスキャン",
       checkForUpdates: "アップデートを確認",
+      openSignIn: "サインイン",
     },
     passwordSheet: {
       title: "{{hostName}} のパスワード",

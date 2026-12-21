@@ -3685,7 +3685,6 @@ test("publication detaches provider-retained arrays, thinking options and nested
     manager.destroy();
   }
 });
-
 test("snapshot records share provider results across targets while retaining target-specific catalogues", async () => {
   const calls = { codex: 0, opencode: 0 };
   const manager = new ProviderSnapshotManager({
@@ -3734,7 +3733,6 @@ test("snapshot records share provider results across targets while retaining tar
     manager.destroy();
   }
 });
-
 test("result identity covers content, metadata and status while unchanged refresh advances only freshness", async () => {
   const model: AgentModelDefinition = {
     provider: "codex",
@@ -3781,7 +3779,6 @@ test("result identity covers content, metadata and status while unchanged refres
     manager.destroy();
   }
 });
-
 const PUBLICATION_PROVIDERS = Object.fromEntries(
   ["claude", "codex", "copilot", "opencode", "pi", "omp"].map((provider) => [
     provider,
@@ -3963,7 +3960,6 @@ test("plugin runtime replacement invalidates only changed registrations and comm
     manager.destroy();
   }
 });
-
 test("binding a settled catalogue publishes once and rebinding an equal settled result publishes nothing", async () => {
   let key = "first";
   let probes = 0;
@@ -4318,7 +4314,6 @@ test("model overrides preserve negotiated plugin capabilities and connection shu
     manager.destroy();
   }
 });
-
 test("isProviderActiveForUsage rechecks on forceRefresh and enforces a real timeout deadline", async () => {
   let codexAvailable = false;
   let codexChecks = 0;
@@ -4383,7 +4378,6 @@ test("isProviderActiveForUsage rechecks on forceRefresh and enforces a real time
     manager.destroy();
   }
 });
-
 test("listProviderEnvironments returns enabled env-configured providers with base ID and configuredEnvKeys", async () => {
   const manager = new ProviderSnapshotManager({
     logger: createTestLogger(),
@@ -4487,7 +4481,6 @@ test("listProviderEnvironments returns enabled env-configured providers with bas
     manager.destroy();
   }
 });
-
 test("listProviderEnvironments resolves registration.command asynchronously for plugin providers without override.command", async () => {
   const probeDir = mkdtempSync(join(tmpdir(), "paseo-usage-no-probe-"));
   const probeMarker = join(probeDir, "probed.marker");
@@ -4685,7 +4678,6 @@ test("unknown extends target reports error on that instance while all other prov
     manager.destroy();
   }
 });
-
 test("authentication invalidation waits for use and keeps provider sessions", async () => {
   let checks = 0;
   const client = createExtraClient("codex", {
@@ -4720,7 +4712,6 @@ test("authentication invalidation waits for use and keeps provider sessions", as
     manager.destroy();
   }
 });
-
 test("renaming a provider label preserves its model catalog and does not re-run discovery", async () => {
   let fetches = 0;
   const models: AgentModelDefinition[] = [
@@ -4778,7 +4769,6 @@ test("renaming a provider label preserves its model catalog and does not re-run 
     manager.destroy();
   }
 });
-
 /** An on-demand plugin whose catalog is one model, so persistence and reloads can be observed. */
 function createOnDemandCatalogPlugin(input: {
   id: string;
@@ -5179,7 +5169,6 @@ test("invalidateAuthenticationSource refreshes all providers linked to sourceId 
     manager.destroy();
   }
 });
-
 test("invalidateAuthenticationSource drops cached usage activity and ignores a probe started before it", async () => {
   let available = true;
   let releaseProbe: (() => void) | undefined;
@@ -5241,4 +5230,113 @@ test("invalidateAuthenticationSource drops cached usage activity and ignores a p
     await manager.shutdown();
     manager.destroy();
   }
+});
+
+describe("peek", () => {
+  test("reads static definition modes without registering the cwd or running probes", async () => {
+    const fetchCatalog = vi.fn(async (_options: FetchCatalogOptions) => ({
+      models: [] as AgentModelDefinition[],
+      modes: [{ id: "discovered", label: "Discovered" }],
+    }));
+    const isAvailable = vi.fn(async () => true);
+    const manager = new ProviderSnapshotManager({
+      logger: createTestLogger(),
+      extraClients: {
+        codex: createExtraClient("codex", { fetchCatalog, isAvailable }),
+      },
+      providerOverrides: {
+        claude: { enabled: false },
+        copilot: { enabled: false },
+        opencode: { enabled: false },
+        pi: { enabled: false },
+      },
+    });
+    const [cwd] = createWorkspaceDirectories(1, "peek-static");
+    try {
+      const result = manager.peek(cwd, "codex");
+
+      expect(result.modes.length).toBeGreaterThan(0);
+      expect(fetchCatalog).not.toHaveBeenCalled();
+      expect(isAvailable).not.toHaveBeenCalled();
+
+      // Returned modes are detached copies.
+      result.modes[0]!.label = "Mutated";
+      expect(manager.peek(cwd, "codex").modes[0]!.label).not.toBe("Mutated");
+
+      // Refreshing settings warms every registered workspace target; cwd must not be one of them.
+      await manager.refreshSettingsSnapshot({ providers: ["codex"] });
+      expect(
+        fetchCatalog.mock.calls.some(
+          ([options]) => options.scope === "workspace" && options.cwd === cwd,
+        ),
+      ).toBe(false);
+    } finally {
+      await manager.shutdown();
+      manager.destroy();
+    }
+  });
+
+  test("prefers ready workspace snapshot modes, falls back to ready global modes, then static modes", async () => {
+    const [cwdReady, cwdCold] = createWorkspaceDirectories(2, "peek-precedence");
+    const fetchCatalog = vi.fn(async (options: FetchCatalogOptions) => {
+      if (options.scope === "workspace" && options.cwd === cwdReady) {
+        return {
+          models: [] as AgentModelDefinition[],
+          modes: [{ id: "ws-mode", label: "Workspace Mode" }],
+        };
+      }
+      return {
+        models: [] as AgentModelDefinition[],
+        modes: [{ id: "global-mode", label: "Global Mode" }],
+      };
+    });
+    const manager = new ProviderSnapshotManager({
+      logger: createTestLogger(),
+      extraClients: {
+        pi: createExtraClient("pi", {
+          fetchCatalog,
+          isAvailable: async () => true,
+        }),
+      },
+      providerOverrides: {
+        claude: { enabled: false },
+        codex: { enabled: false },
+        copilot: { enabled: false },
+        opencode: { enabled: false },
+      },
+    });
+    try {
+      await manager.refreshSnapshotForCwd({ cwd: cwdReady, providers: ["pi"] });
+      expect(manager.peek(cwdReady, "pi").modes).toEqual([
+        { id: "ws-mode", label: "Workspace Mode" },
+      ]);
+
+      // Cold workspace has no target and global is not ready yet; static pi modes are [].
+      const probesBeforeColdPeek = fetchCatalog.mock.calls.length;
+      expect(manager.peek(cwdCold, "pi").modes).toEqual([]);
+      expect(fetchCatalog).toHaveBeenCalledTimes(probesBeforeColdPeek);
+
+      // Populate global snapshot; refreshSettingsSnapshot must NOT probe cwdCold as a registered target.
+      await manager.refreshSettingsSnapshot({ providers: ["pi"] });
+      expect(
+        fetchCatalog.mock.calls.some(
+          ([options]) => options.scope === "workspace" && options.cwd === cwdCold,
+        ),
+      ).toBe(false);
+
+      // Cold workspace now falls back to ready global modes without triggering any probe,
+      // while the ready workspace continues preferring its workspace-specific modes.
+      const probesAfterGlobal = fetchCatalog.mock.calls.length;
+      expect(manager.peek(cwdCold, "pi").modes).toEqual([
+        { id: "global-mode", label: "Global Mode" },
+      ]);
+      expect(manager.peek(cwdReady, "pi").modes).toEqual([
+        { id: "ws-mode", label: "Workspace Mode" },
+      ]);
+      expect(fetchCatalog).toHaveBeenCalledTimes(probesAfterGlobal);
+    } finally {
+      await manager.shutdown();
+      manager.destroy();
+    }
+  });
 });
