@@ -18,6 +18,7 @@ import {
   type OmpRuntime,
   type OmpRuntimeLaunch,
   type OmpRuntimeSession,
+  type OmpConditionalSteerOutcome,
   type OmpPromptInput,
   type OmpStartSessionInput,
 } from "./runtime.js";
@@ -25,6 +26,7 @@ import {
   OmpBranchMessagesResultSchema,
   OmpBranchResultSchema,
   OmpCommandsResultSchema,
+  OmpConditionalSteerResultSchema,
   OmpEventFilterResultSchema,
   type OmpEventFilter,
   type OmpEventFilterResult,
@@ -93,12 +95,22 @@ export class OmpCliRuntime implements OmpRuntime {
     const handleAbort = () => void process.close(input.signal?.reason).catch(() => undefined);
     input.signal?.addEventListener("abort", handleAbort, { once: true });
     try {
-      await establishOmpProtocol(process, this.options.logger, {
-        readyTimeoutMs: this.options.readyTimeoutMs,
-        requestTimeoutMs: this.options.requestTimeoutMs,
-      });
+      const { supportsConditionalSteer } = await establishOmpProtocol(
+        process,
+        this.options.logger,
+        {
+          readyTimeoutMs: this.options.readyTimeoutMs,
+          requestTimeoutMs: this.options.requestTimeoutMs,
+        },
+      );
       input.signal?.throwIfAborted();
-      return new OmpCliRuntimeSession(process, this.commandsRpcName, env, integrationExtension);
+      return new OmpCliRuntimeSession(
+        process,
+        this.commandsRpcName,
+        env,
+        integrationExtension,
+        supportsConditionalSteer,
+      );
     } catch (error) {
       const startupError = error instanceof Error ? error : new Error(String(error));
       await process.close(startupError);
@@ -163,6 +175,7 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     private readonly commandsRpcName: "get_available_commands",
     private readonly launchEnvironment: Record<string, string>,
     private readonly integrationExtension: OmpIntegrationExtensionFile,
+    readonly supportsConditionalSteer: boolean,
   ) {
     process.onMessage((message) => {
       const event = parseOmpRuntimeEvent(message);
@@ -332,6 +345,23 @@ class OmpCliRuntimeSession implements OmpRuntimeSession {
     images?: Array<{ type: "image"; data: string; mimeType: string }>,
   ): Promise<void> {
     await this.request({ type: "steer", message, ...(images?.length ? { images } : {}) });
+  }
+
+  async steerWhileAwaitingBackgroundWork(
+    message: string,
+    images?: Array<{ type: "image"; data: string; mimeType: string }>,
+  ): Promise<OmpConditionalSteerOutcome> {
+    const result = OmpConditionalSteerResultSchema.safeParse(
+      await this.request({
+        type: "steer",
+        message,
+        ...(images?.length ? { images } : {}),
+        onlyWhileAwaitingBackgroundWork: true,
+      }),
+    );
+    if (!result.success) return "not_queued";
+    if (result.data.queued) return "queued";
+    return result.data.reason === "handled_locally" ? "handled_locally" : "not_queued";
   }
 
   async handoff(customInstructions?: string): Promise<void> {

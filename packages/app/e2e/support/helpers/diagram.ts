@@ -211,7 +211,7 @@ export async function expectReadableGanttDates(page: Page): Promise<void> {
   await expect(async () => {
     const columnWidth = await viewport.evaluate((node) => node.getBoundingClientRect().width);
     const chart = await svg.evaluate((node) => {
-      const dates = Array.from(node.querySelectorAll(".tick text"))
+      const dates = Array.from(node.querySelectorAll(".pele-axis text"))
         .filter(
           (tick) =>
             tick.textContent?.trim() &&

@@ -1,4 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("electron", () => ({
+  app: { name: "Paseo" },
+  BrowserWindow: { getFocusedWindow: () => null },
+  Menu: {
+    buildFromTemplate: (template: unknown) => template,
+    setApplicationMenu: () => {},
+  },
+  shell: { openExternal: () => Promise.resolve() },
+}));
+
 import { buildApplicationMenuTemplate, reloadActiveBrowserOrWindow } from "./menu.js";
 
 it.runIf(process.platform !== "darwin")("keeps the Window > Close action without Ctrl+W", () => {

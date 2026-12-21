@@ -1288,6 +1288,16 @@ export function createGitLabService(options: CreateGitLabServiceOptions = {}): F
       }
     },
 
+    async getChangeRequestRepository(input): Promise<string> {
+      // `:fullpath` resolves the project the way `glab mr view` does.
+      const project = await runJson(
+        ["api", "projects/:fullpath"],
+        { cwd: input.cwd },
+        GitLabProjectSchema,
+      );
+      return project.path_with_namespace;
+    },
+
     async getReferenceRepository(input): Promise<string | null> {
       const project = await readOriginProject({ cwd: input.cwd, remoteUrl: input.remoteUrl });
       return project?.forked_from_project?.path_with_namespace ?? null;

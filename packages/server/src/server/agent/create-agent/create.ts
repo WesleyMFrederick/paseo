@@ -1,5 +1,6 @@
 import type { AgentSubscriptions } from "../agent-subscriptions/index.js";
-import type { AgentPromptSource } from "../agent-messages/index.js";
+import type { AgentMessageDelivery, AgentPromptSource } from "../agent-messages/index.js";
+import type { ThreadQueue } from "../thread-queue/index.js";
 import type { Logger } from "pino";
 
 import type { TerminalManager } from "../../../terminal/terminal-manager.js";
@@ -36,6 +37,8 @@ interface McpWorkspaceIntent {
 }
 
 export interface CreateAgentCommandDependencies {
+  agentMessages?: Pick<AgentMessageDelivery, "enqueue">;
+  threadQueue?: ThreadQueue;
   agentSubscriptions?: AgentSubscriptions;
   agentManager: AgentManager;
   agentStorage: AgentStorage;
@@ -49,10 +52,11 @@ export interface CreateAgentCommandDependencies {
   ensureWorkspaceForCreate?: EnsureWorkspaceForCreate;
 }
 
+// `signal` aborts the mint up to the moment the workspace is saved.
 export type EnsureWorkspaceForCreate = (
   cwd: string,
   firstAgentContext?: FirstAgentContext,
-  context?: { background?: boolean; callerWorkspaceId?: string },
+  context?: { background?: boolean; callerWorkspaceId?: string; signal?: AbortSignal },
 ) => Promise<string>;
 
 export interface CreateAgentFromSessionInput {
@@ -85,6 +89,11 @@ export interface CreateAgentFromMcpInput {
   config?: Partial<AgentSessionConfig>;
   cwd?: string;
   workspaceId?: string;
+  /**
+   * Mints the placement workspace when `workspaceId` is not set. Called only after the provider
+   * config resolves and the signal is not aborted, so a timed-out or cancelled create writes nothing.
+   */
+  createWorkspace?: (signal?: AbortSignal) => Promise<string>;
   thinking?: string;
   providerOptions?: ProviderOptions;
   labels?: Record<string, string>;
@@ -109,6 +118,8 @@ export interface CreateAgentFromMcpInput {
     allowCustomCwd?: boolean;
     childAgentDefaultLabels?: Record<string, string>;
   } | null;
+  /** Aborting it before the agent is created cancels the create; nothing is created after. */
+  signal?: AbortSignal;
 
   worktree?: {
     worktreeName?: string;
@@ -127,6 +138,8 @@ export interface CreateAgentCommandResult {
   snapshot: ManagedAgent;
   liveSnapshot: ManagedAgent;
   initialPromptStarted: boolean;
+  initialPromptHeld: boolean;
+  heldNotice?: string;
   initialPromptError: unknown | null;
   createdWorktree?: CreatePaseoWorktreeWorkflowResult;
 }
@@ -181,6 +194,7 @@ export async function createAgentCommand(
       ? await resolveSessionCreateAgent(dependencies, input)
       : await resolveMcpCreateAgent(dependencies, input);
 
+  if (input.kind === "mcp") input.signal?.throwIfAborted();
   const snapshot = await dependencies.agentManager.createAgent(
     resolved.config,
     input.kind === "session" ? input.agentId : undefined,
@@ -191,12 +205,17 @@ export async function createAgentCommand(
 
   let liveSnapshot = snapshot;
   let initialPromptStarted = false;
+  let initialPromptHeld = false;
+  let heldNotice: string | undefined;
   let initialPromptError: unknown | null = null;
   if (input.kind === "mcp") {
     input.onCreated?.({ agentId: snapshot.id, createdWorktree: resolved.createdWorktree ?? null });
   }
-  const shouldSubscribe = input.kind === "mcp" && input.subscribe && Boolean(input.callerAgentId);
-  if (shouldSubscribe && input.callerAgentId) {
+  const subscriberAgentId =
+    input.kind === "mcp" && input.subscribe && input.callerAgentId
+      ? input.callerAgentId
+      : undefined;
+  if (input.kind === "mcp" && input.subscribe && input.callerAgentId) {
     await requireAgentSubscriptions(dependencies).subscribe({
       subscriberAgentId: input.callerAgentId,
       targetAgentId: snapshot.id,
@@ -207,29 +226,115 @@ export async function createAgentCommand(
   }
 
   if (resolved.prompt !== undefined) {
-    const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot).catch(
-      async (error) => {
-        if (shouldSubscribe && input.callerAgentId) {
-          await dependencies.agentSubscriptions?.unsubscribe({
-            subscriberAgentId: input.callerAgentId,
-            targetAgentId: snapshot.id,
-          });
-        }
-        throw error;
-      },
-    );
-    initialPromptStarted = sendResult.started;
-    liveSnapshot = sendResult.liveSnapshot;
-    initialPromptError = sendResult.error ?? null;
+    const dispatched = await dispatchInitialPrompt({
+      dependencies,
+      resolved,
+      snapshot,
+      subscriberAgentId,
+    });
+    liveSnapshot = dispatched.liveSnapshot;
+    initialPromptStarted = dispatched.initialPromptStarted;
+    initialPromptHeld = dispatched.initialPromptHeld;
+    heldNotice = dispatched.heldNotice;
+    initialPromptError = dispatched.initialPromptError;
   }
 
   return {
     snapshot,
     liveSnapshot,
     initialPromptStarted,
+    initialPromptHeld,
+    heldNotice,
     initialPromptError,
     ...(resolved.createdWorktree ? { createdWorktree: resolved.createdWorktree } : {}),
   };
+}
+
+async function dispatchInitialPrompt(input: {
+  dependencies: CreateAgentCommandDependencies;
+  resolved: ResolvedCreateAgent;
+  snapshot: ManagedAgent;
+  subscriberAgentId: string | undefined;
+}): Promise<{
+  liveSnapshot: ManagedAgent;
+  initialPromptStarted: boolean;
+  initialPromptHeld: boolean;
+  heldNotice: string | undefined;
+  initialPromptError: unknown | null;
+}> {
+  const { dependencies, resolved, snapshot, subscriberAgentId } = input;
+  try {
+    const receipt = await holdInitialPrompt(dependencies, resolved, snapshot.id);
+    if (receipt) {
+      if (subscriberAgentId) {
+        void receipt.dispatched.catch(() =>
+          dependencies.agentSubscriptions
+            ?.unsubscribe({ subscriberAgentId, targetAgentId: snapshot.id })
+            .catch((err) =>
+              dependencies.logger.error(
+                { err, agentId: snapshot.id },
+                "Failed to remove rejected agent subscription",
+              ),
+            ),
+        );
+      }
+      return {
+        liveSnapshot: snapshot,
+        initialPromptStarted: false,
+        initialPromptHeld: receipt.heldNotice !== undefined,
+        heldNotice: receipt.heldNotice,
+        initialPromptError: null,
+      };
+    }
+    const sendResult = await sendInitialPrompt(dependencies, resolved, snapshot);
+    return {
+      liveSnapshot: sendResult.liveSnapshot,
+      initialPromptStarted: sendResult.started,
+      initialPromptHeld: false,
+      heldNotice: undefined,
+      initialPromptError: sendResult.error ?? null,
+    };
+  } catch (error) {
+    if (subscriberAgentId) {
+      await dependencies.agentSubscriptions?.unsubscribe({
+        subscriberAgentId,
+        targetAgentId: snapshot.id,
+      });
+    }
+    throw error;
+  }
+}
+
+function holdInitialPrompt(
+  dependencies: CreateAgentCommandDependencies,
+  resolved: ResolvedCreateAgent,
+  id: string,
+) {
+  const { threadQueue } = dependencies;
+  if (!threadQueue) return;
+  if (resolved.source?.kind !== "agent-message") {
+    threadQueue.noteUnaskedStart(id, "direct", "user");
+    return;
+  }
+  const { agentMessages } = dependencies;
+  if (
+    typeof resolved.prompt !== "string" ||
+    resolved.uploadedImages?.length ||
+    resolved.runOptions?.outputSchema ||
+    !agentMessages
+  ) {
+    threadQueue.noteUnaskedStart(id, "ungated", "first-prompt");
+    return;
+  }
+  return agentMessages.enqueue(
+    {
+      recipientId: id,
+      source: resolved.source,
+      text: resolved.prompt,
+      messageId: resolved.runOptions?.clientMessageId,
+    },
+    "first-prompt",
+  );
 }
 
 async function resolveSessionCreateAgent(
@@ -317,8 +422,19 @@ async function resolveMcpCreateAgent(
     workspaceIntent,
   });
   if (createdWorktree) input.onWorktreeCreated?.(createdWorktree);
+  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
+    dependencies,
+    input,
+    provider,
+    resolvedCwd,
+    parentAgent,
+  });
+  // Nothing below may write once the caller has cancelled: workspace minting and agent creation.
+  input.signal?.throwIfAborted();
+  const explicitWorkspaceId =
+    createdWorkspaceId ?? input.workspaceId ?? (await input.createWorkspace?.(input.signal));
   const intent = await resolveCreateAgentIntent({
-    explicitWorkspaceId: createdWorkspaceId ?? input.workspaceId,
+    explicitWorkspaceId,
     caller: parentAgent
       ? { id: parentAgent.id, cwd: parentAgent.cwd, workspaceId: parentAgent.workspaceId }
       : null,
@@ -328,22 +444,13 @@ async function resolveMcpCreateAgent(
     resolveWorkspace: async (workspaceId) => ({ workspaceId, cwd: resolvedCwd }),
     createWorkspace: async () => ({
       workspaceId: requireResolvedWorkspaceId(
-        await ensureWorkspaceForMcpCreate(
-          dependencies,
-          resolvedCwd,
-          input.initialPrompt ?? "",
-          workspaceIntent,
-        ),
+        await ensureWorkspaceForMcpCreate(dependencies, resolvedCwd, input.initialPrompt ?? "", {
+          ...workspaceIntent,
+          signal: input.signal,
+        }),
       ),
       cwd: resolvedCwd,
     }),
-  });
-  const resolvedCreateConfig = await resolveMcpProviderCreateConfig({
-    dependencies,
-    input,
-    provider,
-    resolvedCwd,
-    parentAgent,
   });
 
   const trimmedPrompt = input.initialPrompt?.trim() ?? "";
@@ -403,6 +510,7 @@ async function resolveMcpProviderCreateConfig(params: {
     providerOptions: mergeMcpProviderOptions(params.input),
     parent: params.parentAgent,
     unattended: params.input.unattended ?? false,
+    signal: params.input.signal,
   });
 }
 
@@ -448,7 +556,7 @@ async function ensureWorkspaceForMcpCreate(
   dependencies: CreateAgentCommandDependencies,
   cwd: string,
   initialPrompt: string,
-  workspaceIntent: McpWorkspaceIntent,
+  workspaceIntent: McpWorkspaceIntent & { signal?: AbortSignal },
 ): Promise<string | undefined> {
   if (!dependencies.ensureWorkspaceForCreate) {
     return undefined;
@@ -477,6 +585,12 @@ async function sendInitialPrompt(
       runOptions: resolved.runOptions,
       logger: resolved.promptLogger ?? dependencies.logger,
     });
+    if (dependencies.threadQueue && dependencies.agentManager.hasInFlightRun(snapshot.id)) {
+      dependencies.threadQueue.noteAgentState(snapshot.id, {
+        working: true,
+        awaitingPermission: dependencies.agentManager.hasPendingPermissions(snapshot.id),
+      });
+    }
     return { started: true, liveSnapshot };
   } catch (error) {
     if (resolved.promptFailure === "throw") {

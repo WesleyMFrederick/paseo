@@ -23,6 +23,8 @@ import { z } from "zod";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createAgentMcpServer as createAgentMcpServerWithDependencies } from "./mcp-server.js";
+import { AmbiguousPullRequestRepositoryError } from "./tools/paseo-tools.js";
+import { createGitHubService, GitHubAuthenticationError } from "../../services/github-service.js";
 import { WorkspaceInspectPayloadSchema } from "./discovery-projections.js";
 import { PaseoToolInputError } from "./tools/types.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
@@ -45,6 +47,7 @@ import {
   type ProviderSnapshotEntry,
 } from "./agent-sdk-types.js";
 import type { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import { ProviderSnapshotTimeoutError } from "./provider-snapshot-manager.js";
 import { createProviderSnapshotManagerStub } from "../test-utils/session-stubs.js";
 import {
   AgentPermissionRequestPayloadSchema,
@@ -53,6 +56,8 @@ import {
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
+  FileBackedProjectRegistry,
+  FileBackedWorkspaceRegistry,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
@@ -90,6 +95,18 @@ import { MutableDaemonConfigSchema, type AgentProfile } from "@getpaseo/protocol
 import type { DaemonConfigStore } from "../daemon-config-store.js";
 import type { BrowserToolsBroker, BrowserToolsExecuteInput } from "../browser-tools/broker.js";
 import type { BrowserToolsResponsePayload } from "../browser-tools/errors.js";
+import { createNoopWorkspaceGitService } from "../test-utils/workspace-git-service-stub.js";
+import type * as SshHostname from "../../utils/ssh-hostname.js";
+
+// `ssh -G` reads the user's real ~/.ssh/config, so the alias fixture resolves here.
+vi.mock("../../utils/ssh-hostname.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof SshHostname>();
+  return {
+    ...actual,
+    resolveSshHostname: async (host: string) =>
+      host === "github-fork-alias" ? "github.com" : actual.resolveSshHostname(host),
+  };
+});
 
 const REPO_CWD = resolvePath("/tmp/repo");
 const TARGET_CWD = resolvePath("/tmp/target");
@@ -127,14 +144,20 @@ interface RegisteredMcpTool {
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
-  handler?: (input: unknown) => Promise<{
+  handler?: (
+    input: unknown,
+    extra?: unknown,
+  ) => Promise<{
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
 }
 
 interface RegisteredMcpToolWithHandler extends RegisteredMcpTool {
-  handler: (input: unknown) => Promise<{
+  handler: (
+    input: unknown,
+    extra?: unknown,
+  ) => Promise<{
     structuredContent: LooseStructuredContent;
     content?: LooseContentBlock[];
   }>;
@@ -2545,6 +2568,7 @@ describe("create_agent MCP tool", () => {
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
       createPaseoWorktree,
+      github: createGitHubService({ resolveRepoHost: async () => null }),
       logger,
     });
     const tool = registeredTool(server, "create_workspace");
@@ -2599,6 +2623,237 @@ describe("create_agent MCP tool", () => {
         },
       }),
     );
+  });
+
+  /** `repoHost` is the GitHub host `gh` uses for the checkout; null means github.com. */
+  async function createWorkspaceToolWithRecordedWorktrees(
+    repoHost: string | null = null,
+    serverOptions: Partial<Parameters<typeof createAgentMcpServer>[0]> = {},
+  ) {
+    const { agentManager, agentStorage } = createTestDeps();
+    const createPaseoWorktree = vi.fn(async (input: CreatePaseoWorktreeInput) => ({
+      worktree: { branchName: "pr-4", worktreePath: "/tmp/worktrees/selected" },
+      intent: { kind: "checkout-branch" as const, branchName: "pr-4" },
+      workspace: createPersistedWorkspaceRecord({
+        workspaceId: "ws-selected",
+        projectId: "project-1",
+        cwd: "/tmp/worktrees/selected",
+        kind: "worktree",
+        displayName: "selected",
+        createdAt: "2026-07-18T00:00:00.000Z",
+        updatedAt: "2026-07-18T00:00:00.000Z",
+      }),
+      repoRoot: input.cwd,
+      created: true,
+    }));
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      createPaseoWorktree,
+      github: createGitHubService({ resolveRepoHost: async () => repoHost }),
+      logger,
+      ...serverOptions,
+    });
+    return { tool: registeredTool(server, "create_workspace"), createPaseoWorktree };
+  }
+
+  it("checks out a pull request from the repository named by the caller", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+
+    await invokeToolWithParsedInput(tool, {
+      isolation: "worktree",
+      path: REPO_CWD,
+      mode: "checkout-pr",
+      prNumber: 4,
+      repository: " WesleyMFrederick/paseo ",
+    });
+
+    expect(createPaseoWorktree).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "checkout",
+        checkoutSource: {
+          kind: "change_request",
+          number: 4,
+          projectPath: "WesleyMFrederick/paseo",
+        },
+      }),
+    );
+  });
+
+  it("rejects a pull request number that GitHub remotes for several repositories make ambiguous", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-fork-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "https://github.com/WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+
+      const invocation = invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: repoDir,
+        mode: "checkout-pr",
+        prNumber: 4,
+      });
+      await expect(invocation).rejects.toBeInstanceOf(AmbiguousPullRequestRepositoryError);
+      await expect(invocation).rejects.toThrow("getpaseo/paseo (origin)");
+      await expect(invocation).rejects.toThrow("WesleyMFrederick/paseo (fork)");
+      await expect(invocation).rejects.toThrow("Pass repository as owner/name.");
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a pull request number when a fork is reachable only through a GitHub SSH alias", async () => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-alias-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "git@github-fork-alias:WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+
+      await expect(
+        invokeToolWithParsedInput(tool, {
+          isolation: "worktree",
+          path: repoDir,
+          mode: "checkout-pr",
+          prNumber: 4,
+        }),
+      ).rejects.toThrow("WesleyMFrederick/paseo (fork)");
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an ambiguous pull request number on GitHub Enterprise and accepts a named repository", async () => {
+    const { tool, createPaseoWorktree } =
+      await createWorkspaceToolWithRecordedWorktrees("ghe.example.com");
+    const repoDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-ghe-remotes-")));
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://ghe.example.com/getpaseo/paseo"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+      execFileSync(
+        "git",
+        ["remote", "add", "fork", "git@ghe.example.com:WesleyMFrederick/paseo.git"],
+        { cwd: repoDir, stdio: "pipe" },
+      );
+      const checkoutPr4 = (repository?: string) =>
+        invokeToolWithParsedInput(tool, {
+          isolation: "worktree",
+          path: repoDir,
+          mode: "checkout-pr",
+          prNumber: 4,
+          ...(repository ? { repository } : {}),
+        });
+
+      await expect(checkoutPr4()).rejects.toBeInstanceOf(AmbiguousPullRequestRepositoryError);
+      expect(createPaseoWorktree).not.toHaveBeenCalled();
+      await checkoutPr4("WesleyMFrederick/paseo");
+      expect(createPaseoWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          checkoutSource: {
+            kind: "change_request",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+        }),
+      );
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reaches the GitLab checkout for a bare number when the forge is omitted and gh is not authenticated", async () => {
+    const authError = () =>
+      new GitHubAuthenticationError({ stderr: "To authenticate, run: gh auth login" });
+    const tempDir = realpathSync.native(await mkdtemp(join(tmpdir(), "paseo-mcp-gitlab-origin-")));
+    const repoDir = join(tempDir, "repo");
+    const workspaceGitService = new WorkspaceGitServiceImpl({
+      logger: createTestLogger(),
+      paseoHome: join(tempDir, ".paseo"),
+      deps: { github: createGitHubServiceStub() },
+    });
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees(null, {
+      github: createGitHubService({
+        runner: async () => {
+          throw authError();
+        },
+        resolveGhPath: async () => "/usr/bin/gh",
+        resolveRepoHost: async () => {
+          throw authError();
+        },
+      }),
+      workspaceGitService,
+    });
+
+    try {
+      execFileSync("git", ["init", "-q", repoDir], { stdio: "pipe" });
+      execFileSync("git", ["remote", "add", "origin", "https://gitlab.com/getpaseo/paseo.git"], {
+        cwd: repoDir,
+        stdio: "pipe",
+      });
+
+      await invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: repoDir,
+        mode: "checkout-pr",
+        prNumber: 4,
+      });
+
+      expect(createPaseoWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: "checkout",
+          checkoutSource: { kind: "change_request", number: 4 },
+        }),
+      );
+    } finally {
+      await workspaceGitService.dispose();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["branch-off", {}, "branch, prNumber, forge, and repository require a checkout mode"],
+    [
+      "checkout-branch",
+      { branch: "existing-work" },
+      "branchName, baseBranch, prNumber, forge, and repository are not valid for checkout-branch mode",
+    ],
+  ] as const)("rejects a repository in %s mode", async (mode, modeInput, message) => {
+    const { tool, createPaseoWorktree } = await createWorkspaceToolWithRecordedWorktrees();
+
+    await expect(
+      invokeToolWithParsedInput(tool, {
+        isolation: "worktree",
+        path: REPO_CWD,
+        mode,
+        ...modeInput,
+        repository: "WesleyMFrederick/paseo",
+      }),
+    ).rejects.toThrow(message);
+    expect(createPaseoWorktree).not.toHaveBeenCalled();
   });
 
   it("archives a worktree-isolated workspace by workspace id", async () => {
@@ -3842,6 +4097,216 @@ describe("create_agent MCP tool", () => {
     },
   );
 
+  it.each([
+    { startup: "starts", startupError: undefined },
+    { startup: "fails to start", startupError: new Error("initial prompt failed to start") },
+  ])(
+    "Given create_agent is cancelled while the agent is being created and its initial prompt $startup, When the create commits, Then the caller is sent a message naming the created agent",
+    async ({ startupError }) => {
+      // Given
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const parentAgent = {
+        id: "parent-agent",
+        config: {},
+        cwd: existingCwd,
+        workspaceId: "wks_parent",
+        provider: "codex",
+        currentModeId: "full-access",
+      } as ManagedAgent;
+      const childAgent = {
+        id: "child-agent",
+        cwd: existingCwd,
+        lifecycle: "idle",
+        currentModeId: null,
+        availableModes: [],
+        config: { title: "Child" },
+      } as ManagedAgent;
+      spies.agentManager.getAgent.mockImplementation((agentId: string) => {
+        if (agentId === "parent-agent") return parentAgent;
+        if (agentId === "child-agent") return childAgent;
+        return null;
+      });
+      const controller = new AbortController();
+      spies.agentManager.createAgent.mockImplementation(async () => {
+        controller.abort(new Error("caller cancelled create_agent"));
+        return childAgent;
+      });
+      if (startupError) spies.agentManager.tryRunOutOfBand.mockRejectedValue(startupError);
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        callerAgentId: "parent-agent",
+        logger,
+      });
+      const enqueue = vi.spyOn(serverDeliveries.get(server)!, "enqueue").mockResolvedValue({
+        status: "queued",
+        messageId: "message-1",
+        activeTurnBehavior: "queue",
+        guidance: "",
+        dispatched: new Promise(() => {}),
+      } as Awaited<ReturnType<AgentMessageDelivery["enqueue"]>>);
+      const tool = registeredTool(server, "create_agent");
+
+      // When
+      const created = tool.handler(
+        {
+          ...subagentCurrentWorkspace(),
+          title: "Child",
+          provider: "codex/gpt-5.4",
+          initialPrompt: "Do work",
+        },
+        { mcpReq: { signal: controller.signal } },
+      );
+
+      // Then
+      if (startupError) {
+        await expect(created).rejects.toBe(startupError);
+      } else {
+        expect((await created).structuredContent.agentId).toBe("child-agent");
+      }
+      expect(enqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recipientId: "parent-agent",
+          source: { kind: "agent-message", agentId: "child-agent", title: "Child" },
+          text: expect.stringContaining("child-agent"),
+        }),
+      );
+    },
+  );
+
+  it.each([
+    { placement: "top-level without a workspaceId", args: {} },
+    { placement: "a legacy directory workspace", args: detachedDirectoryWorkspace(existingCwd) },
+  ])(
+    "Given the provider wait times out, When create_agent places $placement, Then neither a workspace nor an agent is created",
+    async ({ args }) => {
+      // Given
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const providerSnapshot = createOpenCodeManager();
+      const timeout = new ProviderSnapshotTimeoutError({
+        provider: "codex",
+        cwd: existingCwd,
+        timeoutMs: 50,
+      });
+      providerSnapshot.stub.resolveCreateConfig.mockRejectedValue(timeout);
+      const ensureWorkspace = vi.fn(async () => "workspace-created");
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: providerSnapshot.manager,
+        ensureWorkspaceForCreate: ensureWorkspace,
+        logger,
+      });
+
+      // When
+      const created = registeredTool(server, "create_agent").handler({
+        ...args,
+        title: "Timed out",
+        provider: "codex/gpt-5.4",
+        initialPrompt: "Do work",
+      });
+
+      // Then
+      await expect(created).rejects.toBe(timeout);
+      expect(ensureWorkspace).not.toHaveBeenCalled();
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { placement: "top-level without a workspaceId", args: {} },
+    { placement: "a legacy directory workspace", args: detachedDirectoryWorkspace(existingCwd) },
+  ])(
+    "Given an already-aborted signal, When create_agent places $placement, Then neither a workspace nor an agent is created",
+    async ({ args }) => {
+      // Given
+      const { agentManager, agentStorage, spies } = createTestDeps();
+      const ensureWorkspace = vi.fn(async () => "workspace-created");
+      const server = await createAgentMcpServer({
+        agentManager,
+        agentStorage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        ensureWorkspaceForCreate: ensureWorkspace,
+        logger,
+      });
+      const controller = new AbortController();
+      const reason = new Error("caller cancelled create_agent");
+      controller.abort(reason);
+
+      // When
+      const created = registeredTool(server, "create_agent").handler(
+        { ...args, title: "Cancelled", provider: "codex/gpt-5.4", initialPrompt: "Do work" },
+        { mcpReq: { signal: controller.signal } },
+      );
+
+      // Then
+      await expect(created).rejects.toBe(reason);
+      expect(ensureWorkspace).not.toHaveBeenCalled();
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("Given the caller cancels while the new workspace's checkout lookup is in flight, When the lookup returns, Then neither a workspace nor an agent is saved", async () => {
+    // Given
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-create-cancel-workspace-"));
+    const workspaceRegistry = new FileBackedWorkspaceRegistry(
+      join(workdir, "workspaces.json"),
+      logger,
+    );
+    const projectRegistry = new FileBackedProjectRegistry(join(workdir, "projects.json"), logger);
+    await workspaceRegistry.initialize();
+    await projectRegistry.initialize();
+    const git = createNoopWorkspaceGitService();
+    const lookupStarted = Promise.withResolvers<void>();
+    const lookupGate = Promise.withResolvers<void>();
+    const provisioning = createWorkspaceProvisioningService({
+      unarchiveWorkspaceAgents: async () => {},
+      workspaceRegistry,
+      projectRegistry,
+      workspaceGitService: {
+        ...git,
+        getCheckout: async (cwd) => {
+          lookupStarted.resolve();
+          await lookupGate.promise;
+          return git.getCheckout(cwd);
+        },
+      },
+      isDirectory: async () => true,
+      logger,
+    });
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      ensureWorkspaceForCreate: async (cwd, _firstAgentContext, context) =>
+        (await provisioning.createWorkspaceForDirectory(cwd, null, undefined, context)).workspaceId,
+      logger,
+    });
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled create_agent");
+
+    try {
+      // When
+      const created = registeredTool(server, "create_agent").handler(
+        { title: "Cancelled", provider: "codex/gpt-5.4", initialPrompt: "Do work" },
+        { mcpReq: { signal: controller.signal } },
+      );
+      await lookupStarted.promise;
+      controller.abort(reason);
+      lookupGate.resolve();
+
+      // Then
+      await expect(created).rejects.toBe(reason);
+      expect(await workspaceRegistry.listAll()).toEqual([]);
+      expect(await projectRegistry.list()).toEqual([]);
+      expect(spies.agentManager.createAgent).not.toHaveBeenCalled();
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
   it("notifies the caller when a created child finishes its initial turn before the turn start returns", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-create-fast-child-"));
     const storage = new AgentStorage(join(workdir, "agents"), logger);
@@ -4067,6 +4532,57 @@ describe("create_agent MCP tool", () => {
     });
     expect(spies.agentManager.createAgent).toHaveBeenLastCalledWith(
       expect.not.objectContaining({ providerOptions: expect.anything() }),
+      undefined,
+      expect.any(Object),
+    );
+  });
+
+  it("passes settings.agent through provider options without dropping inherited options", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const parentAgent = {
+      id: "parent-agent",
+      cwd: existingCwd,
+      workspaceId: "wks_parent",
+      provider: "omp",
+      currentModeId: null,
+      config: {
+        providerOptions: { sandbox_mode: "workspace-write" },
+      },
+    } as ManagedAgent;
+    spies.agentManager.getAgent.mockReturnValue(parentAgent);
+    spies.agentManager.createAgent.mockResolvedValue({
+      id: "child-agent",
+      cwd: existingCwd,
+      lifecycle: "idle",
+      currentModeId: null,
+      availableModes: [],
+      config: { title: "Child" },
+    } as ManagedAgent);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      callerAgentId: "parent-agent",
+      logger,
+    });
+
+    await registeredTool(server, "create_agent").handler({
+      ...subagentCurrentWorkspace(),
+      title: "Scout child",
+      provider: "omp/gpt-5.4",
+      initialPrompt: "Do work",
+      settings: { agent: "scout" },
+    });
+
+    // The agent definition name is provider-native state (it belongs to the
+    // provider contract), and must not displace the model choice or the
+    // caller's other provider options.
+    expect(spies.agentManager.createAgent).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        provider: "omp",
+        model: "gpt-5.4",
+        providerOptions: { sandbox_mode: "workspace-write", agent: "scout" },
+      }),
       undefined,
       expect.any(Object),
     );

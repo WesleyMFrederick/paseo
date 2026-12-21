@@ -15,6 +15,7 @@ export {
   RECIPIENT_CLOSURE_REASONS,
   type AgentMessageDelivery,
   type AgentMessageRemovalReason,
+  type Dispatched,
   type RecipientClosureReason,
   type RecipientStartupStatus,
 } from "./delivery.js";

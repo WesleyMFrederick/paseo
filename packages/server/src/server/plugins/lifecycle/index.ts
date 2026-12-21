@@ -81,6 +81,7 @@ const worktreeCheckoutChangeRequestSchema = z
     forge: z.string(),
     changeRequestNumber: z.number().int().positive(),
     headRepository: z.string().optional(),
+    namedRepository: z.string().optional(),
   })
   .strip();
 const worktreeCheckoutGithubPrSchema = z

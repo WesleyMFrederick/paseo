@@ -447,6 +447,8 @@ export const ru: TranslationResources = {
       fullscreen: "Полноэкранный режим",
       viewSource: "Показать исходный код",
       viewDiagram: "Показать диаграмму",
+      renderFailed: "Невозможно построить диаграмму",
+      renderFailedAtLine: "Невозможно построить диаграмму (строка {{line}})",
     },
     actions: {
       copyQuote: "Копировать цитату",

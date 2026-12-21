@@ -476,6 +476,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     close: () => inner.close(),
     canStopRuntime: inner.canStopRuntime?.bind(inner),
     hasPendingWakeup: inner.hasPendingWakeup?.bind(inner),
+    isAwaitingBackgroundWork: inner.isAwaitingBackgroundWork?.bind(inner),
     listCommands: inner.listCommands?.bind(inner),
     setModel: inner.setModel?.bind(inner),
     setThinkingOption: inner.setThinkingOption?.bind(inner),
@@ -565,7 +566,11 @@ function wrapClientProvider(
             providerOptions: withDefaults(overrides?.providerOptions),
           },
           launchContext,
-          { ...options, configuredModelIds },
+          {
+            ...options,
+            configuredModelIds,
+            callerProviderOptions: overrides?.providerOptions ?? {},
+          },
         ),
       ),
     fetchCatalog: async (options, context) => {

@@ -1,7 +1,7 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { setImmediate as waitForImmediate, setTimeout as delay } from "node:timers/promises";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
@@ -10,13 +10,15 @@ import type { PaseoToolCatalog } from "../../tools/types.js";
 import type { OmpAgentMessage } from "./rpc-types.js";
 import type { OmpNoTurnScheduler, OmpProviderIdleScheduler } from "./agent.js";
 import type { OmpUsagePollScheduler } from "./usage-poller.js";
-import { resolveOmpProviderOptions } from "./provider-config.js";
+import { validateProviderOptions } from "../../provider-options.js";
+import { OmpProviderOptionsSchema, resolveOmpProviderOptions } from "./provider-config.js";
 import { OmpRuntimeEventSchema, OmpSessionStateSchema } from "./rpc-types.js";
 import { OmpHarness } from "./test-utils/omp-harness.js";
 import { AgentManager } from "../../agent-manager.js";
 import { AgentStorage } from "../../agent-storage.js";
 import { OmpAgentClient } from "./agent.js";
 import { FakeOmp } from "./test-utils/fake-omp.js";
+import { prepareAgentMessage } from "../../agent-messages/index.js";
 import { createTestLogger } from "../../../../test-utils/test-logger.js";
 import { isolatePaseoHome } from "../../../../test-utils/isolated-paseo-home.js";
 
@@ -692,6 +694,28 @@ describe("OMP agent client and session", () => {
     await omp.requireStartTurn("follow up");
   });
 
+  test("Given an agent_end that is non-terminal and awaits async work, Then the session awaits background work until the next turn_start", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask" }, createToolCatalog());
+    await omp.requireStartTurn("run it in the background");
+    expect(omp.isAwaitingBackgroundWork()).toBe(false);
+
+    // When
+    const runtime = omp.runtime();
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([SLEEP_JOB]);
+    await waitForImmediate();
+
+    // Then
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+    runtime.beginTurn();
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(false);
+  });
+
   test("keeps the turn waiting until Stop reaches the last of two background jobs", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());
@@ -803,6 +827,181 @@ describe("OMP agent client and session", () => {
       "--thinking",
       "xhigh",
     ]);
+  });
+
+  test("launches with --agent when provider options select an agent", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask", providerOptions: { agent: "implementer" } });
+
+    expect(omp.launchConfiguration().argv).toEqual([
+      "omp",
+      "--mode",
+      "rpc-ui",
+      "--approval-mode",
+      "always-ask",
+      "--agent",
+      "implementer",
+    ]);
+  });
+
+  test("keeps the agent selection separate from the model selection", async () => {
+    const omp = new OmpHarness();
+    await omp.start({
+      modeId: "ask",
+      model: "anthropic/claude-opus-5",
+      providerOptions: { agent: "implementer" },
+    });
+
+    expect(omp.launchConfiguration().argv).toEqual([
+      "omp",
+      "--mode",
+      "rpc-ui",
+      "--approval-mode",
+      "always-ask",
+      "--model",
+      "anthropic/claude-opus-5",
+      "--agent",
+      "implementer",
+    ]);
+  });
+
+  test("omits --agent when provider options select no agent", async () => {
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask", model: "anthropic/claude-opus-5" });
+
+    expect(omp.launchConfiguration().argv).not.toContain("--agent");
+  });
+
+  test("resumes with the stored agent selection", async () => {
+    const omp = new OmpHarness();
+    await omp.resume(
+      {
+        user: { id: "user-history", text: "continue the audit" },
+        assistant: { id: "assistant-history", text: "audit context restored" },
+      },
+      { modeId: "ask", providerOptions: { agent: "implementer" } },
+    );
+
+    expect(omp.launchConfiguration().argv).toEqual(
+      expect.arrayContaining(["--agent", "implementer"]),
+    );
+  });
+
+  test("Given a handle whose metadata names agent scout, When resumed with no overrides, Then OMP launches with --agent scout and persistence keeps the agent", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession({
+      provider: "omp",
+      sessionId: "omp-session-1",
+      nativeHandle: "/tmp/omp-session.jsonl",
+      metadata: { cwd: "/workspace/project", agent: "scout" },
+    });
+    onTestFinished(() => session.close());
+
+    // Then
+    expect(runtime.recordedLaunches[0]?.argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+    expect(session.describePersistence()?.metadata?.agent).toBe("scout");
+  });
+
+  test("Given a started session with agent implementer, When describing persistence, Then metadata.agent is implementer", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start({ modeId: "ask", providerOptions: { agent: "implementer" } });
+
+    // When
+    const persistence = omp.persistence();
+
+    // Then
+    expect(persistence?.metadata?.agent).toBe("implementer");
+  });
+
+  test("Given stored agent scout and override agent implementer, When resumed, Then --agent implementer", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "implementer"]));
+    expect(argv).not.toContain("scout");
+  });
+
+  test("Given a handle saved with agent scout and a configured default agent implementer, When resumed through the registry wrapper with no caller agent, Then OMP launches with --agent scout", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: {} },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "scout"]));
+    expect(argv).not.toContain("implementer");
+    expect(session.describePersistence()?.metadata?.agent).toBe("scout");
+  });
+
+  test("Given a handle saved with agent scout and a caller option agent implementer, When resumed through the registry wrapper, Then OMP launches with --agent implementer", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+    // When
+    const session = await client.resumeSession(
+      {
+        provider: "omp",
+        sessionId: "omp-session-1",
+        nativeHandle: "/tmp/omp-session.jsonl",
+        metadata: { cwd: "/workspace/project", agent: "scout" },
+      },
+      { providerOptions: { agent: "implementer" } },
+      undefined,
+      { callerProviderOptions: { agent: "implementer" } },
+    );
+    onTestFinished(() => session.close());
+
+    // Then
+    const argv = runtime.recordedLaunches[0]?.argv ?? [];
+    expect(argv).toEqual(expect.arrayContaining(["--agent", "implementer"]));
+    expect(argv).not.toContain("scout");
+  });
+
+  test("accepts an agent name and rejects other provider option shapes", () => {
+    expect(
+      validateProviderOptions("omp", OmpProviderOptionsSchema, { agent: "implementer" }),
+    ).toEqual({ agent: "implementer" });
+    expect(() => validateProviderOptions("omp", OmpProviderOptionsSchema, { agent: "  " })).toThrow(
+      "providerOptions.agent",
+    );
+    expect(() =>
+      validateProviderOptions("omp", OmpProviderOptionsSchema, { model: "anthropic/opus" }),
+    ).toThrow("Invalid providerOptions for 'omp'");
   });
 
   test("streams a prompt through completion", async () => {
@@ -1215,6 +1414,162 @@ describe("OMP agent client and session", () => {
     await expect(session.steerActiveTurn?.("second", { expectedTurnId: turnId })).rejects.toBe(
       timeout,
     );
+  });
+
+  test("Given a steer that requires background work, When background work ended while the prompt was converting, Then the steer is unavailable and nothing is sent", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const promptStarted = runtime.nextPrompt();
+    const { turnId } = await session.startTurn("run it in the background");
+    await promptStarted;
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([
+      { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" },
+    ]);
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+    runtime.beginTurn();
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([]);
+  });
+
+  async function startTurnAwaitingBackgroundJobs() {
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const promptStarted = runtime.nextPrompt();
+    const { turnId } = await session.startTurn("run it in the background");
+    await promptStarted;
+    runtime.beginTurn();
+    runtime.acceptPrompt("run it in the background", "user-1");
+    runtime.streamAssistantText("Started the background job.");
+    runtime.pauseForBackgroundJobs([
+      { id: "bg_1", type: "bash", label: "sleep 45", command: "sleep 45" },
+    ]);
+    await waitForImmediate();
+    expect(omp.isAwaitingBackgroundWork()).toBe(true);
+    return { session, runtime, turnId };
+  }
+
+  test("Given a turn awaiting background jobs, When OMP refuses the conditional steer, Then the steer is unavailable", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "not_queued";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      clientMessageId: "client-report",
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([
+      { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given an OMP without conditional steer, When a steer requires background work, Then it is unavailable and nothing is sent", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.supportsConditionalSteer = false;
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "unavailable" });
+    expect(runtime.steerRequests).toEqual([]);
+  });
+
+  test("Given a turn awaiting background jobs, When an OMP extension handles the conditional steer locally, Then the steer is accepted", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "handled_locally";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+  });
+
+  test("Given a turn awaiting background jobs, When OMP queues the conditional steer, Then the steer is accepted and sent conditionally", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "queued";
+
+    // When
+    const steer = session.steerActiveTurn?.("report", {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([
+      { message: "report", imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given a turn awaiting background jobs, When a person's command-text attachment is steered conditionally, Then it is accepted and the steer text does not start with a command", async () => {
+    // Given
+    const { session, runtime, turnId } = await startTurnAwaitingBackgroundJobs();
+    runtime.conditionalSteerOutcome = "queued";
+    const { prompt } = prepareAgentMessage(
+      [{ type: "text", mimeType: "text/plain", text: "/status" }],
+      undefined,
+      "human",
+    );
+
+    // When
+    const steer = session.steerActiveTurn?.(prompt, {
+      expectedTurnId: turnId,
+      onlyWhileAwaitingBackgroundWork: true,
+    });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([
+      { message: expect.not.stringMatching(/^\//), imageCount: 0, conditional: true },
+    ]);
+  });
+
+  test("Given an OMP with conditional steer, When a normal steer arrives during a live run, Then it is sent as a plain steer", async () => {
+    // Given
+    const omp = new OmpHarness();
+    await omp.start();
+    const session = omp.requireSession();
+    const runtime = omp.runtime();
+    const { turnId } = await session.startTurn("first");
+
+    // When
+    const steer = session.steerActiveTurn?.("second", { expectedTurnId: turnId });
+
+    // Then
+    await expect(steer).resolves.toEqual({ status: "accepted" });
+    expect(runtime.steerRequests).toEqual([{ message: "second", imageCount: 0 }]);
   });
 
   test("follows the thinking level OMP switches to on its own", async () => {
@@ -3101,6 +3456,163 @@ test("OMP catalog sessions skip startup work that agent sessions keep", async ()
   for (const flag of catalogOnlyFlags) {
     expect(agentLaunch?.argv).not.toContain(flag);
   }
+});
+
+describe("OMP catalogue cache key", () => {
+  async function createRepositoryWithWorktree(): Promise<string> {
+    const root = await mkdtemp(path.join(tmpdir(), "omp-catalog-key-"));
+    const adminDir = path.join(root, "main", ".git", "worktrees", "worktree");
+    await mkdir(adminDir, { recursive: true });
+    await writeFile(path.join(adminDir, "commondir"), "../..\n");
+    await mkdir(path.join(root, "worktree"), { recursive: true });
+    await writeFile(path.join(root, "worktree", ".git"), `gitdir: ${adminDir}\n`);
+    await mkdir(path.join(root, "main", "packages", "app"), { recursive: true });
+    return root;
+  }
+
+  function createClient(env?: Record<string, string>): OmpAgentClient {
+    return new OmpAgentClient({
+      logger: createTestLogger(),
+      runtime: new FakeOmp(),
+      ...(env ? { runtimeSettings: { env } } : {}),
+    });
+  }
+
+  test("shares one catalogue across the worktrees and subfolders of one repository", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const otherRoot = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, worktreeKey, subfolderKey, otherRepositoryKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "worktree")),
+      keyFor(path.join(root, "main", "packages", "app")),
+      keyFor(path.join(otherRoot, "main")),
+    ]);
+
+    // Then
+    expect(worktreeKey).toBe(mainKey);
+    expect(subfolderKey).toBe(mainKey);
+    expect(otherRepositoryKey).not.toBe(mainKey);
+  });
+
+  test("keeps folders outside any repository and different launch settings apart", async () => {
+    // Given
+    const client = createClient();
+    const profileClient = createClient({ PI_PROFILE: "cos" });
+    const firstFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-folder-"));
+    const secondFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-folder-"));
+    const repositoryMain = path.join(await createRepositoryWithWorktree(), "main");
+
+    // When
+    const keys = await Promise.all([
+      client.getCatalogCacheKey({ scope: "workspace", cwd: firstFolder, force: false }),
+      client.getCatalogCacheKey({ scope: "workspace", cwd: secondFolder, force: false }),
+      client.getCatalogCacheKey({ scope: "global", force: false }),
+      client.getCatalogCacheKey({ scope: "workspace", cwd: repositoryMain, force: false }),
+      profileClient.getCatalogCacheKey({ scope: "workspace", cwd: repositoryMain, force: false }),
+    ]);
+
+    // Then
+    expect(new Set(keys).size).toBe(5);
+  });
+
+  test("shares one catalogue when the repository is reached through a symlink", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const linkFolder = await mkdtemp(path.join(tmpdir(), "omp-catalog-link-"));
+    const symlinkToMain = path.join(linkFolder, "main-link");
+    const symlinkToRoot = path.join(linkFolder, "root-link");
+    await symlink(path.join(root, "main"), symlinkToMain, "dir");
+    await symlink(root, symlinkToRoot, "dir");
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, mainLinkKey, worktreeLinkKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(symlinkToMain),
+      keyFor(path.join(symlinkToRoot, "worktree")),
+    ]);
+
+    // Then
+    expect(mainLinkKey).toBe(mainKey);
+    expect(worktreeLinkKey).toBe(mainKey);
+  });
+
+  test("shares one catalogue across worktrees only while their project settings match", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const writeProjectConfig = async (worktree: string, contents: string) => {
+      await mkdir(path.join(root, worktree, ".omp"), { recursive: true });
+      await writeFile(path.join(root, worktree, ".omp", "config.yml"), contents);
+    };
+    const keysForWorktrees = () =>
+      Promise.all(
+        ["main", "worktree"].map((worktree) =>
+          client.getCatalogCacheKey({
+            scope: "workspace",
+            cwd: path.join(root, worktree),
+            force: false,
+          }),
+        ),
+      );
+
+    // When
+    await writeProjectConfig("main", "enabledModels: [a]\n");
+    await writeProjectConfig("worktree", "enabledModels: [b]\n");
+    const [mainKeyDiffering, worktreeKeyDiffering] = await keysForWorktrees();
+    await writeProjectConfig("worktree", "enabledModels: [a]\n");
+    const [mainKeyMatching, worktreeKeyMatching] = await keysForWorktrees();
+
+    // Then
+    expect(worktreeKeyDiffering).not.toBe(mainKeyDiffering);
+    expect(worktreeKeyMatching).toBe(mainKeyMatching);
+  });
+
+  test("keeps a missing folder inside a repository apart from its worktrees", async () => {
+    // Given
+    const client = createClient();
+    const root = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, missingFolderKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "main", "deleted-worktree")),
+    ]);
+
+    // Then
+    expect(missingFolderKey).not.toBe(mainKey);
+  });
+
+  test("keeps worktrees apart when the omp command is a relative path", async () => {
+    // Given
+    const client = new OmpAgentClient({
+      logger: createTestLogger(),
+      runtime: new FakeOmp(),
+      runtimeSettings: { command: { mode: "replace", argv: ["./tools/omp"] } },
+    });
+    const root = await createRepositoryWithWorktree();
+    const keyFor = (cwd: string) =>
+      client.getCatalogCacheKey({ scope: "workspace", cwd, force: false });
+
+    // When
+    const [mainKey, worktreeKey] = await Promise.all([
+      keyFor(path.join(root, "main")),
+      keyFor(path.join(root, "worktree")),
+    ]);
+
+    // Then
+    expect(worktreeKey).not.toBe(mainKey);
+  });
 });
 
 test("OMP resolves configured command and env for usage discovery and sessions", async () => {

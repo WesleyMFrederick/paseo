@@ -13,8 +13,9 @@ export interface MermaidRenderedMessage {
 
 interface MermaidIframeRuntimeProps {
   request: MermaidRenderRequest | null;
+  availableWidth?: number;
   onRendered: (message: MermaidRenderedMessage) => void;
-  onRenderFailed: (revision: number) => void;
+  onRenderFailed: (failure: { revision: number; line: number | null }) => void;
 }
 
 // The embedded runtime is ~3.4 MiB. Loading it through `import()` keeps it out of the web entry
@@ -39,6 +40,7 @@ function loadMermaidRuntimeHtml(): Promise<string> {
 /** Sandboxed Mermaid renderer. Sizing and gestures belong to the surrounding viewport. */
 export function MermaidIframeRuntime({
   request,
+  availableWidth,
   onRendered,
   onRenderFailed,
 }: MermaidIframeRuntimeProps) {
@@ -68,22 +70,26 @@ export function MermaidIframeRuntime({
   // Without the runtime nothing can render, so each revision fails and the host shows the source.
   const revision = request?.revision;
   useEffect(() => {
-    if (runtimeLoadFailed && revision !== undefined) onRenderFailed(revision);
+    if (runtimeLoadFailed && revision !== undefined) onRenderFailed({ revision, line: null });
   }, [onRenderFailed, revision, runtimeLoadFailed]);
 
-  const sendRequest = useCallback((current: MermaidRenderRequest | null) => {
-    const target = iframeRef.current?.contentWindow;
-    if (!current || !target) return;
-    const message: MermaidRuntimeRenderMessage = {
-      type: "render",
-      revision: current.revision,
-      source: current.source,
-      colorScheme: current.colorScheme,
-      interactive: false,
-      thinGanttLabels: true,
-    };
-    target.postMessage(message, "*");
-  }, []);
+  const sendRequest = useCallback(
+    (current: MermaidRenderRequest | null) => {
+      const target = iframeRef.current?.contentWindow;
+      if (!current || !target) return;
+      const message: MermaidRuntimeRenderMessage = {
+        type: "render",
+        revision: current.revision,
+        source: current.source,
+        colorScheme: current.colorScheme,
+        interactive: false,
+        thinGanttLabels: true,
+        availableWidth,
+      };
+      target.postMessage(message, "*");
+    },
+    [availableWidth],
+  );
 
   useEffect(() => {
     sendRequest(driverRef.current?.update(request) ?? null);
@@ -99,7 +105,7 @@ export function MermaidIframeRuntime({
         return;
       }
       if (message.type === "renderError") {
-        onRenderFailed(message.revision);
+        onRenderFailed(message);
         sendRequest(driverRef.current?.settled(message.revision, false) ?? null);
         return;
       }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Fixed two agents that each asked the other to report on finish trading "finished, still has queued messages" notices every few seconds; a turn that only finish notices started now ends without one, while final, error and permission notices still arrive
+
 ## 0.22.2 - 2026-12-21
 
 ### Added

@@ -8,6 +8,7 @@ import {
   resolveWorktreeCreationIntent,
   type ResolveWorktreeCreationIntentDeps,
   UnsupportedForgeCheckoutTargetError,
+  UnsupportedNamedChangeRequestCheckoutError,
   worktreeUntrustedSource,
 } from "./resolve-worktree-creation-intent.js";
 
@@ -41,6 +42,7 @@ function createResolverHarness(overrides?: {
           buildPrLocalBranchName: ({ headRef, checkoutTarget }) =>
             buildForkLocalBranchName({ headRef, ...checkoutTarget }),
           supportsCrossRepoCheckoutWithoutRefs: true,
+          supportsNamedChangeRequestCheckout: true,
         }
       : {};
   const forgeService: ForgeService = {
@@ -236,6 +238,171 @@ describe("resolveWorktreeCreationIntent", () => {
     });
     expect(deps.headRefLookups).toEqual([]);
   });
+
+  test("looks a change request up in the repository named by the checkout source", async () => {
+    const deps = createResolverHarness();
+    const lookups: Array<{ method: string; number: number; projectPath?: string }> = [];
+    deps.forgeService.getPullRequestCheckoutTarget = async ({ number, projectPath }) => {
+      lookups.push({ method: "checkoutTarget", number, projectPath });
+      return {
+        number,
+        baseRefName: "main",
+        headRefName: "",
+        checkoutRefs: [{ remoteName: "fork", remoteRef: `refs/pull/${number}/head` }],
+        headOwnerLogin: "WesleyMFrederick",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: false,
+      };
+    };
+    deps.forgeService.getPullRequestHeadRef = async ({ number, projectPath }) => {
+      lookups.push({ method: "headRef", number, projectPath });
+      return "feat/fork-pr";
+    };
+
+    await expect(
+      resolveWorktreeCreationIntent(
+        {
+          action: "checkout",
+          checkoutSource: {
+            kind: "change_request",
+            number: 4,
+            projectPath: "WesleyMFrederick/paseo",
+          },
+        },
+        repoRoot,
+        deps,
+      ),
+    ).resolves.toEqual({
+      kind: "checkout-change-request",
+      forge: "github",
+      changeRequestNumber: 4,
+      headRef: "feat/fork-pr",
+      baseRefName: "main",
+      checkoutRefs: [{ remoteName: "fork", remoteRef: "refs/pull/4/head" }],
+      trackOriginHead: true,
+      namedRepository: "WesleyMFrederick/paseo",
+    });
+    expect(lookups).toEqual([
+      { method: "checkoutTarget", number: 4, projectPath: "WesleyMFrederick/paseo" },
+      { method: "headRef", number: 4, projectPath: "WesleyMFrederick/paseo" },
+    ]);
+  });
+
+  test("branches off a change request looked up in the repository named by the checkout source", async () => {
+    const deps = createResolverHarness();
+    const projectPaths: Array<string | undefined> = [];
+    deps.forgeService.getPullRequestCheckoutTarget = async ({ number, projectPath }) => {
+      projectPaths.push(projectPath);
+      return {
+        number,
+        baseRefName: "main",
+        headRefName: "feat/fork-pr",
+        checkoutRefs: [{ remoteName: "fork", remoteRef: `refs/pull/${number}/head` }],
+        headOwnerLogin: "WesleyMFrederick",
+        headRepositorySshUrl: null,
+        headRepositoryUrl: null,
+        isCrossRepository: false,
+      };
+    };
+
+    await resolveWorktreeCreationIntent(
+      {
+        action: "branch-off",
+        branchName: "stacked",
+        checkoutSource: {
+          kind: "change_request",
+          number: 4,
+          projectPath: "WesleyMFrederick/paseo",
+        },
+      },
+      repoRoot,
+      deps,
+    );
+
+    expect(projectPaths).toEqual(["WesleyMFrederick/paseo"]);
+  });
+
+  const forgesIgnoringNamedRepository = ["gitlab", "gitea"] as const;
+  const changeRequestActions = ["checkout", "branch-off"] as const;
+
+  test.each(
+    forgesIgnoringNamedRepository.flatMap((forge) =>
+      changeRequestActions.map((action) => ({ forge, action })),
+    ),
+  )(
+    "accepts a $forge $action of a change request in the repository the forge resolves numbers in",
+    async ({ forge, action }) => {
+      const deps = createResolverHarness({
+        forge,
+        forgeService: { getChangeRequestRepository: async () => "Team/Sub/Repo" },
+      });
+      const lookups: number[] = [];
+      deps.forgeService.getPullRequestCheckoutTarget = async ({ number }) => {
+        lookups.push(number);
+        return {
+          number,
+          baseRefName: "main",
+          headRefName: "feature",
+          headOwnerLogin: null,
+          headRepositorySshUrl: null,
+          headRepositoryUrl: null,
+          isCrossRepository: false,
+        };
+      };
+
+      await expect(
+        resolveWorktreeCreationIntent(
+          {
+            action,
+            checkoutSource: { kind: "change_request", number: 4, projectPath: "team/sub/repo" },
+          },
+          repoRoot,
+          deps,
+        ),
+      ).resolves.toMatchObject(
+        action === "checkout"
+          ? { kind: "checkout-change-request", forge, changeRequestNumber: 4, headRef: "feature" }
+          : { kind: "branch-off", startPoint: "refs/paseo/change-requests/4" },
+      );
+      expect(lookups).toEqual([4]);
+    },
+  );
+
+  test.each(
+    forgesIgnoringNamedRepository.flatMap((forge) =>
+      changeRequestActions.map((action) => ({ forge, action })),
+    ),
+  )(
+    "rejects a $forge $action of a change request in another repository than the forge resolves numbers in",
+    async ({ forge, action }) => {
+      const deps = createResolverHarness({
+        forge,
+        forgeService: { getChangeRequestRepository: async () => "team/repo" },
+      });
+      const calls: string[] = [];
+      deps.forgeService.getPullRequestCheckoutTarget = async () => {
+        calls.push("checkoutTarget");
+        throw new Error("looked up the default project's merge request");
+      };
+      deps.fetchRef = async () => {
+        calls.push("fetchRef");
+        return "origin";
+      };
+
+      await expect(
+        resolveWorktreeCreationIntent(
+          {
+            action,
+            checkoutSource: { kind: "change_request", number: 4, projectPath: "developer/repo" },
+          },
+          repoRoot,
+          deps,
+        ),
+      ).rejects.toThrow(UnsupportedNamedChangeRequestCheckoutError);
+      expect(calls).toEqual([]);
+    },
+  );
 
   test("prefixes the pr number when the fork was deleted", async () => {
     const deps = createResolverHarness();

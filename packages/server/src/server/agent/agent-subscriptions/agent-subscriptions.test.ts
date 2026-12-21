@@ -114,6 +114,7 @@ function createHarness(options?: {
   retryDelayMs?: number;
   openHook?: (record: AgentSubscription, attempt: number) => FakeObservationStream | Error;
   beforeEnqueue?: () => void;
+  threadQueue?: { noteClosedNotice(agentId: string): void };
 }) {
   const store = createMemoryAgentSubscriptionStore();
   const logger = createTestLogger();
@@ -169,6 +170,7 @@ function createHarness(options?: {
 
   function makeSubscriptions(existingStore = store): AgentSubscriptions {
     return createAgentSubscriptions({
+      threadQueue: options?.threadQueue,
       store: existingStore,
       serverId,
       logger,
@@ -1102,5 +1104,81 @@ describe("AgentSubscriptions durable lifecycle", () => {
     await vi.waitFor(() => expect(h1.delivered).toHaveLength(1));
     expect(h1.delivered[0]?.text).toContain("B finished local C");
     await vi.waitFor(() => expect(subs1.awaitedCount("a")).toBe(0));
+  });
+
+  test("hasPendingForTarget protects active local targets and clears once settled or unsubscribed", async () => {
+    const h = createHarness();
+    const subs = h.makeSubscriptions();
+    activeInstances.push(subs);
+    // During initial recovery, all targets are conservatively protected.
+    expect(subs.hasPendingForTarget("child")).toBe(true);
+    await subs.start();
+    expect(subs.hasPendingForTarget("child")).toBe(false);
+
+    await subs.subscribe({
+      subscriberAgentId: "parent",
+      targetAgentId: "child",
+      boundToParent: true,
+      initiallyActive: true,
+      awaitingInitialRun: true,
+    });
+    expect(subs.hasPendingForTarget("child")).toBe(true);
+
+    // Remote target watches do not protect a local agent id.
+    await subs.subscribe({
+      subscriberAgentId: "parent",
+      targetAgentId: "remote-only",
+      targetServerId: "srv_remote",
+      initiallyActive: true,
+    });
+    expect(subs.hasPendingForTarget("remote-only")).toBe(false);
+
+    // Settling the local child clears pending target protection.
+    const stream = h.streams.get("parent->child@")!;
+    stream.push({
+      kind: "snapshot",
+      snapshot: makeChildSnapshot("child", "parent", { status: "running" }),
+    });
+    stream.push({
+      kind: "turn_completed",
+      snapshot: makeChildSnapshot("child", "parent", { status: "idle" }),
+      lastAssistantMessage: "Done",
+      turnId: "turn-1",
+    });
+    await vi.waitFor(() =>
+      expect(h.delivered).toContainEqual(
+        expect.objectContaining({
+          source: expect.objectContaining({ agentId: "child" }),
+        }),
+      ),
+    );
+    await vi.waitFor(() => expect(subs.hasPendingForTarget("child")).toBe(false));
+  });
+
+  test("invokes threadQueue.noteClosedNotice when closure notices are sent", async () => {
+    const noteClosedNotice = vi.fn();
+    const h = createHarness({ threadQueue: { noteClosedNotice } });
+    const subs = h.makeSubscriptions();
+    activeInstances.push(subs);
+    await subs.start();
+
+    await subs.subscribe({
+      subscriberAgentId: "parent",
+      targetAgentId: "child",
+      boundToParent: true,
+      initiallyActive: true,
+    });
+
+    await subs.onAgentClosed({
+      agentId: "child",
+      reason: "archived",
+      title: "Child",
+      wasActive: true,
+    });
+
+    expect(h.delivered).toHaveLength(1);
+    expect(h.delivered[0]?.source).toMatchObject({ event: "closed", agentId: "child" });
+    expect(noteClosedNotice).toHaveBeenCalledTimes(1);
+    expect(noteClosedNotice).toHaveBeenCalledWith("child");
   });
 });

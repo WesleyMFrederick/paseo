@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ChangeRequestRepositoryRemoteMissingError,
   GitHubAuthenticationError,
   GitHubCliMissingError,
   GitHubCommandError,
@@ -938,6 +939,195 @@ describe("ForgeService", () => {
     expect(runner.calls[1]?.args).toContain("owner=getpaseo");
     expect(runner.calls[1]?.args).toContain("name=paseo");
     expect(runner.calls[1]?.args).toContain("number=526");
+  });
+
+  describe("pull request lookup in a named repository", () => {
+    let repoDir: string;
+
+    beforeEach(() => {
+      repoDir = mkdtempSync(join(tmpdir(), "github-service-fork-remotes-"));
+      execFileSync("git", ["init", "-q"], { cwd: repoDir });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/getpaseo/paseo"], {
+        cwd: repoDir,
+      });
+      execFileSync("git", ["remote", "add", "fork", "git@github.com:WesleyMFrederick/paseo.git"], {
+        cwd: repoDir,
+      });
+    });
+
+    afterEach(() => {
+      rmSync(repoDir, { recursive: true, force: true });
+    });
+
+    function createService(runner: TestRunner) {
+      return createGitHubService({
+        runner: runner.runner,
+        resolveGhPath: async () => "/usr/bin/gh",
+        now: () => 100,
+      });
+    }
+
+    it("queries the named repository and fetches only through the remote that points at it", async () => {
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+
+      const target = await createService(runner).getPullRequestCheckoutTarget({
+        cwd: repoDir,
+        number: 526,
+        projectPath: "wesleymfrederick/paseo",
+      });
+
+      expect(target.checkoutRefs).toEqual([
+        { remoteName: "fork", remoteRef: "refs/pull/526/head" },
+      ]);
+      expect(runner.calls).toHaveLength(1);
+      expect(runner.calls[0]?.args.slice(0, 3)).toEqual(["api", "graphql", "-f"]);
+      expect(runner.calls[0]?.args).toContain("owner=wesleymfrederick");
+      expect(runner.calls[0]?.args).toContain("name=paseo");
+      expect(runner.calls[0]?.args).toContain("number=526");
+    });
+
+    it("rejects a repository that no local remote points at before calling gh", async () => {
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+
+      await expect(
+        createService(runner).getPullRequestCheckoutTarget({
+          cwd: repoDir,
+          number: 526,
+          projectPath: "someone-else/paseo",
+        }),
+      ).rejects.toBeInstanceOf(ChangeRequestRepositoryRemoteMissingError);
+      expect(runner.calls).toHaveLength(0);
+    });
+
+    it("rejects a repository whose only matching remote is on another host before calling gh", async () => {
+      execFileSync(
+        "git",
+        ["remote", "add", "mirror", "https://gitlab.com/someone-else/paseo.git"],
+        { cwd: repoDir },
+      );
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+
+      await expect(
+        createService(runner).getPullRequestCheckoutTarget({
+          cwd: repoDir,
+          number: 526,
+          projectPath: "someone-else/paseo",
+        }),
+      ).rejects.toBeInstanceOf(ChangeRequestRepositoryRemoteMissingError);
+      expect(runner.calls).toHaveLength(0);
+    });
+
+    it("rejects a repository named only by a remote's second URL before calling gh", async () => {
+      execFileSync(
+        "git",
+        ["config", "--add", "remote.origin.url", "https://github.com/someone-else/paseo.git"],
+        { cwd: repoDir },
+      );
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+
+      await expect(
+        createService(runner).getPullRequestCheckoutTarget({
+          cwd: repoDir,
+          number: 526,
+          projectPath: "someone-else/paseo",
+        }),
+      ).rejects.toBeInstanceOf(ChangeRequestRepositoryRemoteMissingError);
+      expect(runner.calls).toHaveLength(0);
+    });
+
+    it("fetches through a remote whose first URL names the repository", async () => {
+      execFileSync(
+        "git",
+        ["config", "--add", "remote.origin.url", "https://github.com/someone-else/paseo.git"],
+        { cwd: repoDir },
+      );
+      const runner = createRunner([pullRequestCheckoutTargetJson()]);
+
+      const target = await createService(runner).getPullRequestCheckoutTarget({
+        cwd: repoDir,
+        number: 526,
+        projectPath: "getpaseo/paseo",
+      });
+
+      expect(target.checkoutRefs).toEqual([
+        { remoteName: "origin", remoteRef: "refs/pull/526/head" },
+      ]);
+    });
+
+    it("caches checkout targets per repository", async () => {
+      const runner = createRunner([
+        pullRequestCheckoutTargetJson(),
+        pullRequestCheckoutTargetJson(),
+      ]);
+      const service = createService(runner);
+
+      const forkTarget = await service.getPullRequestCheckoutTarget({
+        cwd: repoDir,
+        number: 526,
+        projectPath: "WesleyMFrederick/paseo",
+      });
+      const upstreamTarget = await service.getPullRequestCheckoutTarget({
+        cwd: repoDir,
+        number: 526,
+        projectPath: "getpaseo/paseo",
+      });
+
+      expect(forkTarget.checkoutRefs).toEqual([
+        { remoteName: "fork", remoteRef: "refs/pull/526/head" },
+      ]);
+      expect(upstreamTarget.checkoutRefs).toEqual([
+        { remoteName: "origin", remoteRef: "refs/pull/526/head" },
+      ]);
+      expect(runner.calls).toHaveLength(2);
+      expect(runner.calls[0]?.args).toContain("owner=WesleyMFrederick");
+      expect(runner.calls[1]?.args).toContain("owner=getpaseo");
+    });
+
+    it("reads the head ref from the named repository", async () => {
+      const runner = createRunner([
+        JSON.stringify({
+          number: 4,
+          title: "Fork PR",
+          url: "https://github.com/WesleyMFrederick/paseo/pull/4",
+          state: "OPEN",
+          body: null,
+          labels: [],
+          baseRefName: "main",
+          headRefName: "feat/fork-pr",
+        }),
+        JSON.stringify({
+          number: 4,
+          title: "Upstream PR",
+          url: "https://github.com/getpaseo/paseo/pull/4",
+          state: "OPEN",
+          body: null,
+          labels: [],
+          baseRefName: "main",
+          headRefName: "test/upstream-pr",
+        }),
+      ]);
+      const service = createService(runner);
+
+      await expect(
+        service.getPullRequestHeadRef({
+          cwd: repoDir,
+          number: 4,
+          projectPath: "WesleyMFrederick/paseo",
+        }),
+      ).resolves.toBe("feat/fork-pr");
+      await expect(service.getPullRequestHeadRef({ cwd: repoDir, number: 4 })).resolves.toBe(
+        "test/upstream-pr",
+      );
+
+      expect(runner.calls[0]?.args.slice(0, 5)).toEqual([
+        "pr",
+        "view",
+        "4",
+        "--repo",
+        "WesleyMFrederick/paseo",
+      ]);
+      expect(runner.calls[1]?.args).not.toContain("--repo");
+    });
   });
 
   it("populates repoOwner/repoName from a GitHub Enterprise PR URL", async () => {

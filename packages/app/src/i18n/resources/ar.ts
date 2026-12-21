@@ -447,6 +447,8 @@ export const ar: TranslationResources = {
       fullscreen: "ملء الشاشة",
       viewSource: "عرض المصدر",
       viewDiagram: "عرض المخطط",
+      renderFailed: "غير قادر على رسم المخطط",
+      renderFailedAtLine: "غير قادر على رسم المخطط (السطر {{line}})",
     },
     actions: {
       copyQuote: "نسخ الاقتباس",

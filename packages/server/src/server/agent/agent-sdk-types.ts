@@ -256,6 +256,13 @@ export type SteerResult =
 
 export interface SteerActiveTurnOptions extends AgentSteerOptions {
   expectedTurnId: string;
+  /**
+   * Contract: when true, the provider answers unavailable unless its session still awaits
+   * background work when the steer is enqueued. The provider repeats that check atomically with
+   * its enqueue, or refuses (unavailable, nothing sent) when it cannot. Only providers that report
+   * background work receive it; the manager refuses the rest.
+   */
+  onlyWhileAwaitingBackgroundWork?: boolean;
 }
 
 export interface AgentUsage {
@@ -822,6 +829,14 @@ export interface AgentResumeSessionOptions {
   purpose?: AgentResumePurpose;
   /** See AgentCreateSessionOptions.configuredModelIds. */
   configuredModelIds?: readonly string[];
+  /**
+   * Provider options the caller set, before configured defaults were merged in.
+   * A provider uses it to rank values it saved in the handle above configured
+   * defaults while explicit caller values still win.
+   * Contract: the registry always sets it (`{}` when the caller set none); undefined means a
+   * direct call that did not go through the registry.
+   */
+  callerProviderOptions?: ProviderOptions;
 }
 
 /**
@@ -912,6 +927,11 @@ export interface AgentSession {
    * background task that reports back when it ends. Recurring triggers do not count.
    */
   hasPendingWakeup?(): boolean;
+  /**
+   * True while the running turn stays open only for background work: the model has finished its
+   * reply, and a steer is the way a new message gets in before the work ends.
+   */
+  isAwaitingBackgroundWork?(): boolean;
   /** Release live runtime resources without archiving or deleting the durable native session. */
   close(): Promise<void>;
   listCommands?(): Promise<AgentSlashCommand[]>;

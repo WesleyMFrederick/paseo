@@ -9,6 +9,25 @@ const repoRoot = path.resolve(appRoot, "../..");
 const entry = path.join(__dirname, "runtime/entry.ts");
 const output = path.join(__dirname, "runtime/html.gen.ts");
 
+// Pele 1.13.0's flowchart lexer scans for `e1@` across label delimiters, the same
+// bug previously backported from mermaid-js/mermaid#8459. Patch only the pinned
+// module bundled into this runtime. A package update must revalidate the backport.
+const flowchartLinkIdScan = 'if($===34||Xe($))break;_++}if(m=_,p=-1,u!==-1&&u<_)';
+const stopAtLabel = 'if($===34||"[](){}|".includes(String.fromCharCode($))||Xe($))break;_++}if(m=_,p=-1,u!==-1&&u<_)';
+const patchPeleFlowchartLexer = {
+  name: "patch-pele-flowchart-link-id",
+  setup(build) {
+    build.onLoad({ filter: /[/\\]pele[/\\]dist[/\\]pele\.js$/ }, async ({ path: modulePath }) => {
+      const source = await fs.readFile(modulePath, "utf8");
+      const index = source.indexOf(flowchartLinkIdScan);
+      if (index < 0 || source.indexOf(flowchartLinkIdScan, index + 1) >= 0) {
+        throw new Error("PeleFlowchartLexerPatchError: expected one 1.13.0 link-ID rule");
+      }
+      return { contents: source.replace(flowchartLinkIdScan, stopAtLabel), loader: "js" };
+    });
+  },
+};
+
 const result = await esbuild.build({
   entryPoints: [entry],
   bundle: true,
@@ -17,19 +36,13 @@ const result = await esbuild.build({
   platform: "browser",
   target: ["ios15", "chrome100"],
   minify: true,
-  // The app's deployment floor is iOS 15.1 but structuredClone (used by
-  // mermaid) only exists from iOS 15.4; esbuild targets transform syntax,
-  // not runtime APIs. Mermaid only clones plain config objects, so a
-  // JSON-based fallback is sufficient.
-  banner: {
-    js: 'if(typeof globalThis.structuredClone!=="function"){globalThis.structuredClone=function(v){return v===undefined?v:JSON.parse(JSON.stringify(v));};}',
-  },
   logLevel: "info",
+  plugins: [patchPeleFlowchartLexer],
 });
 
 const rawJs = result.outputFiles[0]?.text;
 if (!rawJs) {
-  throw new Error("Mermaid runtime bundle produced no JavaScript");
+  throw new Error("Diagram runtime bundle produced no JavaScript");
 }
 // JSON.stringify below escapes the TypeScript representation, not the runtime
 // HTML — an embedded closing-script sequence would still terminate the inline
@@ -63,25 +76,17 @@ const html = `<!doctype html>
       #diagram svg {
         display: block;
       }
-      /* Keep Mermaid's temporary render container unscaled when the host mounts this frame
-         at 0x0 or 240x240 before the diagram's own dimensions are known. */
-      #staging-clip {
-        position: fixed;
-        width: 0;
-        height: 0;
-        overflow: hidden;
-        visibility: hidden;
-        pointer-events: none;
-      }
-      #staging {
-        width: 16384px;
-        height: 16384px;
+      /* Pele draws subgraph title halos with color-mix(), which iOS Safari
+         added in 16.2. Older WebKit drops the stroke and edges cross the title. */
+      @supports not (color: color-mix(in srgb, red, red)) {
+        .pele-cluster-title > text[fill="none"] {
+          stroke: var(--_bg);
+        }
       }
     </style>
   </head>
   <body>
     <div id="diagram"></div>
-    <div id="staging-clip" aria-hidden="true"><div id="staging"></div></div>
     <script>${js}</script>
   </body>
 </html>`;

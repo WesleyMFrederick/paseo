@@ -54,7 +54,7 @@ function createGitRepoWithNestedDirectory(): string {
   const repoDir = createGitRepo();
   mkdirSync(path.join(repoDir, "packages", "app"), { recursive: true });
   writeFileSync(path.join(repoDir, "packages", "app", ".gitkeep"), "");
-  execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
+  execFileSync("git", ["add", "-f", "."], { cwd: repoDir, stdio: "pipe" });
   execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "add nested app"], {
     cwd: repoDir,
     stdio: "pipe",

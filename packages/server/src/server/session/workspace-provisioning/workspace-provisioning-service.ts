@@ -58,6 +58,12 @@ interface CreateDirectoryWorkspaceContext {
   background?: boolean;
   callerWorkspaceId?: string;
   inheritWorktreeProject?: boolean;
+  /** Aborts the create before any project or workspace record is written. */
+  signal?: AbortSignal;
+}
+
+function throwIfCreateCancelled(context: CreateDirectoryWorkspaceContext | undefined): void {
+  context?.signal?.throwIfAborted();
 }
 
 export interface CreateManagedDirectoryWorkspaceInput {
@@ -291,7 +297,19 @@ export function createWorkspaceProvisioningService(deps: {
     if (resolveManagedWorkspaceScope(rootPath, deps.paseoHome)) {
       throw new Error("Cannot add a Paseo-managed workspace directory as a project");
     }
-    const checkout = await workspaceGitService.getCheckout(rootPath);
+    return findOrCreateProjectForCheckout(
+      rootPath,
+      await workspaceGitService.getCheckout(rootPath),
+    );
+  }
+
+  // Takes the caller's checkout so a workspace create writes its project with no await between
+  // its cancel check and the write; the registry rechecks the signal after its allocation queue.
+  function findOrCreateProjectForCheckout(
+    rootPath: string,
+    checkout: ProjectCheckoutLitePayload,
+    signal?: AbortSignal,
+  ): Promise<PersistedProjectRecord> {
     const timestamp = new Date().toISOString();
     return projectRegistry.getOrCreateActiveByRoot({
       rootPath,
@@ -305,6 +323,7 @@ export function createWorkspaceProvisioningService(deps: {
         serverId,
       }),
       timestamp,
+      signal,
     });
   }
 
@@ -424,7 +443,8 @@ export function createWorkspaceProvisioningService(deps: {
     const normalizedCwd = resolve(cwd);
     const managedScope = resolveManagedWorkspaceScope(normalizedCwd, deps.paseoHome);
     const checkout = await workspaceGitService.getCheckout(normalizedCwd);
-    let project: PersistedProjectRecord | null = null;
+    throwIfCreateCancelled(context);
+    let project: PersistedProjectRecord | null;
     if (projectId) {
       project = await refreshProjectKind(
         await requireActiveProject(projectId),
@@ -444,7 +464,7 @@ export function createWorkspaceProvisioningService(deps: {
       });
     } else {
       // COMPAT(workspaceCreateMissingProjectId): added in v0.1.107, remove after 2027-01-15.
-      project = await findOrCreateProjectForDirectory(normalizedCwd);
+      project = await findOrCreateProjectForCheckout(normalizedCwd, checkout, context?.signal);
     }
     const isManagedProjectless = project === null && managedScope !== null;
     const create = async () => {
@@ -456,6 +476,7 @@ export function createWorkspaceProvisioningService(deps: {
         title,
         context,
       });
+      throwIfCreateCancelled(context);
       await workspaceRegistry.upsert(workspace, {
         expectsInitialAgent: context?.expectsInitialAgent,
       });
