@@ -69,6 +69,8 @@ export class FakeOmp implements OmpRuntime {
   private readonly command: [string, ...string[]];
   private readonly queuedCommands: OmpRpcSlashCommand[][] = [];
   private readonly queuedSessionSetups: Array<(session: FakeOmpSession) => void> = [];
+  private sessionSetup: ((session: FakeOmpSession, input: OmpStartSessionInput) => void) | null =
+    null;
   private readonly removedModels = new Set<string>();
   private readonly sessionFileModels = new Map<string, string>();
   private nextStartError: Error | null = null;
@@ -114,6 +116,7 @@ export class FakeOmp implements OmpRuntime {
     }
     this.queuedSubagentSubscriptionErrors.clear();
     this.queuedSessionSetups.shift()?.(session);
+    this.sessionSetup?.(session, input);
     this.sessions.push(session);
     return session;
   }
@@ -124,6 +127,10 @@ export class FakeOmp implements OmpRuntime {
 
   queueSessionSetup(setup: (session: FakeOmpSession) => void): void {
     this.queuedSessionSetups.push(setup);
+  }
+
+  setSessionSetup(setup: (session: FakeOmpSession, input: OmpStartSessionInput) => void): void {
+    this.sessionSetup = setup;
   }
 
   // OMP refuses to launch with, or switch to, a model it no longer knows.

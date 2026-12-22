@@ -126,11 +126,12 @@ import {
 } from "./persistence-hooks.js";
 import {
   ensureAgentLoaded,
-  ensureUnarchivedAgentLoaded,
+  loadAgentCommands,
   loadAgentHistory,
   type AgentHistorySource,
 } from "./agent/agent-loading.js";
 import {
+  resolveLocalSenderTitle,
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
   unarchiveAgentState,
@@ -209,11 +210,11 @@ import {
   cancelAgentRunCommand,
   closeAgentCommand,
   detachAgentCommand,
-  setAgentModeCommand,
   updateAgentCommand,
 } from "./agent/lifecycle-command.js";
 import {
   AgentProjector,
+  dedupeSlashCommands,
   projectStoredAttention,
   toAgentPayload,
 } from "./agent/agent-projections.js";
@@ -1564,27 +1565,8 @@ export class Session {
           }),
       },
       operations: {
-        ensureLoaded: async (agentId, mutationOptions) => {
-          agentManager.assertSettingsMutationAllowedDuringSwitch(agentId, mutationOptions);
-          await ensureUnarchivedAgentLoaded(agentId, {
-            agentManager,
-            agentStorage,
-            logger: this.sessionLogger,
-          });
-        },
-        setMode: async (agentId, modeId, mutationOptions) =>
-          (
-            await setAgentModeCommand(
-              { agentManager },
-              { agentId, modeId, expectedProvider: mutationOptions?.expectedProvider },
-            )
-          ).notice,
-        setModel: (agentId, modelId, mutationOptions) =>
-          agentManager.setAgentModel(agentId, modelId, mutationOptions),
-        setOptions: (agentId, patch, mutationOptions) =>
-          agentManager.setAgentOptions(agentId, patch, mutationOptions),
-        setThinking: (agentId, thinkingOptionId, mutationOptions) =>
-          agentManager.setAgentThinkingOption(agentId, thinkingOptionId, mutationOptions),
+        applyConfig: (agentId, patch, mutationOptions) =>
+          agentManager.applyAgentConfig(agentId, patch, mutationOptions),
       },
       logger: this.sessionLogger,
     });
@@ -1779,6 +1761,7 @@ export class Session {
       assertAutomationAllowed: (workspaceId) =>
         assertWorkspaceAutomationAllowedForWorkspace(this.workspaceRegistry, workspaceId),
       getGlobalServicePorts: () => this.daemonConfigStore.readServicePorts(),
+      lifecycle: this.commandLifecycle,
     });
     this.workspaceDirectory = new WorkspaceDirectory({
       getArchivingAt: (workspaceId) => this.workspaceArchiveOperations.getArchivingAt(workspaceId),
@@ -7175,34 +7158,34 @@ export class Session {
     );
 
     try {
-      const existing = this.agentManager.getAgent(agentId);
-      // Check the record even when loaded: a timeline read loads an archived agent for history,
-      // and listing its commands would start the provider process.
-      const stored = await this.agentStorage.get(agentId);
-      const agent =
-        !stored?.archivedAt && (existing || stored)
-          ? await ensureAgentLoaded(agentId, {
-              agentManager: this.agentManager,
-              agentStorage: this.agentStorage,
-              logger: this.sessionLogger,
-            })
-          : null;
+      const result = await loadAgentCommands(agentId, {
+        agentManager: this.agentManager,
+        agentStorage: this.agentStorage,
+        logger: this.sessionLogger,
+      });
 
-      if (agent?.session?.listCommands) {
-        const commands = dedupeSlashCommands(await agent.session.listCommands());
+      if (result.kind === "commands") {
+        this.emit({
+          type: "list_commands_response",
+          payload: { agentId, commands: result.commands, error: null, requestId },
+        });
+        return;
+      }
+
+      if (result.kind === "unsupported") {
         this.emit({
           type: "list_commands_response",
           payload: {
             agentId,
-            commands,
-            error: null,
+            commands: [],
+            error: "Agent does not support listing commands",
             requestId,
           },
         });
         return;
       }
 
-      if (!agent && draftConfig) {
+      if (draftConfig) {
         const sessionConfig: AgentSessionConfig = {
           provider: draftConfig.provider,
           cwd: expandTilde(draftConfig.cwd),
@@ -7233,7 +7216,7 @@ export class Session {
         payload: {
           agentId,
           commands: [],
-          error: agent ? `Agent does not support listing commands` : `Agent not found: ${agentId}`,
+          error: `Agent not found: ${agentId}`,
           requestId,
         },
       });
@@ -10168,7 +10151,7 @@ export class Session {
   }
 
   private handleStartWorkspaceScriptRequest(request: StartWorkspaceScriptRequest): Promise<void> {
-    return this.workspaceScripts.start(request);
+    return this.workspaceScripts.start(request, this.currentCaller());
   }
 
   private async handleWorkspaceScriptListRequest(
@@ -10202,7 +10185,11 @@ export class Session {
     request: WorkspaceScriptStartRequest,
   ): Promise<void> {
     try {
-      const script = await this.workspaceScripts.launch(request);
+      const script = await this.workspaceScripts.launch({
+        workspaceId: request.workspaceId,
+        scriptName: request.scriptName,
+        caller: this.currentCaller(),
+      });
       this.emit({
         type: "workspace.script.start.response",
         payload: {
@@ -12099,7 +12086,11 @@ export class Session {
                   agentId: msg.sourceAgentId,
                   serverId: msg.sourceAgentServerId,
                   title: !msg.sourceAgentServerId
-                    ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
+                    ? await resolveLocalSenderTitle(
+                        msg.sourceAgentId,
+                        this.agentManager,
+                        this.agentStorage,
+                      )
                     : undefined,
                 },
               }
@@ -12996,15 +12987,4 @@ function assertNoExternalRequiredPluginMutation(
       );
     }
   }
-}
-
-function dedupeSlashCommands<T extends { name: string }>(commands: readonly T[]): T[] {
-  const seen = new Set<string>();
-  const unique: T[] = [];
-  for (const command of commands) {
-    if (seen.has(command.name)) continue;
-    seen.add(command.name);
-    unique.push(command);
-  }
-  return unique;
 }

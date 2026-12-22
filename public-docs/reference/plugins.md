@@ -1742,25 +1742,32 @@ Scripts, services, and worktree terminals start the default shell and then type 
 
 ### command.run.before {#commandrunbefore}
 
-Paseo waits for this hook before each `paseo.json` worktree `setup` and `teardown` command. Receives `{ request }`; return a replacement request or `undefined`. Only `env` and `wrap` may change. Throwing refuses the command: setup stops and reports the plugin's error, and teardown stops and keeps the worktree directory, as a failing command does.
+Paseo waits for this hook before each `paseo.json` worktree `setup` and `teardown` command, and before each run of the `servicePorts.portScript` from `paseo.json` or the daemon config. Receives `{ request }`; return a replacement request or `undefined`. Only `env` and `wrap` may change. Throwing refuses the command: setup stops and reports the plugin's error, teardown stops and keeps the worktree directory, as a failing command does, and the service does not start.
 
 ```ts
-server.addHook("command.run.before", async ({ request }) => ({
-  ...request,
-  wrap: ["/usr/local/bin/sandbox-run", "--profile", request.purpose],
-}));
+const profiles: Record<string, string> = { setup: "setup", teardown: "teardown", port: "port" };
+
+server.addHook("command.run.before", async ({ request }) => {
+  // A purpose this plugin doesn't know still runs sandboxed.
+  const profile = profiles[request.purpose] ?? "restricted";
+  return { ...request, wrap: ["/usr/local/bin/sandbox-run", "--profile", profile] };
+});
 ```
 
-| Request field | Meaning                                                                                                                                         |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workspaceId` | Read-only; the workspace, or null when a worktree is archived by path and no workspace record remains                                           |
-| `cwd`         | Read-only; where the command runs                                                                                                               |
-| `purpose`     | Read-only; `setup` or `teardown`                                                                                                                |
-| `command`     | Read-only; the command as written in `paseo.json`. Paseo runs it with `bash -c` on macOS and Linux, and with PowerShell or `cmd.exe` on Windows |
-| `env`         | Variables Paseo adds to the daemon's environment: `PASEO_SOURCE_CHECKOUT_PATH`, `PASEO_WORKTREE_PATH`, `PASEO_BRANCH_NAME`, and the rest        |
-| `wrap`        | Optional [launch wrap](#launch-wraps). Paseo starts the shell behind it: `[...wrap, "bash", "-c", command]` on macOS and Linux                  |
+Later Paseo releases can add `purpose` values. Wrap or refuse one your plugin doesn't know: returning `undefined` leaves the command without your wrap.
 
-Setup starts after the workspace is registered and `workspace.create.after` is emitted, and runs alongside the first agent. When setup runs again, such as from **Run setup** on a worktree whose setup was blocked, each command runs the hook again. Teardown runs when the last workspace on a worktree is archived, before Paseo removes the directory.
+**`port` is unreleased.** Paseo 0.22.3 and earlier run the port script on the host without this hook. Before you publish a plugin that relies on wrapping it, set [`requirements.paseo`](#requirements) to the release that adds `port`.
+
+| Request field | Meaning                                                                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspaceId` | Read-only; the workspace, or null when a worktree is archived by path and no workspace record remains                                                                                                               |
+| `cwd`         | Read-only; where the command runs                                                                                                                                                                                   |
+| `purpose`     | Read-only; `setup`, `teardown`, or `port`. `port` is the `servicePorts.portScript` run                                                                                                                              |
+| `command`     | Read-only; the command as configured. Paseo runs setup and teardown with `bash -c` on macOS and Linux, and with PowerShell or `cmd.exe` on Windows, and `portScript` without a shell                                |
+| `env`         | Variables Paseo adds to the daemon's environment: `PASEO_SOURCE_CHECKOUT_PATH`, `PASEO_WORKTREE_PATH`, `PASEO_BRANCH_NAME`, and the rest, or the [port script's variables](/docs/worktrees#dynamic-port-allocation) |
+| `wrap`        | Optional [launch wrap](#launch-wraps). Paseo starts the shell behind it: `[...wrap, "bash", "-c", command]` on macOS and Linux. A port script starts as `[...wrap, command, ...args]`                               |
+
+Setup starts after the workspace is registered and `workspace.create.after` is emitted, and runs alongside the first agent. When setup runs again, such as from **Run setup** on a worktree whose setup was blocked, each command runs the hook again. Teardown runs when the last workspace on a worktree is archived, before Paseo removes the directory. When a service starts, the port script runs once for each service of the workspace that has no port yet, and again for a stopped service that starts again, before the service's terminal and its `terminal.create.before`.
 
 ### agent.create.before
 
@@ -3079,6 +3086,8 @@ Unknown providers render Paseo's standard provider fallback.
 | `agentId`                 | The conversation's agent ID.                                                    |
 | `openScreen(input)`       | Opens one of this plugin's screens: `{ screenId, params? }`. Unknown IDs throw. |
 
+Footer items do not receive the plugin client as a prop. To play audio, pass `client.playAudio` from the contribution closure to the component. You can also play audio from a command or action handler that has access to the client.
+
 The host gives each item a raw bounded canvas at the chat column width with no imposed horizontal padding or card chrome. Supply your own spacing and styling, or return `null` when there is nothing to show (returning `null` keeps empty-chat prompts intact).
 
 Plugin footer items render in registration order before Paseo's turn status row, pending permission cards, and composer bottom clearance, so Paseo's own approvals stay closest to the composer. Each item renders in its own error boundary; a throw in one item does not break other plugins or the transcript. Interactive agent tabs, sheets, and `<AgentChat />` embeds render footer items, while read-only subagent views omit them.
@@ -3454,6 +3463,8 @@ export default function contribute(server: PluginServerContext) {
 | `version`                      | Required positive integer describing the schema, independent of the write revision.                                                                                                             |
 | `schema`                       | Zod schema for JSON values. Supply defaults so parsing `{}` produces a complete document.                                                                                                       |
 | `migrate(values, fromVersion)` | Optional synchronous or asynchronous conversion from an older stored version. Its output must pass the current schema.                                                                          |
+
+Pass the device definition directly to `useSettings` in a client component. No registration is needed. `server.registerSettings` accepts only host definitions. Passing a device definition prevents the plugin from loading.
 
 Call `useSettings(preferences)` in any contributed component. It returns a discriminated state:
 

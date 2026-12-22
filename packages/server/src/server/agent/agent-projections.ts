@@ -14,6 +14,7 @@ import type {
   AgentPermissionRequest,
   AgentPersistenceHandle,
   AgentSessionConfig,
+  AgentSlashCommand,
   AgentRuntimeInfo,
   AgentUsage,
   ImportableProviderSession,
@@ -54,7 +55,7 @@ interface RecentProviderSessionProjectionOptions {
   providerLabel: string;
 }
 
-function normalizeThinkingOptionId(value: string | null | undefined): string | null {
+export function normalizeThinkingOptionId(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const normalized = value.trim();
   return normalized.length > 0 ? normalized : null;
@@ -80,6 +81,57 @@ export function resolveEffectiveThinkingOptionId(options: {
     return normalizeThinkingOptionId(runtimeInfo.thinkingOptionId);
   }
   return normalizeThinkingOptionId(options.configuredThinkingOptionId);
+}
+
+export function dedupeSlashCommands<T extends { name: string }>(commands: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const unique: T[] = [];
+  for (const command of commands) {
+    if (seen.has(command.name)) continue;
+    seen.add(command.name);
+    unique.push(command);
+  }
+  return unique;
+}
+
+function sanitizeCapabilityFlags(flags: AgentCapabilityFlags): AgentCapabilityFlags {
+  const sanitized: AgentCapabilityFlags = {
+    supportsStreaming: flags.supportsStreaming,
+    supportsSessionPersistence: flags.supportsSessionPersistence,
+    supportsDynamicModes: flags.supportsDynamicModes,
+    supportsMcpServers: flags.supportsMcpServers,
+    supportsReasoningStream: flags.supportsReasoningStream,
+    supportsToolInvocations: flags.supportsToolInvocations,
+  };
+  for (const [key, value] of Object.entries(flags)) {
+    if (typeof value === "boolean") {
+      sanitized[key] = value;
+    }
+  }
+  return sanitized;
+}
+
+function cloneSlashCommands(commands: readonly AgentSlashCommand[]): AgentSlashCommand[] {
+  return commands.map((command) => ({ ...command }));
+}
+
+function projectPersistedSessionTruth(
+  agent: ManagedAgent,
+): Pick<StoredAgentRecord, "lastCapabilities" | "lastAvailableModes" | "lastCommands"> {
+  const result: Pick<
+    StoredAgentRecord,
+    "lastCapabilities" | "lastAvailableModes" | "lastCommands"
+  > = {};
+  if (agent.capabilitiesLoaded) {
+    result.lastCapabilities = sanitizeCapabilityFlags(projectCapabilities(agent));
+  }
+  if (agent.availableModesLoaded) {
+    result.lastAvailableModes = cloneAvailableModes(agent.availableModes);
+  }
+  if (agent.commands !== undefined) {
+    result.lastCommands = agent.commands === null ? null : cloneSlashCommands(agent.commands);
+  }
+  return result;
 }
 
 export function toStoredAgentRecord(
@@ -109,6 +161,7 @@ export function toStoredAgentRecord(
     launchEnv: agent.launchEnv ? { ...agent.launchEnv } : undefined,
     runtimeInfo,
     controls: normalizeControls(agent.controls),
+    ...projectPersistedSessionTruth(agent),
     persistence,
     ...projectSessionMetrics(agent.sessionMetrics),
     lastError: agent.lastError ?? undefined,
@@ -318,12 +371,17 @@ export class AgentProjector {
       ownOptions,
     );
     const capabilities = providerAvailable
-      ? (this.deps.agentManager.resolveCapabilitiesFor(record.provider, effectiveOptions) ??
+      ? (record.lastCapabilities ??
+        this.deps.agentManager.resolveCapabilitiesFor(record.provider, effectiveOptions) ??
         DEFAULT_STORED_CAPABILITIES)
       : DEFAULT_STORED_CAPABILITIES;
-    const availableModes = providerAvailable
-      ? this.deps.providerSnapshotManager.peek(record.cwd, record.provider).modes
-      : [];
+    let availableModes: AgentMode[] = [];
+    if (providerAvailable) {
+      availableModes =
+        record.lastAvailableModes !== undefined
+          ? cloneAvailableModes(record.lastAvailableModes)
+          : this.deps.providerSnapshotManager.peek(record.cwd, record.provider).modes;
+    }
     const persistence = providerAvailable
       ? toAgentPersistenceHandle(registeredProviders, record.persistence)
       : null;
