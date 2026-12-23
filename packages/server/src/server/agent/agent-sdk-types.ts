@@ -835,6 +835,11 @@ export interface AgentLaunchContext {
    */
   approveProjectResources?: boolean;
   /**
+   * Runtime-only request to run without tools. Providers that support it start the
+   * harness with no tools. This must never be persisted into AgentSessionConfig.
+   */
+  toolAccess?: "none";
+  /**
    * Runtime-only internal Paseo tools. This must never be persisted into
    * AgentSessionConfig; providers may adapt it to their native tool surface.
    */

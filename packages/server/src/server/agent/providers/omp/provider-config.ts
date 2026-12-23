@@ -6,6 +6,7 @@ import { parseEnv } from "node:util";
 import { OMP_MODES } from "@getpaseo/protocol/provider-manifest";
 import { z } from "zod";
 
+import type { AgentLaunchContext } from "../../agent-sdk-types.js";
 import type { ProviderRuntimeSettings } from "../../provider-launch-config.js";
 
 const DEFAULT_OMP_MODE_ID = "full";
@@ -45,7 +46,13 @@ export interface OmpModelRoles {
 export function resolveOmpLaunchMode(
   modeId: string | undefined,
   modelRoles: OmpModelRoles = {},
+  toolAccess?: AgentLaunchContext["toolAccess"],
 ): { modeId: string; extraArgs: string[] } {
+  if (toolAccess === "none") {
+    const ask = resolveOmpLaunchMode("ask", modelRoles);
+    // OMP refuses --no-tools together with --extension, which Paseo always passes.
+    return { ...ask, extraArgs: [...ask.extraArgs, "--tools="] };
+  }
   const modelRoleArgs = resolveOmpModelRoleArgs(modelRoles);
   switch (modeId ?? DEFAULT_OMP_MODE_ID) {
     case "full":
