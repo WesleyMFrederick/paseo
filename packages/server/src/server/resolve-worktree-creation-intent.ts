@@ -3,6 +3,7 @@ import type {
   GetPullRequestOptions,
   PullRequestCheckoutTarget,
 } from "../services/forge-service.js";
+import { describeHeadRepository } from "../utils/change-request-checkout.js";
 import type { WorktreeCheckoutRef, WorktreeSource } from "../utils/worktree.js";
 import type { RemoteBranch } from "../utils/worktree-base-ref.js";
 import type { UntrustedWorkspaceSource } from "./workspace-automation-gate.js";
@@ -11,20 +12,6 @@ export type WorktreeCreationIntent = Exclude<
   WorktreeSource,
   { kind: "restore" | "restore-from-base" | "restore-commit" }
 > & { untrustedSource?: UntrustedWorkspaceSource };
-
-export function worktreeUntrustedSource(
-  intent: WorktreeCreationIntent,
-): UntrustedWorkspaceSource | undefined {
-  if (intent.kind === "checkout-change-request" && intent.headRepository) {
-    return {
-      kind: "change_request",
-      forge: intent.forge,
-      number: intent.changeRequestNumber,
-      headRepository: intent.headRepository,
-    };
-  }
-  return intent.untrustedSource;
-}
 
 export interface ResolveWorktreeCreationIntentInput {
   worktreeSlug?: string;
@@ -205,7 +192,7 @@ async function fetchChangeRequestHead(params: {
     repoRoot,
     deps,
   });
-  const untrustedSource = worktreeUntrustedSource(checkout);
+  const { untrustedSource } = checkout;
   const startPoint = `refs/paseo/change-requests/${changeRequest.number}`;
   const remote = await deps.fetchRef({
     repoRoot,
@@ -272,13 +259,7 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
   const { deps } = params;
   const service = deps.forgeService;
   const { projectPath } = params.changeRequest;
-  if (projectPath && service.supportsNamedChangeRequestCheckout !== true) {
-    // The adapter ignores the name, so only the repository it resolves numbers in can be named.
-    const repository = await service.getChangeRequestRepository?.({ cwd: params.repoRoot });
-    if (repository?.toLowerCase() !== projectPath.toLowerCase()) {
-      throw new UnsupportedNamedChangeRequestCheckoutError(deps.forge);
-    }
-  }
+  await assertNamedRepositorySupported(params);
   const checkoutTarget = await service.getPullRequestCheckoutTarget(changeRequestLookup(params));
   const headRef = await resolvePrHeadRef({ ...params, checkoutTarget });
 
@@ -299,6 +280,15 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
   const crossRepository = resolveCrossRepositoryFields(checkoutTarget);
   const trackOriginHead =
     !checkoutTarget.isCrossRepository && checkoutTarget.headRefKind !== "pull-ref";
+  const { headTrust } = checkoutTarget;
+  const untrustedSource: UntrustedWorkspaceSource | undefined = headTrust.trusted
+    ? undefined
+    : {
+        kind: "change_request",
+        forge: deps.forge,
+        number: changeRequestNumber,
+        headRepository: headTrust.headRepository,
+      };
 
   return {
     kind: "checkout-change-request",
@@ -311,6 +301,7 @@ async function resolvePrCheckoutIntent(params: PrCheckoutIntentParams): Promise<
     ...(localBranchName && localBranchName !== headRef ? { localBranchName } : {}),
     ...(trackOriginHead ? { trackOriginHead } : {}),
     ...(projectPath ? { namedRepository: projectPath } : {}),
+    ...(untrustedSource ? { untrustedSource } : {}),
   };
 }
 
@@ -321,29 +312,28 @@ function resolveCrossRepositoryFields(target: PullRequestCheckoutTarget): {
 } {
   if (!target.isCrossRepository) return {};
   const headRepositoryOwner = target.headOwnerLogin?.trim() || undefined;
-  const headRepository = resolveHeadRepository(target);
+  const headRepository = describeHeadRepository(target);
   const pushRemoteUrl = target.headRepositorySshUrl || target.headRepositoryUrl || undefined;
   return {
     ...(headRepositoryOwner ? { headRepositoryOwner } : {}),
-    ...(headRepository ? { headRepository } : {}),
+    headRepository,
     ...(pushRemoteUrl ? { pushRemoteUrl } : {}),
   };
 }
 
-function resolveHeadRepository(target: PullRequestCheckoutTarget): string | undefined {
-  const url = target.headRepositoryUrl ?? target.headRepositorySshUrl;
-  if (!url) return target.headOwnerLogin?.trim() || "unknown repository";
-  const path = url
-    .replace(/\.git$/, "")
-    .split(/[/:]/)
-    .filter(Boolean);
-  const repository = path.at(-1);
-  const owner = target.headOwnerLogin?.trim() || path.at(-2);
-  return (owner && repository ? `${owner}/${repository}` : repository) ?? "unknown repository";
-}
-
 function hasCheckoutRefs(target: PullRequestCheckoutTarget): boolean {
   return Array.isArray(target.checkoutRefs) && target.checkoutRefs.length > 0;
+}
+
+async function assertNamedRepositorySupported(params: PrCheckoutIntentParams): Promise<void> {
+  const { projectPath } = params.changeRequest;
+  const service = params.deps.forgeService;
+  if (!projectPath || service.supportsNamedChangeRequestCheckout === true) return;
+  // The adapter ignores the name, so only the repository it resolves numbers in can be named.
+  const repository = await service.getChangeRequestRepository?.({ cwd: params.repoRoot });
+  if (repository?.toLowerCase() !== projectPath.toLowerCase()) {
+    throw new UnsupportedNamedChangeRequestCheckoutError(params.deps.forge);
+  }
 }
 
 function changeRequestLookup(params: PrCheckoutIntentParams): GetPullRequestOptions {

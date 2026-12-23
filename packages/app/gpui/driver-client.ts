@@ -4,6 +4,20 @@ import { expect } from "vitest";
 
 export type DriverNode = TreeNode;
 
+export type ClipboardImageResult =
+  | { hasImage: true; mimeType: string; width: number; height: number; data: string }
+  | { hasImage: false; error?: string };
+
+export type SetClipboardImageInput =
+  | { base64: string; path?: never }
+  | { path: string; base64?: never };
+
+/** `text` is the companion filename a file manager such as Finder puts beside the paths. */
+export interface SetClipboardFilesInput {
+  paths: string[];
+  text?: string;
+}
+
 export interface ElementCapture {
   /** The PNG as the renderer returned it. */
   bytes: Buffer;
@@ -76,6 +90,25 @@ export function scanPixels(
   return { count, bounds };
 }
 
+/** An entry that can be chosen. */
+export interface GpuiMenuItem {
+  type: "item";
+  id: string;
+  label: string;
+  enabled: boolean;
+}
+
+export type GpuiMenuEntry =
+  | GpuiMenuItem
+  | { type: "submenu"; id: string; label: string; enabled: boolean; items: GpuiMenuEntry[] }
+  | { type: "separator" }
+  | { type: "role"; role: string };
+
+/** The context menu as displayed. */
+export type GpuiMenu = { open: false } | { open: true; items: GpuiMenuEntry[] };
+
+export type ImeStep = { mark: string } | { commit: string };
+
 export interface GpuiDriver {
   request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
   nodes(): Promise<DriverNode[]>;
@@ -92,14 +125,28 @@ export interface GpuiDriver {
   hover(tag: number): Promise<void>;
   pressKey(key: string): Promise<void>;
   typeText(tag: number, text: string): Promise<void>;
+  /** What a platform input method does: show text being composed, or commit it. */
+  ime(tag: number, steps: ImeStep[]): Promise<void>;
   getText(tag: number): Promise<string>;
   replaceText(tag: number, text: string): Promise<void>;
+  /** The clipboard's text, or `null` when it holds none. */
+  clipboardText(): Promise<string | null>;
+  clipboardImage(): Promise<ClipboardImageResult>;
+  setClipboardImage(input: SetClipboardImageInput): Promise<void>;
+  setClipboardFiles(input: SetClipboardFilesInput): Promise<void>;
   openWorkspace(workspaceRow: DriverNode): Promise<void>;
   openWorkspaceAndWaitForComposer(workspaceRow: DriverNode): Promise<DriverNode>;
   /** The visible composer's input, once draft hydration has stopped replacing it. */
   waitForComposer(): Promise<DriverNode>;
   openCommandCenter(): Promise<void>;
   closeCommandCenter(): Promise<void>;
+  menu(): Promise<GpuiMenu>;
+  /** Right-clicks `point` and returns what can be chosen from the menu that opens. */
+  openContextMenu(
+    point: { x: number; y: number },
+    modifiers?: { shift?: boolean },
+  ): Promise<GpuiMenuItem[]>;
+  chooseMenuItem(id: string): Promise<void>;
   close(): void;
 }
 
@@ -160,6 +207,10 @@ export async function connectGpuiDriver(options: {
     await client.typeText(tag, text);
   }
 
+  async function ime(tag: number, steps: ImeStep[]): Promise<void> {
+    await client.ime(tag, steps);
+  }
+
   async function getText(tag: number): Promise<string> {
     return (await client.getProps(tag)).text;
   }
@@ -170,6 +221,30 @@ export async function connectGpuiDriver(options: {
     await pressKey("backspace");
     if (text) await typeText(tag, text);
     await expect.poll(() => getText(tag)).toBe(text);
+  }
+
+  async function clipboardText(): Promise<string | null> {
+    return (await request<{ text: string | null }>("clipboardText")).text;
+  }
+
+  function clipboardImage(): Promise<ClipboardImageResult> {
+    return request<ClipboardImageResult>("clipboardImage");
+  }
+
+  async function writeClipboard(method: string, params: Record<string, unknown>): Promise<void> {
+    const result = await request<{ set: boolean; error?: string }>(method, params);
+    if (!result.set) {
+      throw new Error(result.error ?? `${method} failed`);
+    }
+  }
+
+  async function setClipboardImage(input: SetClipboardImageInput): Promise<void> {
+    const params = input.base64 !== undefined ? { base64: input.base64 } : { path: input.path };
+    await writeClipboard("setClipboardImage", params);
+  }
+
+  function setClipboardFiles({ paths, text }: SetClipboardFilesInput): Promise<void> {
+    return writeClipboard("setClipboardFiles", { paths, text });
   }
 
   async function openWorkspace(workspaceRow: DriverNode): Promise<void> {
@@ -263,6 +338,31 @@ export async function connectGpuiDriver(options: {
     await client.waitForIdle({ timeout: 5_000 }).catch(() => undefined);
   }
 
+  function menu(): Promise<GpuiMenu> {
+    return request<GpuiMenu>("gpuiMenuState");
+  }
+
+  async function openContextMenu(
+    point: { x: number; y: number },
+    modifiers?: { shift?: boolean },
+  ): Promise<GpuiMenuItem[]> {
+    await request("mouseDown", { ...point, button: "right", modifiers });
+    await request("mouseUp", { ...point, button: "right", modifiers });
+    let entries: GpuiMenuEntry[] = [];
+    await expect
+      .poll(async () => {
+        const state = await menu();
+        if (state.open) entries = state.items;
+        return state.open;
+      })
+      .toBe(true);
+    return entries.filter((entry): entry is GpuiMenuItem => entry.type === "item");
+  }
+
+  async function chooseMenuItem(id: string): Promise<void> {
+    await request("selectGpuiMenuItem", { id });
+  }
+
   return {
     request,
     nodes,
@@ -274,13 +374,21 @@ export async function connectGpuiDriver(options: {
     hover,
     pressKey,
     typeText,
+    ime,
     getText,
     replaceText,
+    clipboardText,
+    clipboardImage,
+    setClipboardImage,
+    setClipboardFiles,
     openWorkspace,
     openWorkspaceAndWaitForComposer,
     waitForComposer,
     openCommandCenter,
     closeCommandCenter,
+    menu,
+    openContextMenu,
+    chooseMenuItem,
     close: () => client.disconnect(),
   };
 }

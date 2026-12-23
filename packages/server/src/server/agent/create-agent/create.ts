@@ -288,11 +288,13 @@ async function dispatchInitialPrompt(input: {
             ),
         );
       }
+      const heldNotice = receipt.status === "queued" ? receipt.heldNotice : undefined;
       return {
         liveSnapshot: snapshot,
-        initialPromptStarted: false,
-        initialPromptHeld: receipt.heldNotice !== undefined,
-        heldNotice: receipt.heldNotice,
+        initialPromptStarted:
+          receipt.status === "dispatched" && receipt.disposition === "turn_started",
+        initialPromptHeld: heldNotice !== undefined,
+        heldNotice,
         initialPromptError: null,
       };
     }
