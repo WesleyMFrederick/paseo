@@ -624,6 +624,31 @@ describe("OMP agent client and session", () => {
     expect(argv).not.toContain("yolo");
   });
 
+  test("Given a toolAccess none session with Paseo tools and an MCP server, When it launches and restarts, Then no host tools are registered", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+    const echoServer = {
+      type: "stdio" as const,
+      command: process.execPath,
+      args: [new URL("./test-utils/echo-mcp-server.mjs", import.meta.url).pathname],
+    };
+
+    // When
+    const session = await client.createSession(
+      { provider: "omp", cwd: process.cwd(), modeId: "ask", mcpServers: { local: echoServer } },
+      { toolAccess: "none", paseoTools: createToolCatalog() },
+    );
+    onTestFinished(() => session.close());
+    const launched = runtime.latestSession();
+    await session.setMode("full");
+
+    // Then
+    expect(launched.hostToolSetRequests).toEqual([]);
+    expect(runtime.latestSession()).not.toBe(launched);
+    expect(runtime.latestSession().hostToolSetRequests).toEqual([]);
+  });
+
   test("reports OMP background jobs from the background work extension status", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());

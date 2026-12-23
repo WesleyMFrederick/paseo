@@ -55,7 +55,6 @@ import {
   type McpToolIdentity,
 } from "../../agent-sdk-types.js";
 import type { AgentBackgroundWorkInput } from "../../background-work/index.js";
-import type { PaseoToolCatalog } from "../../tools/types.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
 import { runProviderTurn } from "../provider-runner.js";
@@ -3012,11 +3011,13 @@ export class OmpAgentClient implements AgentClient {
 
   private async configureNativePaseoTools(
     runtimeSession: OmpRuntimeSession,
-    catalog: PaseoToolCatalog | undefined,
+    launchContext: AgentLaunchContext | undefined,
     config: AgentSessionConfig,
     launch: Pick<OmpStartSessionInput, "env" | "wrap">,
   ): Promise<OmpHostToolRouter | undefined> {
-    if (!catalog && !config.mcpServers) {
+    const catalog = launchContext?.paseoTools;
+    // A tool-less session gets no host tools: neither Paseo's nor MCP servers'.
+    if (launchContext?.toolAccess === "none" || (!catalog && !config.mcpServers)) {
       return;
     }
     // Paseo starts stdio MCP servers for OMP, so they run behind the agent's wrap as OMP does.
@@ -3082,7 +3083,7 @@ export class OmpAgentClient implements AgentClient {
     try {
       hostTools = await this.configureNativePaseoTools(
         runtimeSession,
-        launchContext?.paseoTools,
+        launchContext,
         config,
         startInput,
       );
@@ -3166,7 +3167,7 @@ export class OmpAgentClient implements AgentClient {
     try {
       hostTools = await this.configureNativePaseoTools(
         runtimeSession,
-        launchContext?.paseoTools,
+        launchContext,
         resumeConfig.config,
         startInput,
       );
@@ -3311,12 +3312,7 @@ export class OmpAgentClient implements AgentClient {
       });
       let hostTools: OmpHostToolRouter | undefined;
       try {
-        hostTools = await this.configureNativePaseoTools(
-          next,
-          launchContext?.paseoTools,
-          config,
-          startInput,
-        );
+        hostTools = await this.configureNativePaseoTools(next, launchContext, config, startInput);
         const state = await next.getState();
         await this.restoreFastMode(next, config, state);
         const canStopBackgroundJobs = await supportsOmpBackgroundJobKill(next, this.logger);
