@@ -4629,6 +4629,49 @@ test("createAgent and resume give the agent its workspace id", async () => {
   expect(client.resumeLaunchContext?.env).toEqual(expectedEnv);
 });
 
+// Regression (W2461): a structured helper must not act as a Paseo agent or get tools.
+test("Given createAgent with toolAccess none, When the session launches, Then the launch context asks for no tools and carries no Paseo identity env", async () => {
+  // Given
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-no-tools-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  class CaptureClient extends TestAgentClient {
+    lastLaunchContext: AgentLaunchContext | undefined;
+
+    override async createSession(
+      config: AgentSessionConfig,
+      launchContext?: AgentLaunchContext,
+    ): Promise<AgentSession> {
+      this.lastLaunchContext = launchContext;
+      return new TestAgentSession(config);
+    }
+  }
+  const client = new CaptureClient();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    idFactory: () => "00000000-0000-4000-8000-000000000141",
+  });
+
+  // When
+  const snapshot = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: "ws-agent-home",
+    toolAccess: "none",
+  });
+  onTestFinished(async () => {
+    await manager.closeAgent(snapshot.id);
+    await manager.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  });
+
+  // Then
+  expect(client.lastLaunchContext?.toolAccess).toBe("none");
+  const env = client.lastLaunchContext?.env ?? {};
+  expect(env).not.toHaveProperty("PASEO_AGENT_ID");
+  expect(env).not.toHaveProperty("PASEO_AGENT_CWD");
+  expect(env).not.toHaveProperty("PASEO_WORKSPACE_ID");
+});
+
 test("gates project-resource approval by trusted workspaceId across session boundaries", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-project-trust-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);

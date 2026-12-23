@@ -579,6 +579,51 @@ describe("OMP agent client and session", () => {
     });
   });
 
+  // Regression (W2461): a structured helper launched with yolo and full tools ran a
+  // script named in another agent's prompt.
+  test.each([{ modeId: "full" }, { modeId: undefined }])(
+    "Given toolAccess none and modeId $modeId, When OMP launches, Then it starts with no tools and always-ask approval",
+    async ({ modeId }) => {
+      // Given
+      const runtime = new FakeOmp();
+      const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+
+      // When
+      const session = await client.createSession(
+        { provider: "omp", cwd: process.cwd(), modeId },
+        { toolAccess: "none" },
+      );
+      onTestFinished(() => session.close());
+
+      // Then
+      const argv = runtime.recordedLaunches[0]?.argv ?? [];
+      expect(argv).toContain("--tools=");
+      expect(argv[argv.indexOf("--approval-mode") + 1]).toBe("always-ask");
+      expect(argv).not.toContain("yolo");
+    },
+  );
+
+  test("Given a toolAccess none session, When a mode change restarts OMP, Then the new runtime still has no tools and always-ask approval", async () => {
+    // Given
+    const runtime = new FakeOmp();
+    const client = new OmpAgentClient({ logger: createTestLogger(), runtime });
+    const session = await client.createSession(
+      { provider: "omp", cwd: process.cwd(), modeId: "ask" },
+      { toolAccess: "none" },
+    );
+    onTestFinished(() => session.close());
+
+    // When
+    await session.setMode("full");
+
+    // Then
+    expect(runtime.recordedLaunches).toHaveLength(2);
+    const argv = runtime.recordedLaunches[1]?.argv ?? [];
+    expect(argv).toContain("--tools=");
+    expect(argv[argv.indexOf("--approval-mode") + 1]).toBe("always-ask");
+    expect(argv).not.toContain("yolo");
+  });
+
   test("reports OMP background jobs from the background work extension status", async () => {
     const omp = new OmpHarness();
     await omp.start({ modeId: "ask" }, createToolCatalog());
