@@ -2,11 +2,14 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { createTempDir } from "../../../test-utils/temp-dir.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
+import { openDaemonDatabase } from "../../database/index.js";
+import type { AgentPromptInput } from "../agent-sdk-types.js";
 import {
+  agentMessageQueueSchema,
   createAgentMessageDelivery,
-  createJsonAgentMessageQueueStore,
   createMemoryAgentMessageQueueStore,
-  parseAgentMessages,
+  createSqliteAgentMessageQueueStore,
   type AgentMessageQueueStore,
 } from "./index.js";
 import type { WorkingAgent } from "../thread-queue/decide.js";
@@ -142,6 +145,20 @@ function createRecipient(
         text: messageId,
         activeTurnBehavior,
       });
+    },
+    /** A person's direct prompt that starts a turn. Returns what the provider was given. */
+    async person(prompt: string) {
+      const prompts: AgentPromptInput[] = [];
+      await delivery.sendDirect(
+        { recipientId: "recipient", prompt, messageId: prompt },
+        async (joined) => {
+          prompts.push(joined.prompt);
+          running = true;
+          return { disposition: "turn_started" as const, started: Promise.resolve() };
+        },
+      );
+      await settle();
+      return prompts;
     },
     async queued() {
       return (await delivery.list("recipient")).items.map(({ id }) => id);
@@ -318,39 +335,66 @@ test('False closed notice: Given a recipient held by the rule, When its parent w
   expect(waitEnded).toBe(true);
 });
 
-test("Given messages held by the rule, When a person sends a direct prompt, Then the held messages ride along in the same prompt", async () => {
+test("Given messages held by the rule, When a person sends a direct prompt, Then the prompt runs alone and the held messages are delivered once afterwards", async () => {
   const line = createRecipient();
   const held = track((await line.send("queue", "report")).dispatched);
   await line.tick();
   expect(line.sent).toEqual([]);
 
-  const prompts: string[] = [];
-  await line.delivery.sendDirect(
-    { recipientId: "recipient", prompt: "person", messageId: "person" },
-    async (joined) => {
-      prompts.push(String(joined.prompt));
-      return { disposition: "turn_started" as const, started: Promise.resolve() };
-    },
-  );
-  await settle();
+  expect(await line.person("person")).toEqual(["person"]);
+  expect(line.sent).toEqual([]);
+  expect(held.status).toBe("pending");
+  expect(await line.queued()).toEqual(["report"]);
 
-  expect(parseAgentMessages(prompts[0] ?? "")?.map(({ id }) => id)).toEqual(["report", "person"]);
-  expect(held.status).toBe("resolved");
+  line.allow(true);
+  await line.endTurn();
+  await line.tick();
+  expect(line.sent).toEqual([["report"]]);
+  expect(held).toEqual({ status: "resolved", value: "turn_started" });
   expect(await line.queued()).toEqual([]);
+
+  await line.endTurn();
+  await line.tick();
+  expect(line.sent).toEqual([["report"]]);
+  expect(line.discards).toEqual([]);
+  expect(line.errors).toEqual([]);
 });
 
-test("Given a dispatch that throws a plain error, When the batch is dropped, Then onDiscard names the recipient and the dropped message ids", async () => {
-  const line = createRecipient({ refuse: () => new Error("provider exploded") });
+test("Given a dispatch that throws a plain error, When the batch fails, Then it stays queued and held, onError reports it, and it is delivered once after the next user prompt", async () => {
+  const failure = new Error("provider exploded");
+  const refusals = [failure];
+  const line = createRecipient({ refuse: () => refusals.shift() });
   line.allow(true);
   const first = track((await line.send("queue", "a")).dispatched);
   const second = track((await line.send("queue", "b")).dispatched);
 
   await line.tick();
 
-  expect(first.status).toBe("rejected");
-  expect(second.status).toBe("rejected");
+  expect(line.errors).toEqual([failure]);
+  expect(line.discards).toEqual([]);
+  expect([first.status, second.status]).toEqual(["pending", "pending"]);
+  expect(await line.queued()).toEqual(["a", "b"]);
+  expect(await line.delivery.list("recipient")).toMatchObject({ held: true });
+
+  // Held: the provider would accept now, but no poll sends the batch again.
+  for (let poll = 0; poll < 3; poll++) await line.tick();
+  expect(line.sent).toEqual([]);
+  expect(await line.queued()).toEqual(["a", "b"]);
+
+  expect(await line.person("person")).toEqual(["person"]);
+  expect(line.sent).toEqual([]);
+  await line.endTurn();
+  await line.tick();
+  expect(line.sent).toEqual([["a", "b"]]);
+  expect(first).toEqual({ status: "resolved", value: "turn_started" });
+  expect(second).toEqual({ status: "resolved", value: "turn_started" });
   expect(await line.queued()).toEqual([]);
-  expect(line.discards).toEqual([{ recipientId: "recipient", messageIds: ["a", "b"] }]);
+
+  await line.endTurn();
+  await line.tick();
+  expect(line.sent).toEqual([["a", "b"]]);
+  expect(line.discards).toEqual([]);
+  expect(line.errors).toEqual([failure]);
 });
 
 test("Given no thread-queue rule, When messages reach an idle recipient, Then the line delivers as it does today", async () => {
@@ -368,9 +412,15 @@ test("Given no thread-queue rule, When messages reach an idle recipient, Then th
   expect(line.discards).toEqual([]);
 });
 
-/** One daemon over the queue files in `paseoHome`, with a fake rule. Open another to restart it. */
+/** One daemon over the queue database in `paseoHome`, with a fake rule. Open another to restart it. */
 function openDaemon(paseoHome: string) {
-  const store = createJsonAgentMessageQueueStore(paseoHome);
+  const database = openDaemonDatabase({
+    path: join(paseoHome, "paseo.db"),
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
+  onTestFinished(() => database.close());
+  const store = createSqliteAgentMessageQueueStore(database);
   const timers = new Set<() => void>();
   const asks: Ask[] = [];
   const sent: Array<readonly string[]> = [];
@@ -398,7 +448,7 @@ function openDaemon(paseoHome: string) {
   };
   const delivery = createAgentMessageDelivery(deps);
   /**
-   * Real file writes finish on the event loop, outside any promise the line exposes, so a short
+   * Queue writes finish on the event loop, outside any promise the line exposes, so a short
    * real wait is needed; the restart tests in durability.test.ts wait for them the same way.
    */
   const flush = async () => {

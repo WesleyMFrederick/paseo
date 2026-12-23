@@ -2823,6 +2823,7 @@ exit 1
             headRepositorySshUrl: forkDir,
             headRepositoryUrl: forkDir,
             isCrossRepository: false,
+            headTrust: { trusted: true as const },
             checkoutRefs: [{ remoteName: "fork", remoteRef: "refs/pull/7/head" }],
           }),
         };

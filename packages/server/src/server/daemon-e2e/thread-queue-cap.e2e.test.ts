@@ -85,14 +85,28 @@ test("Given a working cap of 2, When an agent sends 8 messages to 8 idle agents,
     const decisions = path.join(queueDir, "decisions.jsonl");
 
     // When
+    const receipts = [];
     for (const [job, recipient] of recipients.entries()) {
       const receipt = await client.sendAgentMessage(recipient.id, `Please do queued-job-${job}.`, {
         sourceAgentId: sender.id,
       });
-      expect(receipt.deliveryStatus).toBe("queued");
+      receipts.push({
+        disposition: receipt.disposition,
+        deliveryStatus: receipt.deliveryStatus,
+      });
     }
 
     // Then: two start, and the other six are recorded as waiting rather than started.
+    expect(receipts).toStrictEqual([
+      ...Array.from({ length: WORKING_CAP }, () => ({
+        disposition: "turn_started",
+        deliveryStatus: undefined,
+      })),
+      ...Array.from({ length: SENDS - WORKING_CAP }, () => ({
+        disposition: undefined,
+        deliveryStatus: "queued",
+      })),
+    ]);
     await expect.poll(() => starts.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(WORKING_CAP);
     await expect
       .poll(

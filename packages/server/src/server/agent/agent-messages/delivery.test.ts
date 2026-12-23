@@ -1525,6 +1525,7 @@ test("Given a running recipient that only awaits background work and can steer, 
       ids: ["report", "follow-up"],
       behavior: "steer",
       idleOnly: false,
+      replaceRunning: false,
       mode: undefined,
       steerOnly: true,
     },
@@ -1550,7 +1551,7 @@ test("Given a running recipient that only awaits background work, When a message
   expect(recipient.attempts).toEqual([]);
   await recipient.endTurn();
   expect(recipient.sent).toEqual([
-    { ids: ["plan"], behavior: "steer", idleOnly: true, mode: "plan" },
+    { ids: ["plan"], behavior: "steer", idleOnly: true, replaceRunning: false, mode: "plan" },
   ]);
   await recipient.delivery.close();
 });
@@ -1572,14 +1573,21 @@ test("Given a running recipient that only awaits background work, When an ordina
 
   // Then
   expect(recipient.sent).toEqual([
-    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+    {
+      ids: ["report"],
+      behavior: "steer",
+      idleOnly: false,
+      replaceRunning: false,
+      mode: undefined,
+      steerOnly: true,
+    },
   ]);
   expect((await recipient.delivery.list("recipient")).items.map((item) => item.id)).toEqual([
     "plan",
   ]);
   await recipient.endTurn();
   expect(recipient.sent.slice(1)).toEqual([
-    { ids: ["plan"], behavior: "steer", idleOnly: true, mode: "plan" },
+    { ids: ["plan"], behavior: "steer", idleOnly: true, replaceRunning: false, mode: "plan" },
   ]);
   await recipient.delivery.close();
 });
@@ -1596,7 +1604,13 @@ test("Given a running recipient that only awaits background work, When an agent 
   expect(recipient.attempts).toEqual([]);
   await recipient.endTurn();
   expect(recipient.sent).toEqual([
-    { ids: ["/compact"], behavior: "steer", idleOnly: true, mode: undefined },
+    {
+      ids: ["/compact"],
+      behavior: "steer",
+      idleOnly: true,
+      replaceRunning: false,
+      mode: undefined,
+    },
   ]);
   await recipient.delivery.close();
 });
@@ -1623,7 +1637,14 @@ test("Given a running recipient that only awaits background work, When the steer
   await recipient.tick();
   expect(recipient.attempts).toEqual([["report"], ["report"]]);
   expect(recipient.sent).toEqual([
-    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+    {
+      ids: ["report"],
+      behavior: "steer",
+      idleOnly: false,
+      replaceRunning: false,
+      mode: undefined,
+      steerOnly: true,
+    },
   ]);
   await recipient.delivery.close();
 });
@@ -1650,7 +1671,14 @@ test("Given a running recipient that only awaits background work, When the steer
   await recipient.tick();
   expect(recipient.attempts).toEqual([["report"], ["report"]]);
   expect(recipient.sent).toEqual([
-    { ids: ["report"], behavior: "steer", idleOnly: false, mode: undefined, steerOnly: true },
+    {
+      ids: ["report"],
+      behavior: "steer",
+      idleOnly: false,
+      replaceRunning: false,
+      mode: undefined,
+      steerOnly: true,
+    },
   ]);
   await recipient.delivery.close();
 });
@@ -1667,7 +1695,7 @@ test("Given a running recipient that does not await background work, When a mess
   expect(recipient.sent).toEqual([]);
   await recipient.endTurn();
   expect(recipient.sent).toEqual([
-    { ids: ["report"], behavior: "steer", idleOnly: true, mode: undefined },
+    { ids: ["report"], behavior: "steer", idleOnly: true, replaceRunning: false, mode: undefined },
   ]);
   await recipient.delivery.close();
 });

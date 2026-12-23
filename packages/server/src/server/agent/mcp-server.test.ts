@@ -60,12 +60,12 @@ import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
   FileBackedProjectRegistry,
-  FileBackedWorkspaceRegistry,
   type PersistedProjectRecord,
   type PersistedWorkspaceRecord,
   type ProjectRegistry,
   type WorkspaceRegistry,
 } from "../workspace-registry.js";
+import { createTestWorkspaceRegistry } from "../test-utils/workspace-registry.js";
 import type {
   CreateScheduleInput,
   StoredSchedule,
@@ -4361,10 +4361,7 @@ describe("create_agent MCP tool", () => {
     // Given
     const { agentManager, agentStorage, spies } = createTestDeps();
     const workdir = await mkdtemp(join(tmpdir(), "mcp-create-cancel-workspace-"));
-    const workspaceRegistry = new FileBackedWorkspaceRegistry(
-      join(workdir, "workspaces.json"),
-      logger,
-    );
+    const workspaceRegistry = createTestWorkspaceRegistry({ paseoHome: workdir, logger });
     const projectRegistry = new FileBackedProjectRegistry(join(workdir, "projects.json"), logger);
     await workspaceRegistry.initialize();
     await projectRegistry.initialize();
