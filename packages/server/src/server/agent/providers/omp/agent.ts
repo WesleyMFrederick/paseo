@@ -55,7 +55,6 @@ import {
   type McpToolIdentity,
 } from "../../agent-sdk-types.js";
 import type { AgentBackgroundWorkInput } from "../../background-work/index.js";
-import type { PaseoToolCatalog } from "../../tools/types.js";
 import { importSessionFromPersistence } from "../../provider-session-import.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
 import { runProviderTurn } from "../provider-runner.js";
@@ -3012,11 +3011,13 @@ export class OmpAgentClient implements AgentClient {
 
   private async configureNativePaseoTools(
     runtimeSession: OmpRuntimeSession,
-    catalog: PaseoToolCatalog | undefined,
+    launchContext: AgentLaunchContext | undefined,
     config: AgentSessionConfig,
     launch: Pick<OmpStartSessionInput, "env" | "wrap">,
   ): Promise<OmpHostToolRouter | undefined> {
-    if (!catalog && !config.mcpServers) {
+    const catalog = launchContext?.paseoTools;
+    // A tool-less session gets no host tools: neither Paseo's nor MCP servers'.
+    if (launchContext?.toolAccess === "none" || (!catalog && !config.mcpServers)) {
       return;
     }
     // Paseo starts stdio MCP servers for OMP, so they run behind the agent's wrap as OMP does.
@@ -3053,7 +3054,11 @@ export class OmpAgentClient implements AgentClient {
     config: AgentSessionConfig,
     launchContext?: AgentLaunchContext,
   ): Promise<AgentSession> {
-    const launchMode = this.resolveLaunchMode(config.modeId, config.providerOptions);
+    const launchMode = this.resolveLaunchMode(
+      config.modeId,
+      config.providerOptions,
+      launchContext?.toolAccess,
+    );
     const startInput: OmpStartSessionInput = {
       cwd: config.cwd,
       protocolMode: "rpc-ui",
@@ -3078,7 +3083,7 @@ export class OmpAgentClient implements AgentClient {
     try {
       hostTools = await this.configureNativePaseoTools(
         runtimeSession,
-        launchContext?.paseoTools,
+        launchContext,
         config,
         startInput,
       );
@@ -3149,6 +3154,7 @@ export class OmpAgentClient implements AgentClient {
     const launchMode = this.resolveLaunchMode(
       resumeConfig.modeId,
       resumeConfig.config.providerOptions,
+      launchContext?.toolAccess,
     );
     const startInput = buildResumeStartInput({
       resumeConfig,
@@ -3161,7 +3167,7 @@ export class OmpAgentClient implements AgentClient {
     try {
       hostTools = await this.configureNativePaseoTools(
         runtimeSession,
-        launchContext?.paseoTools,
+        launchContext,
         resumeConfig.config,
         startInput,
       );
@@ -3291,7 +3297,11 @@ export class OmpAgentClient implements AgentClient {
     launchContext?: AgentLaunchContext,
   ): OmpAgentSessionOptions["restartRuntime"] {
     return async (sessionFile, modeId) => {
-      const launchMode = this.resolveLaunchMode(modeId, config.providerOptions);
+      const launchMode = this.resolveLaunchMode(
+        modeId,
+        config.providerOptions,
+        launchContext?.toolAccess,
+      );
       const next = await this.resolveRuntime(config.providerOptions).startSession({
         ...startInput,
         model: config.model,
@@ -3302,12 +3312,7 @@ export class OmpAgentClient implements AgentClient {
       });
       let hostTools: OmpHostToolRouter | undefined;
       try {
-        hostTools = await this.configureNativePaseoTools(
-          next,
-          launchContext?.paseoTools,
-          config,
-          startInput,
-        );
+        hostTools = await this.configureNativePaseoTools(next, launchContext, config, startInput);
         const state = await next.getState();
         await this.restoreFastMode(next, config, state);
         const canStopBackgroundJobs = await supportsOmpBackgroundJobKill(next, this.logger);
@@ -3521,11 +3526,16 @@ export class OmpAgentClient implements AgentClient {
   private resolveLaunchMode(
     modeId: string | undefined,
     providerOptions?: Record<string, unknown>,
+    toolAccess?: AgentLaunchContext["toolAccess"],
   ): {
     modeId: string;
     extraArgs: string[];
   } {
-    return resolveOmpLaunchMode(modeId, resolveOmpProviderOptions(providerOptions).modelRoles);
+    return resolveOmpLaunchMode(
+      modeId,
+      resolveOmpProviderOptions(providerOptions).modelRoles,
+      toolAccess,
+    );
   }
 
   private resolveRuntime(providerOptions: Record<string, unknown> | undefined): OmpRuntime {

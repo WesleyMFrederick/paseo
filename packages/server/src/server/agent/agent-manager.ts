@@ -649,6 +649,8 @@ export interface CreateAgentOptions {
   owner?: AgentOwner;
   /** Background agents stay out of discovery, tabs, tracks and attention. Fixed at creation. */
   background?: boolean;
+  /** Runtime-only: launch with no tools and no Paseo identity env. Never persisted. */
+  toolAccess?: "none";
 }
 
 interface CreateAgentRegistrationOptions {
@@ -1103,8 +1105,10 @@ function agentIdentityEnv({
 }: {
   agentId: string;
   cwd: string;
-  opening: { workspaceId?: string | null } | undefined;
+  opening: { workspaceId?: string | null; toolAccess?: "none" } | undefined;
 }): Record<string, string> {
+  // A tool-less helper must not be able to act as a Paseo agent.
+  if (opening?.toolAccess === "none") return {};
   const workspaceId = opening?.workspaceId;
   return {
     PASEO_AGENT_ID: agentId,
@@ -2707,6 +2711,7 @@ export class AgentManager {
         metadata: options.metadata ?? {},
         approveProjectResources: options.approveProjectResources === true,
         internal: storedConfig.internal === true,
+        toolAccess: options.toolAccess,
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(
@@ -9627,6 +9632,7 @@ export class AgentManager {
       metadata?: AgentMetadata;
       approveProjectResources?: boolean;
       internal?: boolean;
+      toolAccess?: "none";
     },
   ): Promise<{ launchContext: AgentLaunchContext; paseoToolsDelivery: PaseoToolsDelivery }> {
     const { cwd } = storedConfig;
@@ -9686,6 +9692,7 @@ export class AgentManager {
         ...env,
         ...agentIdentityEnv({ agentId, cwd, opening }),
       },
+      ...(opening?.toolAccess ? { toolAccess: opening.toolAccess } : {}),
     };
     await this.attachLaunchPaseoTools({
       context: launchContext,

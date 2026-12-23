@@ -382,10 +382,16 @@ export async function generateStructuredAgentResponse<T>(
   const { manager, agentConfig, agentId, persistSession, prompt, schema, maxRetries, schemaName } =
     options;
   const timeoutMs = options.timeoutMs ?? DEFAULT_STRUCTURED_GENERATION_TIMEOUT_MS;
-  const agent = await manager.createAgent(agentConfig, agentId, {
-    persistSession,
-    workspaceId: undefined,
-  });
+  // The prompt embeds untrusted text, so the helper must not be able to act on it.
+  const agent = await manager.createAgent(
+    { ...agentConfig, toolPolicy: { preapproved: [], unmatched: "deny" } },
+    agentId,
+    {
+      persistSession,
+      workspaceId: undefined,
+      toolAccess: "none",
+    },
+  );
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   try {

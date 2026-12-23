@@ -9,7 +9,8 @@ import {
   StructuredAgentTimeoutError,
   type AgentCaller,
 } from "./agent-response-loop.js";
-import type { AgentManager } from "./agent-manager.js";
+import type { AgentManager, CreateAgentOptions } from "./agent-manager.js";
+import type { AgentSessionConfig } from "./agent-sdk-types.js";
 
 function createScriptedCaller(responses: string[]) {
   const prompts: string[] = [];
@@ -171,6 +172,40 @@ describe("generateStructuredAgentResponse", () => {
     expect(result).toEqual({ summary: "ok" });
     expect(closed).toEqual(["generator"]);
     expect(deleted).toEqual(["generator"]);
+  });
+
+  // Regression (W2461): a branch-name helper read another agent's prompt and ran
+  // the script it named, because helpers launched with full tools.
+  it("Given a structured helper, When it is created, Then it has no tools and denies every permission request", async () => {
+    // Given
+    const createCalls: Array<{ config: AgentSessionConfig; options: CreateAgentOptions }> = [];
+    const manager = {
+      createAgent: async (
+        config: AgentSessionConfig,
+        _agentId: string | undefined,
+        options: CreateAgentOptions,
+      ) => {
+        createCalls.push({ config, options });
+        return { id: "generator" };
+      },
+      runAgent: async () => ({ finalText: '{"summary":"ok"}' }),
+      closeAgent: async () => {},
+      deleteAgentState: async () => {},
+    } as unknown as AgentManager;
+
+    // When
+    await generateStructuredAgentResponse({
+      manager,
+      agentConfig: { provider: "omp", cwd: "/tmp/project" },
+      prompt: "Return JSON",
+      schema,
+      maxRetries: 0,
+    });
+
+    // Then
+    expect(createCalls).toHaveLength(1);
+    expect(createCalls[0]?.options.toolAccess).toBe("none");
+    expect(createCalls[0]?.config.toolPolicy).toEqual({ preapproved: [], unmatched: "deny" });
   });
 
   // Regression: a metadata-generation run that never terminates (e.g. an internal
