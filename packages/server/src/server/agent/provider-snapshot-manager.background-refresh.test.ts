@@ -1,6 +1,8 @@
 import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
+import pino from "pino";
 import { describe, expect, test } from "vitest";
 
+import { createTempDir } from "../../test-utils/temp-dir.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import type {
   AgentClient,
@@ -119,8 +121,21 @@ function createHarness(options: {
       { enabled: false },
     ]),
   );
+  const warnings: string[] = [];
   const manager = new ProviderSnapshotManager({
-    logger: createTestLogger(),
+    logger: pino(
+      { level: "warn" },
+      {
+        write: (line) => {
+          const record = JSON.parse(line);
+          if (
+            record.provider === "codex" &&
+            record.msg === "Background provider refresh failed; keeping the last catalogue"
+          )
+            warnings.push(line);
+        },
+      },
+    ),
     providerOverrides,
     extraClients,
     backgroundRefresh: { intervalMs: INTERVAL_MS, timers },
@@ -131,6 +146,7 @@ function createHarness(options: {
   return {
     manager,
     timers,
+    warnings,
     probes,
     changes,
     provider: (provider: AgentProvider) => providers.get(provider)!,
@@ -198,7 +214,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-const OLD_FOLDERS = Array.from({ length: 6 }, (_, index) => `/tmp/paseo-old-workspace-${index}`);
+const OLD_FOLDER_COUNT = 6;
 const NEW_FOLDER = "/tmp/paseo-new-workspace";
 
 const CREATE_CONFIG_INPUT = {
@@ -227,19 +243,27 @@ async function within<T>(promise: Promise<T>, ms = 1_000): Promise<T | "timed ou
   }
 }
 
-/** Warms the old folders, then fires the background refresh with four old-folder probes held. */
+/**
+ * Warms the old folders, then fires the background refresh with four old-folder probes held. The
+ * folders exist on disk: a refresh forgets a workspace whose directory is gone and never probes it.
+ */
 async function startBlockedBackgroundRefresh(
   harness: ReturnType<typeof createHarness>,
   setup: { modelsAfterWarmUp?: AgentModelDefinition[] } = {},
 ) {
-  for (const cwd of OLD_FOLDERS) {
+  const oldFolders = await Promise.all(
+    Array.from({ length: OLD_FOLDER_COUNT }, (_, index) =>
+      createTempDir(`paseo-old-workspace-${index}-`),
+    ),
+  );
+  for (const cwd of oldFolders) {
     await harness.manager.warmUpSnapshotForCwd({ cwd, providers: ["codex"] });
   }
   if (setup.modelsAfterWarmUp) harness.provider("codex").models = setup.modelsAfterWarmUp;
   const gate = deferred();
   let blocked = 0;
   harness.provider("codex").gate = (options) => {
-    if (options.scope !== "workspace" || !OLD_FOLDERS.includes(options.cwd) || blocked >= 4) {
+    if (options.scope !== "workspace" || !oldFolders.includes(options.cwd) || blocked >= 4) {
       return undefined;
     }
     blocked += 1;
@@ -248,7 +272,7 @@ async function startBlockedBackgroundRefresh(
   await harness.timers.advanceMinutes(30);
   await settleUntil(() => blocked >= 4);
   expect(blocked).toBe(4);
-  return { release: gate.resolve, blocked: () => blocked };
+  return { release: gate.resolve, blocked: () => blocked, oldFolders };
 }
 
 describe("ProviderSnapshotManager background refresh", () => {
@@ -358,6 +382,27 @@ describe("ProviderSnapshotManager background refresh", () => {
         "codex-1",
         "codex-2",
       ]);
+    } finally {
+      harness.manager.destroy();
+    }
+  });
+
+  test("only warns about unavailable providers when retaining a ready catalogue", async () => {
+    const harness = createHarness({ enabled: ["codex"] });
+    try {
+      harness.provider("codex").available = false;
+      await harness.manager.listProviders({ providers: ["codex"], wait: true });
+      await harness.timers.advanceMinutes(90);
+      expect(harness.globalEntry("codex").status).toBe("unavailable");
+      expect(harness.warnings).toHaveLength(0);
+
+      harness.provider("codex").available = true;
+      await harness.timers.advanceMinutes(30);
+      expect(harness.globalEntry("codex").status).toBe("ready");
+
+      harness.provider("codex").available = false;
+      await harness.timers.advanceMinutes(30);
+      expect(harness.warnings).toHaveLength(1);
     } finally {
       harness.manager.destroy();
     }
@@ -568,7 +613,11 @@ describe("ProviderSnapshotManager background refresh", () => {
     try {
       // When
       const entry = await within(
-        harness.manager.getProvider({ cwd: OLD_FOLDERS[5], provider: "codex", wait: true }),
+        harness.manager.getProvider({
+          cwd: refresh.oldFolders[OLD_FOLDER_COUNT - 1],
+          provider: "codex",
+          wait: true,
+        }),
       );
 
       // Then
