@@ -1,3 +1,4 @@
+import { usePromptLanguage } from "@/agent-commands";
 import { AppearanceText } from "@/appearance/text";
 import { useDisclosureHold } from "@/agent-stream/disclosure";
 import { MessageAuthor, MessagePreview, MessageSender } from "@/components/user-message";
@@ -16,12 +17,14 @@ import { TaskListRow } from "@/components/task-list-row";
 import { Button } from "@/components/ui/button";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { MESSAGE_TEXT_DATASET } from "@/constants/message-text";
 import { isNative, isWeb } from "@/constants/platform";
 import { useMeasuredWidth, type MeasuredWidthReader } from "@/hooks/use-measured-width";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import { useRevealsWithoutHover } from "@/hooks/hover-reveal";
 import { useRevealedText, type MarkdownPhase } from "@/hooks/use-revealed-text";
+import { PromptText } from "@/rich-text";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { LabelShimmer, useLabelMeasurements } from "@/components/label-shimmer";
 import { buildToolCallPresentation } from "@/tool-calls/presentation";
@@ -349,8 +352,6 @@ const userMessageStylesheet = StyleSheet.create((theme) => ({
   },
 }));
 
-const MESSAGE_TEXT_DATASET = { messageText: "true" };
-
 interface UserMessageAttachmentsProps {
   images: UserMessageImageAttachment[];
   attachments: AgentAttachment[];
@@ -393,6 +394,24 @@ function useAttachmentPreviewStyle(hasText: boolean) {
       hasText ? userMessageStylesheet.imagePreviewSpacing : undefined,
     ],
     [hasText],
+  );
+}
+
+/** A prompt as it was written, with the chat's file, command and skill pills. */
+function PromptBody({ source }: { source: string }) {
+  const prompt = usePromptLanguage();
+  return <PromptText source={source} prompt={prompt} style={userMessageStylesheet.text} />;
+}
+
+/** A person's prompt shows pills. A notification from another agent shows as plain text. */
+function UserMessageText({ text, isFromAgent }: { text: string; isFromAgent: boolean }) {
+  if (!isFromAgent) {
+    return <PromptBody source={text} />;
+  }
+  return (
+    <AppearanceText selectable style={userMessageStylesheet.text} dataSet={MESSAGE_TEXT_DATASET}>
+      {text}
+    </AppearanceText>
   );
 }
 
@@ -490,15 +509,7 @@ export const UserMessage = memo(function UserMessage({
               serverId={serverId}
               room={attachmentRoom}
             />
-            {hasText ? (
-              <AppearanceText
-                selectable
-                style={userMessageStylesheet.text}
-                dataSet={MESSAGE_TEXT_DATASET}
-              >
-                {message}
-              </AppearanceText>
-            ) : null}
+            {hasText ? <UserMessageText text={message} isFromAgent={Boolean(sender)} /> : null}
           </MessagePreview>
         </View>
         <View
@@ -1120,6 +1131,7 @@ const speakMessageStylesheet = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.content,
     lineHeight: Math.round(theme.fontSize.content * 1.4),
     color: theme.colors.foreground,
+    ...(isWeb ? { userSelect: "text" as const } : {}),
   },
 }));
 
@@ -1144,7 +1156,9 @@ export const SpeakMessage = memo(function SpeakMessage({
         <ThemedMicVocal size={12} uniProps={foregroundMutedColorMapping} />
         <Text style={speakMessageStylesheet.headerLabel}>{t("message.speak.header")}</Text>
       </View>
-      <Text style={speakMessageStylesheet.text}>{message}</Text>
+      <Text selectable style={speakMessageStylesheet.text}>
+        {message}
+      </Text>
     </View>
   );
 });
